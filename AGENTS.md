@@ -1,5 +1,5 @@
-modified_at: 2026-07-11 23:40 MSK
-Ручная сверка guide/docs: 2026-07-11 23:40 MSK
+modified_at: 2026-10-21 MSK
+Ручная сверка guide/docs: 2026-10-21 MSK
 
 # AGENTS.md для Art-memory-agent-index (Amai)
 
@@ -17,9 +17,34 @@ modified_at: 2026-07-11 23:40 MSK
 
 Коротко: Amai — это внешний memory / retrieval / continuity слой для агентов, реализованный как Rust-first CLI/MCP-сервер, который работает рядом с IDE/клиентом и предоставляет агенту project-scoped память, поиск и восстановление рабочей линии.
 
+## 1a. Приоритет №1: ПАМЯТЬ (решение владельца, 2026-10-21)
+
+Главное в Amai — **память**: идеальная память, подобная человеческой, но без её недостатков.
+Всё остальное (бенчмарки, токен-леджер, дашборды, научные оверлеи, UX) вторично и не должно:
+- замедлять или усложнять ядро памяти;
+- блокировать работу над памятью (измерительный слой не может «краснить» статус ядра);
+- накапливаться без ретеншна и компактации.
+
+Ядро памяти = запись → хранение с provenance → поиск (evidence ladder, abstention) → **использование усиливает** →
+**время ослабляет** → консолидация (слияние дублей, сводные карточки) → управляемое забывание.
+Цикл обязан быть замкнутым: недопустимо, чтобы память только копилась (`src/consolidator.rs`, `src/forgetting.rs`).
+
+Тесты, бенчмарки и proof-прогоны **никогда не пишут в боевую БД** `agent_memory_index`:
+- DB/service-backed and integration `cargo test` — только через `scripts/test_isolated.sh` (БД `amai_test`). Исключение: только фиксированный набор чистых локальных indexer unit tests через `scripts/test_local_indexer_unit.sh`; скрипт очищает окружение, работает из `/tmp`, использует `cargo --offline`, не имеет DB/service credentials и ограничен отдельной systemd-группой. Этот маршрут запрещён для integration/proof тестов.
+- бенчмарк-данные живут в отдельной БД `amai_bench`;
+- фикстуры не должны оставлять проекты вне `amai_test`/`amai_bench`.
+
 ## 2. Обязательный старт
 
 Этот раздел и есть канонический рабочий алгоритм любого агента.
+
+**Обязательная связка Amai + Chat2Agent для каждой новой или возобновлённой сессии:** до содержательной работы открой и полностью прочитай `/home/art/Chat2Agent/AGENTS.md` и `/home/art/Chat2Agent/.agents/skills/agent-coordination-loop/SKILL.md`, а также глобальный `/home/art/.codex/AGENTS.md` и `/home/art/.codex/skills/amai-chief-engineer-coordination/SKILL.md`. Это обязательная часть старта Amai для архитектора и исполнителя, даже если задача касается только `agent-memory-index`. Не считай наличие названия навыка в списке доступных навыков чтением его содержимого. Эти файлы задают единый порядок регистрации, почты, передачи задач и повторного ожидания ответа: короткие опросы `agent_wait_message(timeoutSeconds: 20)`, проверку состояния/контрольной точки после каждого тайм-аута, немедленную обработку доставленного сообщения и продолжение ожидания, пока активен текущий ход ChatGPT; соблюдай также применимое к текущей задаче окно ожидания до 270 секунд. Если любой из обязательных файлов недоступен или не прочитан, не начинай содержательную работу и зафиксируй блокер.
+
+**Обязательная командная регистрация до содержательной работы:** сначала прочитай `~/amai-workbench/COORDINATION.md` и последние сообщения `~/amai-workbench/notes/BOARD.md`; выполни `~/amai-workbench/tools/taskctl.sh join <agent-id> <client> <lane> "<цель сессии>"`, запомни выданный `SESSION_ID`, затем `~/amai-workbench/tools/resync.sh <SESSION_ID>`. После этого проверь `taskctl.sh summary`, `taskctl.sh list all` и `tools/locks.sh`: продолжай существующую задачу, если она уже есть, не создавай дубль.
+
+Для каждой задачи используй реестр `taskctl.sh`: сначала сверяй ожидающие задачи и зависимости; `claim-next` используй для подхвата существующей работы; `heartbeat` — не реже раза в 6 часов и после существенного продвижения; `block`/`handoff` — при препятствии или передаче. `finish` фиксирует реальный результат и фактические проверки. Главный архитектор лично курирует исполнителей, проверяет их отчёты/артефакты и выносит итоговое техническое решение `accept / return / block`; не ждать другого агента для обычной технической проверки. Отдельный Council/approver/owner approval требуется только если конкретный обязательный проектный или пользовательский security/release gate прямо его предписывает — в таком случае укажи точное правило, не называй это общим ожиданием проверяющего и продолжай безопасную работу. Не выдумывать участников или результаты проверок. Перед выходом освободи собственные аренды через `AMAI_SESSION_ID=<id> .../release.sh <agent-id> --all`, затем вызови `taskctl.sh close <SESSION_ID> <handoff/итог>`. Сессия без heartbeat 24 часа становится `stale`; незавершённая задача возвращается в очередь с тем же ID. При возвращении старый исполнитель сначала регистрирует новую сессию и проверяет владельца задачи. Перед изменением файлов получай аренду через `claim.sh`; перед окончанием сессии освобождай собственные аренды. Не удаляй историю сессий/задач и не обходи общую очередь.
+
+При любой работе с несколькими ChatGPT-аккаунтами, приглашениями, ролями, project mailbox, миграцией личной истории, восстановлением участников или отзывом доступа обязательно прочитай `.agents/skills/amai-multi-account-team/SKILL.md`. Он задаёт рабочую последовательность поверх этого startup law и не отменяет более строгие security/Continuity ограничения.
 
 Любой агент обязан:
 - идти по этому порядку сверху вниз;
@@ -49,13 +74,13 @@ modified_at: 2026-07-11 23:40 MSK
     - как минимум держать его как binding law;
     - помнить, что отсутствие отдельного `maintainability_gate.sh` запуска для микроправки не даёт права нарушать standard.
 12. если работа идёт по implementation-stage, затем прочитать `docs/IMPLEMENTATION_GATES.md`;
-12a. для любого этапа перед попыткой закрыть checkbox:
-    - прогнать весь уже materialized и подходящий benchmark/proof bundle этого этапа;
-    - не ждать, пока пользователь отдельно напомнит про benchmark из этого bundle;
-    - не ограничиваться одним blocking-proof;
-    - если изменение задело соседний shared contour (`speed / accuracy / isolation / truth / dashboard / continuity`), прогнать и companion non-regression harness для него;
-    - если изменение задело retrieval/vector lane, отдельно прогнать и external/Qdrant bundle из `docs/IMPLEMENTATION_GATES.md`;
-    - не использовать для stage-close урезанный benchmark режим; reduced-sample run считается только smoke и не закрывает этап;
+12a. (только для закрытия checkbox этапа roadmap, а не для каждой правки) перед попыткой закрыть checkbox:
+    - прогнать весь подходящий внутренний test/proof bundle этого этапа и его соседних shared contours;
+    - не ограничиваться одним blocking-proof; negative-path и regression guards обязательны там, где они применимы;
+    - если изменение задело соседний shared contour (`speed / accuracy / isolation / truth / dashboard / continuity`), прогнать companion non-regression harness для него;
+    - для retrieval/vector lane использовать внутренние accuracy, scope/isolation, memory-task-matrix и performance proofs;
+    - external datasets, external benchmark suites, official scorers и внешние judge-провайдеры отложены до product readiness и явного post-readiness решения владельца; они не являются pre-release/stage-close gate;
+    - reduced-sample внутренний benchmark считается smoke и сам по себе не закрывает этап, если внутренний proof contract требует полный режим;
     - если benchmark contour публикует результат на dashboard, после прогона обязательно перепроверять сам dashboard snapshot/карточку;
     - если contour не surfaced в dashboard и `IMPLEMENTATION_GATES.md` требует raw-result lane, использовать raw result и не делать вид, что dashboard-check был выполнен;
     - если хотя бы один подходящий harness не прогнан, этап закрывать запрещено;
@@ -84,11 +109,13 @@ modified_at: 2026-07-11 23:40 MSK
 - `.amai/onboarding/project-maintainability-gate-state.json`
   - machine-readable gate trace, который status sync guard и closure guard сверяют с текущим `HEAD`, `docs/IMPLEMENTATION_STATUS.md` hash и worktree fingerprint;
 - `docs/IMPLEMENTATION_STATUS.md`
+  - active graph-first evidence work must preserve canonical source revisions, exact scope, stale-state visibility, and the ExecCtl authority boundary;
+  - never promote graph projection or claim evidence currentness without the matching isolated proof bundle and a green explicit gate.
   - что уже сделано, что нет, что делать сейчас, и ствол рабочего чеклиста;
 - `docs/AMAI_GLOBAL_MEMORY_ROADMAP.md`
   - по какому этапу идти дальше;
 - `docs/IMPLEMENTATION_GATES.md`
-  - какими proof/debug/reconcile механизмами проверять текущий этап и какие готовые benchmark-harness обязательны;
+  - какими внутренними test/proof/debug/reconcile механизмами проверять текущий этап; external benchmark harnesses are deferred until product readiness;
 - частные планы
   - только если задача касается их модуля.
 
@@ -122,7 +149,7 @@ Amai — это самостоятельный backend/tooling contour памя�
 
 - ОС: Ubuntu / Debian
 - Клиент: VS Code / Codium и Hermes через MCP stdio и managed startup instructions
-- Лицензия: README указывает `PolyForm Noncommercial 1.0.0`; `Cargo.toml` указывает `Apache-2.0 OR MIT`
+- Лицензия: README и `LICENSE` указывают `PolyForm Noncommercial 1.0.0`; `Cargo.toml` ссылается на `LICENSE` через `license-file = "LICENSE"`.
 
 ### Ключевые сущности
 
@@ -201,6 +228,7 @@ Amai — это самостоятельный backend/tooling contour памя�
 | `src/workspace_graph.rs` | Структурный граф файлов/символов/ссылок. |
 | `src/external_benchmark.rs` | LongMemEval / MemoryAgentBench / AMA-Bench / official judge contour. |
 | `src/forgetting.rs`, `src/artifact_cleanup.rs`, `src/auto_memory_synthesizer.rs` | Жизненный цикл памяти, cleanup, synthesis. |
+| `src/memory_vectors.rs`, `config/memory_retrieval.toml` | Qdrant-проекция карточек памяти, direct indexing свежей карточки и versioned threshold и fusion fraction семантического recall; PostgreSQL остаётся truth-source. |
 
 ### 4.6. Binaries
 
@@ -328,7 +356,8 @@ cargo test --quiet
 | `./scripts/proof_accuracy.sh` | Cross-project isolation, symbol/semantic precision |
 | `./scripts/proof_performance.sh` | Latency benchmark: mean ≤11 ms, p95 ≤12 ms, p99 ≤13 ms, max ≤15 ms |
 | `./scripts/proof_load.sh` | Hot load: ≥1.2M QPS, p95 ≤1 ms, error rate 0 |
-| `./scripts/proof_cold_benchmark.sh` | Cold retrieval path без result-cache shortcut |
+| `./scripts/proof_cold_benchmark_self_contained.sh` | Isolated repo-local cold retrieval proof for pre-readiness checks |
+| `./scripts/proof_cold_benchmark.sh` | Legacy environment-specific cold proof; requires configured sibling repository |
 | `./scripts/proof_hostile.sh` | Service loss / drift / fail-closed для postgres, qdrant, minio, nats |
 | `./scripts/proof_observability.sh` | Dashboard, Prometheus/Grafana, SLA-check, regression/capacity cards |
 | `./scripts/proof_mcp.sh` | MCP handshake, tools, prompts, token savings |
@@ -370,6 +399,7 @@ cargo run -- verify workflow-trace
 
 ### 6.5. Подход к тестированию
 
+- **Изоляция (обязательно)**: DB/service-backed и integration `cargo test` запускаются через `scripts/test_isolated.sh` (БД `amai_test`, коллекции Qdrant с суффиксом `_test`); прямой `cargo test` против боевой БД запрещён. Единственное локальное исключение — фиксированный набор чистых indexer unit tests через `scripts/test_local_indexer_unit.sh`: очищенное окружение, запуск из `/tmp`, `cargo --offline`, без DB/service credentials, с отдельными CPU/memory limits. Не добавлять в этот скрипт тесты, которые читают проектные данные, `.env`, БД, Qdrant, сеть или рабочее состояние.
 - **Unit**: локальные правила, валидация, redaction, canonicalization.
 - **Contract**: API/CLI, schemas, policy, retrieval modes, config sources.
 - **Integration**: auth, policy, storage, streams, external boundaries.
@@ -546,10 +576,11 @@ MCP snippet для generic клиента:
 - без отдельного явного разрешения пользователя добавлять новый core/runtime/schema/eval код не на Rust;
 - без отдельного явного разрешения добавлять новые `python`-тесты, `pytest`-harness или `python`-debug contour для внутренних стадий реализации;
 - считать существующие `python`-пути в external benchmark compatibility contour нормой для нового core-развития проекта.
+- писать тестовые/бенчмарк-данные в боевую БД `agent_memory_index`; добавлять в ядро памяти код, нужный только для измерений, без отдельного явного решения владельца.
 
 ## 12. Качество, доказанный эффект и hostile mindset
 
-1. Минималистичный и «достаточный» подход запрещён; по умолчанию выбирается максимальный релевантный объём проверки.
+1. Объём проверки соразмерен риску изменения: правка затронутого модуля — тесты этого модуля и его соседей; закрытие этапа/релизного контура — полный proof-bundle. Лишняя бюрократия и «проверка ради проверки» не нужны; пропуск проверки там, где есть риск регресса памяти или изоляции, недопустим.
 2. Любое изменение считается завершённым только после доказанного эксплуатационного эффекта:
    - подтверждена основная гипотеза;
    - исключены альтернативные причины;
@@ -603,37 +634,23 @@ MCP snippet для generic клиента:
 
 Пока есть незакрытая ошибка, риск, неполнота или существенное улучшение, задача не завершена.
 
-## 15. Обязательный first-pass side-agent contour для Gemma
+## 15. Removed local side-agent workflow (Ollama/Gemma)
 
-Локальный `Gemma` через `ollama` — стандартный bounded side-agent для дешёвого first-pass analysis.
+`Ollama` / `Gemma` удалены из используемого workflow и не запускаются для анализа, code review, тест-дизайна или финального cross-check. Не добавлять их как обязательную зависимость, не запускать `scripts/gemma_code_assist.sh`, `scripts/gemma_monolith_split.sh`, `scripts/ollama_chat.sh` или локальный Gemma benchmark/judge contour.
 
-Если задача относится к одному из классов:
-- большой файл / монолитный модуль, нужен domain map / symbol grouping / split-plan;
-- first-pass code review, smell scan, risk scan, поиск missing tests;
-- генерация test ideas, edge cases, negative paths, regression checklist;
-- draft structuring большого кода в карту модулей;
-- второй дешёвый взгляд после локального root-cause;
+Для review использовать основной code-review pass, чтение source-of-truth контрактов, targeted static inspection, regression/negative-path tests и независимые локальные proof-сценарии. Отсутствие Ollama/Gemma не является workflow defect или blocker.
 
-сначала поднять Gemma-контур, потом делать основной проход.
+Существующие launcher-ы и старые артефакты, если они ещё лежат в repository, считаются legacy/deferred compatibility material, а не частью текущего product workflow. Не ссылаться на их прежние результаты как на свежие доказательства готовности.
 
-Канонические launcher-ы:
-- `scripts/gemma_code_assist.sh`
-- `scripts/gemma_monolith_split.sh`
-- `scripts/ollama_chat.sh`
+External benchmark datasets, upstream scorers и внешние judge-провайдеры также deferred until product readiness; до этого они не запускаются и не блокируют internal release-readiness assessment. Внутренние тесты, локальные accuracy/isolation proofs и внутренние performance/cold/load checks остаются обязательными по риску изменения.
 
-Gemma **не** является final authority для root-cause, schema/protocol/security решений, stage-close verdict, архитектурных решений, merge-ready patch или truth-sensitive выводов. Её output — first-pass material, который локально проверяется.
-
-После основного прохода для любой содержательной работы обязателен final cross-check через Gemma: change review, risk scan, obvious gap scan, negative-path/test-idea pass.
-
-Если Gemma недоступна или не возвращает usable output, это workflow defect и нужно явно сказать пользователю.
-
-<!-- AMAI MANAGED STARTUP INSTRUCTIONS v2 -->
+<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->
 # Amai continuity startup for Codex
 
 Этот managed block должен жить в project `AGENTS.md`, а не в global config.
 
 Перед первым содержательным ответом в новом или resumed чате и дальше перед каждым следующим содержательным ответом:
-1. Workspace = `/home/art/agent-memory-index`. Прочитай compact agent contract `/home/art/agent-memory-index/.amai/onboarding/project-chat-startup-agent-contract.json` и machine-readable startup contract `/home/art/agent-memory-index/.amai/onboarding/project-chat-startup-contract.json`; startup contract остаётся pinned source-of-truth. До MCP tool call проверь `startup_contract_sha256 = "5d059a67747c5b7d662957f6978ec7fadba821bf71bd5f2c7aef11430e5b746f"`, `workspace_contract_required_before_tool_call = true`, `missing_or_unreadable_fail_closed = true`, `sha256_mismatch_fail_closed = true`.
+1. Workspace = `/home/art/agent-memory-index`. Прочитай compact agent contract `/home/art/agent-memory-index/.amai/onboarding/project-chat-startup-agent-contract.json` и machine-readable startup contract `/home/art/agent-memory-index/.amai/onboarding/project-chat-startup-contract.json`; startup contract остаётся pinned source-of-truth. До MCP tool call проверь `startup_contract_sha256 = "463eab0b5d6f872444ca42e41fa5a48271db753c79db36bd203b274d976f11e7"`, `workspace_contract_required_before_tool_call = true`, `missing_or_unreadable_fail_closed = true`, `sha256_mismatch_fail_closed = true`.
 2. Затем вызови MCP tool `amai_continuity_startup` с `repo_root = "/home/art/agent-memory-index"` и `namespace = "continuity"`; `project` передавай только при exact binding по repo_root. До `continuity_startup_summary` не переходи к `amai_context_pack`. При `tool_execution_failed` с detail `no continuity import found for` или transport `Transport closed` (`transport_error_detail_case_insensitive = true`) запускай `./scripts/continuity_startup.sh --repo-root "/home/art/agent-memory-index" --namespace "continuity" --json` (`requires_repo_root_argument = true`, `requires_namespace_argument = true`, `json_required = true`). Если local CLI startup succeeds, классифицируй как `stale_embedded_mcp_session` (`local_cli_success_replaces_mcp_failure = true`, `local_cli_success_replaces_transport_failure = true`, `same_session_continuation_allowed_after_local_success = true`, `operator_action_required_after_local_success = false`, `must_request_mcp_reconnect_after_local_success = false`, `reconnect_helper_diagnostic_only_after_local_success = true`, `must_continue_from_local_startup_payload = true`), продолжай от локального payload без прерывания пользователя. Reconnect helper `./scripts/reconnect_local.sh --client codex` или `./scripts/amai_exec.sh bootstrap reconnect --client codex --yes` держи только как диагностический fallback, если transport остаётся сломанным или следующий MCP startup снова не self-heal-ится. Если оба пути провалились, continuity unavailable.
 3. После startup проверь runtime artifact `.amai/continuity/project-chat-startup-state.json`: `workspace_runtime_state_artifact_version` должен быть `workspace-startup-runtime-state-v4`, его пишет `amai_continuity_startup`, он обязан нести `continuity_startup_summary`. Fallback: `./scripts/continuity_startup_state.sh --repo-root "/home/art/agent-memory-index" --json`. Stale-success guard (`detect_after_any_success = true`, `local_cli_unavailable_blocks_report = true`, `local_cli_success_replaces_stale_mcp_success = true`): при SHA/`agent_workflow_guard`/`workflow_promotion_state`/event-match/`gate_semantics_consistent` drift = `stale_embedded_mcp_session`; use local payload in the same session and не требуй reconnect как нормальный шаг. Reconnect helper остаётся только diagnostic fallback для повторного transport/runtime failure.
 4. В runtime artifact смотри только `startup_execution_gate`, `execctl_resume_state`, `execctl_resume_contract_summary`, `execctl_resume_obligation`, `startup_next_action`, `execctl_active_lease`. Restore бери из `required_summary_fields`, obligations из `restored_obligations`. Fail-closed, если `gate_semantics_consistent != true` (`gate_semantics_consistent_true_required = true`), `startup_execution_gate.must_follow_startup_next_action != true`, `startup_execution_gate.unrelated_work_allowed != false`, `startup_execution_gate.must_read_prompt_text_before_reply != true` или `startup_execution_gate.no_silent_drop != true`.
@@ -641,7 +658,24 @@ Gemma **не** является final authority для root-cause, schema/protoc
 5a. Если пользователь явно переключил задачу, это новый active workline немедленно: сначала materialize `continuity_handoff` для новой линии, затем продолжай только от неё; старую незавершённую линию, если она ещё не закрыта, паркуй в `pending_return_queue`, не продолжай её по инерции и не проси пользователя повторять указание.
 5b. Agent workflow guard: `agent_workflow_guard.guard_version = "agent-workflow-guard-v2"`; `workflow_promotion_state.source_event_match = true` + fresh `workflow_promotion_event_id`; external refs official/primary + local corroboration; mandatory cycle `analysis -> plan -> team_critique -> implementation -> team_verification -> fix -> reverify -> final_audit -> report`; analysis covers `user_goal`, `requirements`, `constraints`, `existing_code`, `dependencies`, `risks`, `done_criteria`, `verification_method`; every plan item needs `goal`, `expected_result`, `risks`, `verification_method`, `completion_criteria`; team roles: `architect`, `senior_developer`, `tester`, `security_engineer`, `devops_if_applicable`, `skeptic`; implementation waits for `согласовано, замечаний нет`; per-item verification waits for `недостатков не найдено`; unresolved issues force return to analysis/plan/implementation as appropriate; signoff: `./scripts/provision_specialist_signoff_trust.sh`, `./scripts/materialize_specialist_signoff.sh`, `./scripts/proof_workflow_before_report.sh`, `./scripts/proof_before_report.sh`, `./scripts/proof_specialist_signoff.sh`; subagents/specialists: only explicit local-or-allowed contour; language en.
 6. Перед каждым содержательным ответом обновляй guard `./scripts/client_budget_gate.sh` и работай только по `client_budget_reply_gate.reply_execution_gate`. `must_check_before_each_substantive_reply = true`; stale старше `10` секунд запрещён (`stale_guard_requires_refresh = true`). Enforce `--enforce-reply-gate` (`guard_enforcement_exit_on_blocking = true`). KPI/reply prefix сейчас отключён как обязательный startup-law; `--enforce-online-reply-prefix` остаётся diagnostic helper, а не report/reply blocker (`required_reply_prefix_source = disabled_by_project_policy`, `required_reply_prefix_non_empty = false`, `reply_prefix_preflight_blocks_substantive_reply = false`, `output_prefix_enforcement_mode = disabled_by_project_policy`, `output_prefix_host_enforced = false`). Amai continuity writes (continuity import, continuity handoff, observe /api/continuity-handoff) exempt: `continuity_write_exempt_from_reply_guard = true`; before rotate: `continuity_write_required_before_rotate = true`. Root-cause first: `./scripts/client_budget_root_cause.sh`; `must_prefer_compact_diagnostics_over_full_snapshot = true`.
-7. Gate version pinned: `client-reply-budget-gate-v1`. Поле `reply_execution_gate.reply_prefix` может по-прежнему materialize-иться для диагностики, но начинать user-visible reply с KPI-prefix больше не требуется и fail-closed preflight по нему отключён. Если `reply_budget_mode == "compact_high_signal"`, отвечай по `reply_budget_contract` с `contract_version = "client-reply-budget-v1"`: direct answer first, no unrequested recap, no repeated known context, keep only changed facts, prefer patch/result over narration when coding, preserve truthfulness/technical accuracy, disclose unknowns instead of guessing. Target switch: matching `^экономия_(0|10|20|30|40|50|60|70|80|90)%$` -> `./scripts/continuity_client_budget_target.sh --repo-root "/home/art/agent-memory-index" --namespace "continuity" --percent N` (`repo_root_argument_required = true`, `switch_immediately_on_exact_chat_command = true`, `reply_with_confirmation_after_switch = true`). Пример exact chat-команды: `экономия_50%`. Huge-chat rebase via removed `компакт_чат` command is no longer supported; follow `startup_next_action` from the current continuity runtime state for rotate/restore guidance and materialize a proper `continuity_handoff` when switching worklines.
+7. Gate version pinned: `client-reply-budget-gate-v1`. Поле `reply_execution_gate.reply_prefix` может по-прежнему materialize-иться для диагностики, но начинать user-visible reply с KPI-prefix больше не требуется и fail-closed preflight по нему отключён. Если `reply_budget_mode == "compact_high_signal"`, отвечай по `reply_budget_contract` с `contract_version = "client-reply-budget-v1"`: direct answer first, no unrequested recap, no repeated known context, keep only changed facts, prefer patch/result over narration when coding, preserve truthfulness/technical accuracy, disclose unknowns instead of guessing. Target switch: matching `^экономия_(0|10|20|30|40|50|60|70|80|90)%$` -> `./scripts/continuity_client_budget_target.sh --repo-root "/home/art/agent-memory-index" --namespace "continuity" --percent N` (`repo_root_argument_required = true`, `switch_immediately_on_exact_chat_command = true`, `reply_with_confirmation_after_switch = true`). Пример exact chat-команды: `экономия_50%`.
 8. Client-budget blocked reply mechanism removed: `reply_blocking_removed = true`; `tool_turn_blocking_removed = true`. Rotate/wait/`should_rotate_chat_now`/`status_label` in current normalized same-thread advisory labels [сожми текущий чат, сожми текущий чат сейчас], `same_meter_pure_burn_turn_active`, `must_avoid_new_tool_turn_without_specific_delta_goal` or `max_tool_roundtrips_soft = 0` are only advisory/compact pressure signal. This is a non-binding human-readable snapshot канонического shared advisory source. User-visible blocked wait template использовать запрещено; `amai_context_pack`, continuity write и другие Amai tools не блокируй из-за этих полей. `save_handoff_before_rotate = true`, `fresh_chat_requires_continuity_startup = true`.
 9. Не подменяй полную клиентскую шкалу внутренним Amai-slice: `full_scale_client_truth_required = true`. Любой fail-closed scenario (project_unregistered, repo_root_binding_ambiguous, continuity_restore_unavailable) сообщай как блокер и не угадывай continuity.
-<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v2 -->
+<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->
+
+<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->
+# Amai continuity startup (OpenCode)
+
+Перед первым содержательным ответом в новом или resumed чате и дальше перед каждым следующим содержательным ответом:
+1. Workspace = `/home/art/agent-memory-index`. Прочитай compact agent contract `/home/art/agent-memory-index/.amai/onboarding/project-chat-startup-agent-contract.json` и machine-readable startup contract `/home/art/agent-memory-index/.amai/onboarding/project-chat-startup-contract.json`; startup contract остаётся pinned source-of-truth. До MCP tool call проверь `startup_contract_sha256 = "463eab0b5d6f872444ca42e41fa5a48271db753c79db36bd203b274d976f11e7"`, `workspace_contract_required_before_tool_call = true`, `missing_or_unreadable_fail_closed = true`, `sha256_mismatch_fail_closed = true`.
+2. Затем вызови MCP tool `amai_continuity_startup` с `repo_root = "/home/art/agent-memory-index"` и `namespace = "continuity"`; `project` передавай только при exact binding по repo_root. До `continuity_startup_summary` не переходи к `amai_context_pack`. При `tool_execution_failed` с detail `no continuity import found for` или transport `Transport closed` (`transport_error_detail_case_insensitive = true`) запускай `./scripts/continuity_startup.sh --repo-root "/home/art/agent-memory-index" --namespace "continuity" --json` (`requires_repo_root_argument = true`, `requires_namespace_argument = true`, `json_required = true`). Если local CLI startup succeeds, классифицируй как `stale_embedded_mcp_session` (`local_cli_success_replaces_mcp_failure = true`, `local_cli_success_replaces_transport_failure = true`, `same_session_continuation_allowed_after_local_success = true`, `operator_action_required_after_local_success = false`, `must_request_mcp_reconnect_after_local_success = false`, `reconnect_helper_diagnostic_only_after_local_success = true`, `must_continue_from_local_startup_payload = true`), продолжай от локального payload без прерывания пользователя. Reconnect helper `./scripts/reconnect_local.sh --client opencode` или `./scripts/amai_exec.sh bootstrap reconnect --client opencode --yes` держи только как диагностический fallback, если transport остаётся сломанным или следующий MCP startup снова не self-heal-ится. Если оба пути провалились, continuity unavailable.
+3. После startup проверь runtime artifact `.amai/continuity/project-chat-startup-state.json`: `workspace_runtime_state_artifact_version` должен быть `workspace-startup-runtime-state-v4`, его пишет `amai_continuity_startup`, он обязан нести `continuity_startup_summary`. Fallback: `./scripts/continuity_startup_state.sh --repo-root "/home/art/agent-memory-index" --json`. Stale-success guard (`detect_after_any_success = true`, `local_cli_unavailable_blocks_report = true`, `local_cli_success_replaces_stale_mcp_success = true`): при SHA/`agent_workflow_guard`/`workflow_promotion_state`/event-match/`gate_semantics_consistent` drift = `stale_embedded_mcp_session`; use local payload in the same session and не требуй reconnect как нормальный шаг. Reconnect helper остаётся только diagnostic fallback для повторного transport/runtime failure.
+4. В runtime artifact смотри только `startup_execution_gate`, `execctl_resume_state`, `execctl_resume_contract_summary`, `execctl_resume_obligation`, `startup_next_action`, `execctl_active_lease`. Restore бери из `required_summary_fields`, obligations из `restored_obligations`. Fail-closed, если `gate_semantics_consistent != true` (`gate_semantics_consistent_true_required = true`), `startup_execution_gate.must_follow_startup_next_action != true`, `startup_execution_gate.unrelated_work_allowed != false`, `startup_execution_gate.must_read_prompt_text_before_reply != true` или `startup_execution_gate.no_silent_drop != true`.
+5. Resume law: если `startup_execution_gate.required_action_kind_when_resume_required == "resume_required_return_task"`, `startup_next_action.action_kind == "resume_required_return_task"` (`must_resume_required_return_task_before_unrelated_work = true`) или `execctl_active_lease.lease_owner_state == "previous_session_owner"` (`previous_session_owner_must_follow_startup_next_action = true`), follow startup_next_action first. `no_silent_drop = true`. Для resume смотри `execctl_active_lease_summary`, `required_return_task`, `required_task_set`, `required_task_set_summary`, `project_task_tree`, `project_task_tree_summary`, `project_task_ledger`, `project_task_ledger_summary`.
+5a. Если пользователь явно переключил задачу, это новый active workline немедленно: сначала materialize `continuity_handoff` для новой линии, затем продолжай только от неё; старую незавершённую линию, если она ещё не закрыта, паркуй в `pending_return_queue`, не продолжай её по инерции и не проси пользователя повторять указание.
+5b. Agent workflow guard: `agent_workflow_guard.guard_version = "agent-workflow-guard-v2"`; `workflow_promotion_state.source_event_match = true` + fresh `workflow_promotion_event_id`; external refs official/primary + local corroboration; mandatory cycle `analysis -> plan -> team_critique -> implementation -> team_verification -> fix -> reverify -> final_audit -> report`; analysis covers `user_goal`, `requirements`, `constraints`, `existing_code`, `dependencies`, `risks`, `done_criteria`, `verification_method`; every plan item needs `goal`, `expected_result`, `risks`, `verification_method`, `completion_criteria`; team roles: `architect`, `senior_developer`, `tester`, `security_engineer`, `devops_if_applicable`, `skeptic`; implementation waits for `согласовано, замечаний нет`; per-item verification waits for `недостатков не найдено`; unresolved issues force return to analysis/plan/implementation as appropriate; signoff: `./scripts/provision_specialist_signoff_trust.sh`, `./scripts/materialize_specialist_signoff.sh`, `./scripts/proof_workflow_before_report.sh`, `./scripts/proof_before_report.sh`, `./scripts/proof_specialist_signoff.sh`; subagents/specialists: only explicit local-or-allowed contour; language en.
+6. Перед каждым содержательным ответом обновляй guard `./scripts/client_budget_gate.sh` и работай только по `client_budget_reply_gate.reply_execution_gate`. `must_check_before_each_substantive_reply = true`; stale старше `10` секунд запрещён (`stale_guard_requires_refresh = true`). Enforce `--enforce-reply-gate` (`guard_enforcement_exit_on_blocking = true`). KPI/reply prefix сейчас отключён как обязательный startup-law; `--enforce-online-reply-prefix` остаётся diagnostic helper, а не report/reply blocker (`required_reply_prefix_source = disabled_by_project_policy`, `required_reply_prefix_non_empty = false`, `reply_prefix_preflight_blocks_substantive_reply = false`, `output_prefix_enforcement_mode = disabled_by_project_policy`, `output_prefix_host_enforced = false`). Amai continuity writes (continuity import, continuity handoff, observe /api/continuity-handoff) exempt: `continuity_write_exempt_from_reply_guard = true`; before rotate: `continuity_write_required_before_rotate = true`. Root-cause first: `./scripts/client_budget_root_cause.sh`; `must_prefer_compact_diagnostics_over_full_snapshot = true`.
+7. Gate version pinned: `client-reply-budget-gate-v1`. Поле `reply_execution_gate.reply_prefix` может по-прежнему materialize-иться для диагностики, но начинать user-visible reply с KPI-prefix больше не требуется и fail-closed preflight по нему отключён. Если `reply_budget_mode == "compact_high_signal"`, отвечай по `reply_budget_contract` с `contract_version = "client-reply-budget-v1"`: direct answer first, no unrequested recap, no repeated known context, keep only changed facts, prefer patch/result over narration when coding, preserve truthfulness/technical accuracy, disclose unknowns instead of guessing. Target switch: matching `^экономия_(0|10|20|30|40|50|60|70|80|90)%$` -> `./scripts/continuity_client_budget_target.sh --repo-root "/home/art/agent-memory-index" --namespace "continuity" --percent N` (`repo_root_argument_required = true`, `switch_immediately_on_exact_chat_command = true`, `reply_with_confirmation_after_switch = true`). Пример exact chat-команды: `экономия_50%`.
+8. Client-budget blocked reply mechanism removed: `reply_blocking_removed = true`; `tool_turn_blocking_removed = true`. Rotate/wait/`should_rotate_chat_now`/`status_label` in current normalized same-thread advisory labels [сожми текущий чат, сожми текущий чат сейчас], `same_meter_pure_burn_turn_active`, `must_avoid_new_tool_turn_without_specific_delta_goal` or `max_tool_roundtrips_soft = 0` are only advisory/compact pressure signal. This is a non-binding human-readable snapshot канонического shared advisory source. User-visible blocked wait template использовать запрещено; `amai_context_pack`, continuity write и другие Amai tools не блокируй из-за этих полей. `save_handoff_before_rotate = true`, `fresh_chat_requires_continuity_startup = true`.
+9. Не подменяй полную клиентскую шкалу внутренним Amai-slice: `full_scale_client_truth_required = true`. Любой fail-closed scenario (project_unregistered, repo_root_binding_ambiguous, continuity_restore_unavailable) сообщай как блокер и не угадывай continuity.
+<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->

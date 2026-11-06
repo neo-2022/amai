@@ -228,6 +228,7 @@ dependencies = [
  "dotenvy",
  "fastembed",
  "filetime",
+ "futures-util",
  "hdf5-metno",
  "hex",
  "ignore",
@@ -1729,8 +1730,6 @@ dependencies = [
 [[package]]
 name = "fastembed"
 version = "5.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3688aa7e02113db24e0f83aba1edee912f36f515b52cffc9b3c550bbfc3eab87"
 dependencies = [
  "anyhow",
  "hf-hub",
@@ -3636,8 +3635,6 @@ dependencies = [
 [[package]]
 name = "proc-macro-error2"
 version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
 dependencies = [
  "proc-macro-error-attr2",
  "proc-macro2",
