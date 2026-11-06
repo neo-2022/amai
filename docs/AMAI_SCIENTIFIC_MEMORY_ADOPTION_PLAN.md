@@ -570,7 +570,7 @@ Baseline comparisons:
 - `./scripts/proof_performance.sh`
 - `./scripts/proof_load.sh`
 - cold benchmark bundle from `docs/IMPLEMENTATION_GATES.md`
-- external/Qdrant bundle from `docs/IMPLEMENTATION_GATES.md`
+- internal retrieval accuracy/scope-isolation/performance proofs from `docs/IMPLEMENTATION_GATES.md`; external/Qdrant evaluation is deferred until product readiness
 
 First approved implementation shape, only after `shadow_approved`:
 - Rust-first module, exact candidate filename:

@@ -7,7 +7,7 @@ modified_at: 2026-03-26 06:30 MSK
 
 ## Быстрый старт: любой MCP-клиент (Generic)
 
-Если ваше приложение поддерживает `MCP`, но его нет в списке “из коробки” (`vscode`, `cursor`, `codex`, `claude-code`, `hermes`, `openclaw`), используйте `generic`:
+Если ваше приложение поддерживает `MCP`, но его нет в списке “из коробки” (`vscode`, `cursor`, `codex`, `continue`, `cline`, `claude-code`, `hermes`, `openclaw`), используйте `generic`:
 `codex` в этом списке — это только имя клиентской интеграции, а не ограничение по модели или поставщику.
 
 1) Materialize repo:
@@ -91,10 +91,12 @@ Amai разделяет клиентов по тому, умеет ли клие
 | `vscode` | `.github/instructions/amai-continuity-startup.instructions.md` | 2 | managed artifact и прямой Rust startup проверены; live client/session proof отсутствует |
 | `cursor` | `.cursor/rules/amai-continuity-startup.mdc` | 2 | кандидат в Tier-1 |
 | `codex` | managed block в `AGENTS.md` | 2 | кандидат в Tier-1 |
+| `continue` | `.continue/rules/amai-continuity-startup.md` (`alwaysApply: true`) + `.continue/mcpServers/amai.json` | 2 | managed rule и MCP config; live client/session proof отсутствует |
+| `cline` | `.clinerules/amai-continuity-startup.md` + `~/.cline/data/settings/cline_mcp_settings.json` | 2 | managed project rule и MCP config; live client/session proof отсутствует |
 | `claude-code` | managed block в `CLAUDE.md` | 2 | кандидат в Tier-1 |
 | `hermes` | `.hermes.md` + sticky profile | 2 | managed artifact и прямой Rust startup проверены; live client/session proof отсутствует |
-| `opencode` | managed block в `AGENTS.md` + `.opencode/plugins/amai-continuity.js` session hook | 2 | managed artifact, plugin session hook и прямой Rust startup проверены (`proof_client_auto_startup_opencode.sh`); live client/session proof отсутствует |
-| `kimi-code` | managed block в `AGENTS.md` + `.kimi-code/mcp.json` + `~/.kimi-code/config.toml` `[[hooks]]` SessionStart hook | 2 | managed artifact, SessionStart hook и прямой Rust startup проверены (`proof_client_auto_startup_kimi_code.sh`; hook реально исполняет canonical startup с точным Kimi session id); live client/session proof отсутствует |
+| `opencode` | managed block в `AGENTS.md` + `.opencode/plugins/amai-continuity.js` session hook | 1 (bounded: headless session-created hook) | `proof_client_auto_startup_opencode_live.sh`: реальная OpenCode 1.17.18 server session через локальный API; session ID совпал с ExecCtl lease owner; disabled-marker negative control прошёл. Interactive GUI/TUI не сертифицирован |
+| `kimi-code` | managed block в `AGENTS.md` + `.kimi-code/mcp.json` + `~/.kimi-code/config.toml` `[[hooks]]` SessionStart hook | 2 | managed artifact и synthetic SessionStart dispatcher proof проверены (`proof_client_auto_startup_kimi_code.sh`); CLI `kimi`/`kimi-code` отсутствует на текущем host, поэтому native live session proof не выполнен |
 | `openclaw` | `.openclaw/AGENTS.md` + project agent | 2 | кандидат в Tier-1 |
 | `claude-desktop` | `tmp/onboarding/claude-desktop-amai-startup.md` | 2 | manual snippet |
 | `generic` | `tmp/onboarding/generic-amai-startup.md` + `generic-amai-system-prompt.txt` | 2 | всегда Tier-2 по дизайну — затравка в system prompt |
@@ -271,6 +273,8 @@ scripts\install_amai.cmd
 - `Codex` получает instruction-backed startup через managed append-block в `AGENTS.md`;
 - `Hermes` получает auto-written MCP config в `~/.hermes/config.yaml`, compact managed startup через `.hermes.md` и sticky project-bound profile, который тянет тот же startup path по умолчанию;
 - `OpenClaw` получает auto-written MCP config в `~/.openclaw/openclaw.json`, managed startup в `.openclaw/AGENTS.md` и отдельный project-bound agent/project registration;
+- `Continue` получает workspace MCP config в `.continue/mcpServers/amai.json` и always-applied startup rule в `.continue/rules/amai-continuity-startup.md`;
+- `Cline` получает MCP entry в `~/.cline/data/settings/cline_mcp_settings.json` (или в абсолютном пути из `CLINE_MCP_SETTINGS_PATH`) и managed startup rule в `.clinerules/amai-continuity-startup.md`;
 - `Claude Code` получает instruction-backed startup через managed append-block в `CLAUDE.md`;
 - `Claude Desktop` и `Generic` пока получают только сгенерированный snippet.
 
@@ -297,6 +301,8 @@ cargo build --release
 ./target/release/amai mcp config --client claude-code
 ./target/release/amai mcp config --client claude-desktop
 ./target/release/amai mcp config --client codex
+./target/release/amai mcp config --client continue
+./target/release/amai mcp config --client cline
 ./target/release/amai mcp config --client hermes
 ```
 
@@ -418,6 +424,98 @@ cargo build --release
 - `amai_memory_matrix`
 - `amai_observe_snapshot`
 - `amai_warm_cache`
+- `amai_memory_remember` — сохранить устойчивый факт/решение/предпочтение (карточка памяти с provenance; `derivation_kind=extract`, не защищена от забывания);
+- `amai_memory_recall` — найти сохранённое: текстовый поиск + поиск по смыслу (e5, понимает русский); использование усиливает карточку;
+- `amai_memory_forget` — отозвать неверную карточку (truth_state=retracted, status=inactive; запись не удаляется, переход пишется в аудит).
+
+Это единственные MCP-инструменты явной записи/чтения/забывания фактов. Остальные инструменты
+этого списка относятся к контексту проекта, continuity, навыкам и измерениям.
+
+### Identity and access contract for memory tools
+
+- Every rendered MCP client configuration carries its registered `AMAI_AGENT_CODE` from
+  `config/client_targets.toml`; remote SSH launch commands export the same identity before
+  starting `scripts/run_mcp_stdio.sh`. Existing client config files must be re-rendered or
+  re-onboarded after upgrading Amai; updating the binary alone does not rewrite them.
+- The server validates the principal code against the canonical client registry before looking
+  up an agent in PostgreSQL. An arbitrary existing agent cannot be impersonated by setting the
+  environment variable, and a registered principal must be active in the default workspace.
+- `amai_memory_remember` requires scope-specific write admission. Local private/team/project
+  scopes use their identity/scope rules; `cross_project_linked` and `org_global` require an
+  explicit most-specific role/team-aware `can_write` policy. The stored card provenance includes
+  owner identity, team, visibility scope, sensitivity, and the computed Stage-2 policy result.
+- `amai_memory_recall` uses the same principal-aware admission for PostgreSQL lexical hits,
+  Qdrant candidates, and temporal context-pack retrieval. Missing or inconsistent scope metadata,
+  unknown sensitivity, insufficient clearance, an unapproved cross-project relation, or an
+  invalid source/target import packet fails closed.
+- `amai_memory_forget` requires successful read admission plus card ownership or an explicit
+  most-specific `can_delete` grant; a broad grant cannot override a more-specific denial.
+- Role/team-bound read, write, and delete grants are effective only while the referenced
+  `ami.agent_roles` / `ami.teams` row is active. A `team_shared` memory scope also requires an
+  active caller team; a stale active policy row cannot preserve access after role/team disablement.
+
+### Strict existing-principal mode for constrained MCP bridges
+
+A narrowly scoped bridge which must not create identities can start the MCP process with
+`AMAI_MCP_REQUIRE_EXISTING_PRINCIPAL=1`. In this mode, `ensure_mcp_memory_principal` validates
+that the canonical client code is registered, that the active `default` workspace exists, and
+that an existing active principal row is bound to that exact workspace. Missing, inactive, or
+misbound identities are rejected; no principal INSERT is performed. Unset, empty, or `0` retains
+the legacy registry-backed provisioning behavior for existing clients; any other flag value fails
+closed.
+
+A compatible server advertises this contract during MCP `initialize`:
+
+```json
+{
+  "capabilities": {
+    "experimental": {
+      "amaiMemorySecurity": {
+        "principalModeContract": "v1",
+        "existingPrincipalRequired": true
+      }
+    }
+  }
+}
+```
+
+A constrained bridge must verify both fields before issuing any memory `tools/call`; absence or
+mismatch means the server does not prove strict mode and must be refused. Source regression coverage
+is maintained in `src/postgres/postgres_memory_access.rs::mcp_principal_mode_tests` and
+`src/postgres/postgres_memory_access_tests.rs::strict_mcp_principal_mode_refuses_missing_principal_and_legacy_mode_still_provisions`.
+The database-backed test checks the configured target, queries `current_database()` after connecting
+and before any transaction mutation, ensures exactly one registered fixture row is deleted, and wraps
+the simulated principal removal and legacy reprovisioning in a transaction. Its error path attempts
+`ROLLBACK` and preserves any rollback failure in the returned error. It has been added to source but
+has not been executed in this workstream; use only the canonical isolated test runner when separately authorized.
+
+This contract only describes source changes until a canonical release has been built and its handshake verified.
+Do not infer that the installed release supports the flag just because source or configuration
+contains it. This documentation update is not a release or security-gate approval.
+
+- OpenClaw disconnect falls back to Amai's targeted file-level removal only when the OpenClaw
+  CLI explicitly rejects `mcp unset` with its `Config write rejected ... size-drop` guard. Other
+  CLI errors remain errors; unrelated configuration values are retained by the fallback.
+
+### CLI memory forget
+
+The local compatibility bridge supports:
+
+```bash
+memory forget <memory-card-id> --project <project-code> --namespace continuity --reason "why this fact is no longer wanted"
+```
+
+The card ID is `ami.memory_cards.memory_card_id`, not a `memory_item_id`. The bridge resolves the
+project from `--project` or the current repository, then delegates to `amai memory forget-card`.
+That command uses the dedicated `memory_principals.cli` identity from
+`config/client_targets.toml`; callers cannot override the principal with a CLI argument or an
+environment variable. Forget is a retraction (`truth_state=retracted`, `status=inactive`) with an
+audited `memory_card_transitions` row, not a physical delete. The final SQL statement rechecks
+active principal, read admission, exact project/namespace scope, and card ownership or the
+most-specific active `can_delete` grant while locking the card; the state transition and audit row
+commit atomically. A denied, missing, stale, or cross-project card fails closed and remains
+unchanged. Vector cleanup is best-effort; PostgreSQL remains authoritative for whether the card is
+active.
 
 У `amai_stack_preflight` structured output теперь даёт не один human verdict,
 а две machine-readable формы:
@@ -691,3 +789,44 @@ client UX.
 ```bash
 ./scripts/proof_install_auto.sh
 ```
+
+## Installed clients and atomic-release MCP launcher (2026-10-23)
+
+`./scripts/run_mcp_stdio.sh` is the development launcher: when Cargo is available it intentionally runs `cargo run --release` from that checkout. Do not point user-installed clients at an old clone and assume it will use the current atomic release.
+
+For installed clients on this host, `scripts/run_mcp_release_stdio.sh` is the release-bound launcher. It loads the selected checkout's environment, then executes only `~/.local/share/amai/current/amai mcp serve`. If the current release binary is absent it fails closed; it does not compile or fall back to `target/release/amai` from an old checkout. This separation preserves the existing development launcher contract and its proof.
+
+Use the current release binary's canonical config renderer so unrelated settings are merged atomically, `AMAI_AGENT_CODE` comes from the registered client manifest, and `AMAI_PROJECT_ROOT` is set explicitly for the selected checkout. Note that setting `AMAI_PROJECT_ROOT` is not by itself a separate PostgreSQL ACL/workspace identity; the memory access boundary is the registered principal and its workspace/policies.
+
+```bash
+REPO="$HOME/.local/share/amai/repo"
+BIN="$HOME/.local/share/amai/current/amai"
+"$BIN" mcp config --client codex \
+  --command "$REPO/scripts/run_mcp_release_stdio.sh" \
+  --cwd "$REPO" --project-root "$REPO" --output "$HOME/.codex/config.toml"
+"$BIN" mcp config --client vscode \
+  --command "$REPO/scripts/run_mcp_release_stdio.sh" \
+  --cwd "$REPO" --project-root "$REPO" --output "$HOME/.config/VSCodium/User/mcp.json"
+```
+
+For a workspace-specific VS Code config, set `--cwd`, `--project-root` and `--output` to that workspace/config path deliberately. Back up user config files before re-rendering, and inspect the managed `amai` entry plus its unrelated sibling settings afterwards. Updating a config does not restart an already running client: close/reload or reconnect its MCP server before claiming the client has adopted the new config.
+
+`./scripts/proof_mcp_release_launcher.sh` is an isolated test for release-path selection, environment/identity preservation and fail-closed behavior when the release is missing. On 2026-10-23, bounded live `initialize` + `tools/list` probes through the installed Codex and development VS Code release launchers each returned 21 tools, including `amai_memory_remember`, `amai_memory_recall` and `amai_memory_forget`. These probes establish the launcher/tools-list path, not that an interactive GUI has reconnected or that every memory policy decision is authorized.
+
+**Identity-isolation limitation:** `config/client_targets.toml` currently registers `AMAI_AGENT_CODE` by client family, so separate VS Code-family processes (including Code and VSCodium) may share the static `amai-mcp-v1-vscode` identity. The release launcher does not solve per-installation principal isolation, and `AMAI_PROJECT_ROOT` must not be treated as an ACL boundary. Do not represent same-client instances as private/isolated until the trusted per-installation principal registry and same-client A/B isolation tests are materialized. The open priority-0 remediation is `AMAI-20261023-074c424b` in `~/amai-workbench/tools/taskctl.sh list all`.
+
+## Workspace-bound client config and lifecycle ownership (2026-10-22)
+
+For the continuity clients Codex, Continue, Cline, OpenCode, and Kimi Code, the Amai helper checkout and the target project are separate identities. The MCP process is launched from the Amai checkout; `AMAI_PROJECT_ROOT` identifies the selected workspace. A workspace-local config must not accidentally launch scripts relative to that workspace, and a user-global config must not be silently rebound to a second active workspace. `config/client_targets.toml` remains the canonical source for client target paths and install scopes.
+
+Lifecycle verification evidence (2026-10-22): `scripts/proof_client_continuity_lifecycle.sh` covers OpenCode, Codex, Continue and Cline connect/reconnect/disconnect, unrelated-setting preservation, and shared-global-config conflicts. `scripts/proof_client_auto_startup_opencode_live.sh` creates a real headless OpenCode session via its local API, verifies the OpenCode session ID against the Amai ExecCtl lease owner, and checks a disabled-marker negative control without sending a model request. Kimi Code remains Tier-2 until the native CLI/session can be exercised; the synthetic dispatcher proof is not promoted to live evidence.
+
+Client config writes are serialized by target-path locks and use same-directory atomic replacement. Existing symlinks are preserved by updating their canonical target; dangling symlinks are rejected. Existing file permissions are preserved, newly created config files default to owner-only permissions, and files not owned by the current effective user/group fail closed. Removal of a managed server entry is guarded by the recorded fingerprint of that entry, not the entire config file, so unrelated user settings can change without invalidating ownership while edits to the Amai entry stop removal.
+
+The per-workspace lifecycle registry is stored under the private Amai client-lifecycle state root. It records the workspace root, client key, config path and canonical target, declared install scope, exact managed server-entry fingerprint, runtime artifact paths, and connected/disconnected status. A lifecycle journal serializes connect/disconnect for a given client/workspace/config identity. An unfinished transaction must be resumed before the opposite operation may proceed. OpenCode and Kimi Code use workspace-local disabled/in-progress markers; the Kimi SessionStart dispatcher selects the most-specific registered workspace and fails closed for inactive, unregistered, disabled, or in-progress workspaces.
+
+Codex and other user-global config targets can bind only one active workspace at a time. If the registry shows another active workspace sharing the same canonical user-global config path, a new binding is rejected rather than silently redirecting both workspaces. Disconnecting a user-global target that is shared by active workspace records requires explicit `--client-wide`; this disables the shared MCP entry and marks matching records disconnected. Workspace-local targets do not accept `--client-wide`.
+
+These controls establish atomic artifact/config lifecycle behavior and synthetic hook routing. They do not, by themselves, prove that a real client launches the hook automatically. Real-session Tier-1 status still requires observed startup from each actual client session.
+
+`bootstrap onboarding --client-only` materializes only the selected client's config/runtime artifacts and workspace instructions. It deliberately skips local stack bootstrap, host autostart, and memory-bridge installation. It is useful for isolated client integration and recovery work, but it does not certify automatic startup in a real client session. Disconnect removes only Amai-owned configuration/runtime artifacts and does not terminate already-running client processes; reload/close the client separately if its in-memory MCP session must end.

@@ -2351,3 +2351,73 @@ Dashboard и любые карточки должны только читать 
 - и как всё это связано между собой.
 
 Только тогда агент действительно перестанет терять линии задач при переключении контекста.
+
+
+## Extension 2026-10-23 — Graph-first Restore Authority & Evidence Dependency Graph
+
+This is a bounded extension over the existing graph-first task layer, not a second task roadmap
+and not a Stage 3 reopen. The objective is to make graph relationships usable for dependable
+restore and evidence reasoning while preserving PostgreSQL as canonical truth and ExecCtl as the
+current restore/control authority until a promotion gate passes.
+
+### Canonical task dependency edges
+
+- ami.task_node_edges stores typed directed edges with trust/lifecycle state, validity basis,
+  score, evidence, provenance references and temporal validity.
+- Composite endpoint foreign keys prevent cross-workspace/project/namespace edges in v1.
+  Cross-project transfer remains an explicit policy workflow, never an implicit graph edge.
+- ami.task_node_edge_events is the append-only lifecycle journal. Compare-and-set transitions
+  require expected prior edge/trust states and atomically append an audit event.
+- Database cycle protection covers depends_on, blocks and continues, serializes writes per
+  scope, and rejects cycles even for direct SQL inserts.
+
+### Versioned memory/code evidence dependencies
+
+- ami.evidence_nodes captures immutable references to memory_item, memory_provenance, code_document
+  and code_symbol revisions. Memory revisions include object version and policy/content fields;
+  code document and symbol revisions include the indexed file hash and source metadata.
+- ami.evidence_nodes_currentness and ami.task_evidence_edges_currentness calculate current/stale/
+  missing/expired/quarantined state from canonical source records. A changed source does not mutate
+  the old evidence node or silently retarget a task link.
+- ami.task_evidence_edges connects a task node to one captured evidence revision using an explicit
+  relation kind, trust state, lifecycle state, source event and evidence envelope. Composite foreign
+  keys enforce exact workspace/project/namespace parity.
+- Before creating or changing a link, the database locks the canonical source row and rechecks the
+  revision. A concurrent source update must either wait for the link and make it stale afterward,
+  or commit first and cause the link attempt to fail closed. Database triggers audit direct lifecycle
+  updates; a bounded stale audit records each expected/current revision transition idempotently.
+- Materialization is automatic in canonical source-write/indexer triggers and task-node insert or
+  binding-update triggers. A one-time schema-bootstrap backfill captures existing indexed sources;
+  revision migrations refresh dependent provenance. Current-only reads exclude stale links, stale
+  detection and new-revision links are generated automatically, and the startup/restore projection
+  consumes a bounded evidence preview without a user-operated CRUD workflow.
+
+### Restore projection contract
+
+- A synthetic root is projection-only and is not counted as a persisted task node or ledger entry.
+- Actual parent and pending-return edges are preserved when both endpoints are visible. Preview
+  edges must never dangle; omitted parent targets are explicitly recorded.
+- Persisted typed edges are surfaced only for the bounded visible node set, with trust and
+  projection-only semantics explicit.
+- Node and edge truncation are independently surfaced. Read failure, schema drift, legacy debt,
+  or control-invariant mismatch must fall back to ExecCtl.
+- The graph projection remains shadow-only (truth_claim=false). No automatic authority promotion
+  is permitted until the complete graph/ExecCtl parity and non-regression gate is implemented.
+
+### Acceptance sequence
+
+1. Schema/currentness and append-only audit contract pass in amai_test.
+2. Cycle-safe edge creation, compare-and-set transitions, stale-state rejection and scope isolation
+   pass targeted integration tests.
+3. A bounded cycle-safe traversal API is materialized and targeted-tested: it accepts explicit
+   start nodes and depth/node/edge budgets, rejects foreign-scope roots, returns no dangling edges,
+   and reports truncation plus a lower bound on omitted edges.
+4. Task-to-evidence dependencies are materialized for memory items, memory provenance, code
+   documents and code symbols through immutable revisioned nodes, exact-scope foreign keys, live
+   currentness views, and an append-only stale/lifecycle audit. Concurrent source mutation has a
+   deterministic row-lock proof; stale links fail closed and remain visible for diagnosis.
+5. Stress concurrent code-index refresh, source deletion/quarantine/expiry and policy/principal
+   admission; connect evidence refs to restore execution cards and retrieval explainability. Then run
+   hostile restore proofs, the full isolated suite, and applicable retrieval/latency non-regression
+   proofs before proposing a separate promotion gate.
+6. Only then propose a separate, explicit promotion gate. Until then ExecCtl remains authoritative.

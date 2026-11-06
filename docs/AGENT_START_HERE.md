@@ -1,5 +1,7 @@
 # Агент: старт, статус проекта и ближайший этап
 
+> **Current policy (2026-10-22):** Ollama/Gemma are removed from the active workflow. Do not run or require local Gemma/Ollama review or judge scripts. External benchmark datasets, judges, scorers and upstream parity are deferred until internal product readiness plus explicit owner authorization. Current readiness evidence is the isolated full test suite, local scope/isolation and negative-path proofs, local memory task matrix, and applicable local accuracy/performance/cold/load proofs. External benchmark notes below are historical/future-runbook material, not current gates or blockers.
+
 ## Зачем нужен этот документ
 
 Если агент впервые заходит в `Amai`, он должен быстро понять:
@@ -34,6 +36,10 @@
 
 ## Канонический алгоритм агента
 
+**После открытия `AGENTS.md`, до содержательной работы обязательно войди в командный контур:** прочитай `~/amai-workbench/COORDINATION.md`, затем выполни `~/amai-workbench/tools/taskctl.sh join <agent-id> <client> <lane> "<цель сессии>"`, сохрани выданный `SESSION_ID` и вызови `~/amai-workbench/tools/resync.sh <SESSION_ID>`. Проверь текущие задачи и аренды; сначала помоги с ожидающей независимой проверкой, затем подхватывай существующую задачу, а не создавай копию. Heartbeat — после значимого шага и не реже одного раза в 6 часов; 24 часа без подтверждения закрывают сессию как `stale` и возвращают незавершённую задачу в очередь. Полный протокол, история передачи и лимит хранения — в `~/amai-workbench/COORDINATION.md`.
+
+При подключении дополнительных ChatGPT-аккаунтов, приглашениях, распределении ролей, работе с общим project mailbox или восстановлении старой рабочей линии обязательно прочитать `.agents/skills/amai-multi-account-team/SKILL.md`. Он описывает полный порядок командной работы Amai через Chat2Agent и DevSpace; личные mailbox разных аккаунтов остаются изолированными.
+
 Если агент подключился к проекту и должен честно продолжать работу, он должен работать так:
 
 1. Открыть `AGENTS.md`.
@@ -48,6 +54,7 @@
    - есть ли blocker.
 6. Только потом открывать:
    - `ARCHITECTURE.md`;
+   - для активной graph-first работы: IMPLEMENTATION_STATUS.md section Graph-first Restore Authority & Evidence Dependency Graph, IMPLEMENTATION_GATES.md, and AMAI_TASK_TREE_PLAN.md;
    - `OPERATIONS.md`;
    - `AMAI_GLOBAL_MEMORY_ROADMAP.md`;
    - `MAINTAINABILITY_ENFORCEMENT.md`, если изменение stage-based, архитектурное или затрагивает critical zone; для остальных содержательных правок этот документ всё равно остаётся binding law, а не опцией;
@@ -61,9 +68,9 @@
    - перед изменением checkbox значимого этапа пройти `./scripts/maintainability_stage_close_guard.sh --json`;
    - если изменение маленькое и purely local, всё равно не нарушать `MAINTAINABILITY_ENFORCEMENT.md`; отсутствие отдельного gate-run не является разрешением игнорировать standard;
    - открыть matching section в `IMPLEMENTATION_GATES.md`;
-   - если для этапа уже есть готовый benchmark/proof harness, использовать сначала его;
-   - не ждать, пока пользователь отдельно напомнит про benchmark из подходящего bundle;
-   - если touched surface включает retrieval/vector lane, отдельно запускать и external/Qdrant bundle из `IMPLEMENTATION_GATES.md`;
+   - если для этапа уже есть готовый внутренний test/proof harness, использовать сначала его;
+   - не ждать, пока пользователь отдельно напомнит про обязательный внутренний proof из подходящего bundle;
+   - если touched surface включает retrieval/vector lane, запускать внутренние accuracy/scope/isolation/performance proofs; external/Qdrant evaluation deferred until product readiness;
    - если harness публикует результат в dashboard, после прогона проверить и dashboard surface;
    - если contour не surfaced в dashboard, а для него закреплён raw-result lane, использовать именно raw result;
    - не считать reduced-sample benchmark stage-close proof;
@@ -227,7 +234,7 @@
 Важная оговорка:
 - `closed` здесь означает `закрыто по внутреннему status/proof контурy проекта`;
 - если текущая задача требует свежий эксплуатационный verdict, агент обязан заново прогнать matching bundle из `IMPLEMENTATION_GATES.md`;
-- если fresh proof, dashboard/raw lane или external benchmark maturity не подтверждены, агент обязан пометить claim как `proof-refresh-required` или `not-fully-materialized`, а не повторять старый green verdict.
+- если fresh internal proof/dashboard/raw lane не подтверждены, агент обязан пометить claim как `proof-refresh-required` или `not-fully-materialized`; external benchmark maturity отдельно помечается как deferred/not evaluated и не блокирует product readiness.
 
 ### Что уже есть, но ещё не является полной целевой реализацией
 
@@ -250,8 +257,8 @@
 - полноценный graph-wide restore continuity beyond уже materialized `workspace_restore_pack`;
 - по-настоящему бесшовное продолжение длинной работы через новые client/runtime surfaces с
   несколькими старыми линиями работы; continuity restore уже переносит контекст, но live-доказательство автоматического запуска `amai_continuity_startup` на каждом клиенте остаётся за рамками этого baseline.
-- external long-term memory benchmark registry из `IMPLEMENTATION_GATES.md` уже surfaced как отдельный prep/proof contour, но не как полный scored maturity verdict: LongMemEval/MemoryAgentBench/LoCoMo и AMA-Bench имеют guarded normalized cases, `external-memory-run/score` покрыты synthetic smoke, LongMemEval, AMA-Bench и bounded `MemoryAgentBench / conflict_resolution` plus `long_range_understanding` and `test_time_learning` имеют initial, dataset-specific runtime+baseline-score proof, а benchmark-grade claim всё ещё требует full dataset runtime+score proof, semantic retrieval precision и upstream parity.
-- bounded `MemoryAgentBench / accurate_retrieval` теперь тоже materialized как отдельный blocked profile, но честная measured truth на primary local semantic lane отрицательная: current bounded runtime+score slice завершается с `3/3` baseline answers и уже без benchmark-specific shaping (`query_override_cases=0`, `window_override_cases=0`, `answer_extraction_cases=0`, `benchmark_specific_shaping_present=false`, `generic_runtime_maturity=true`), при этом runtime proxy/accounting остаются mixed (`retrieval_answer_cases=2`, `fallback_scan_cases=1`, `top_ranked_relevant_retrieval_cases=2`, `gold_answer_supported_retrieval_cases=0`, `top_ranked_structural_fact_supported_cases=0`), а repo-owned local semantic retrieval judge on the ranked preview set gives `question_relevant_cases=0/3` and `gold_answer_supported_cases=0/3`. Profiling-guided runtime hardening additionally dropped the current bounded cold first-case `index_project_ms` to about `0.87s` and bounded `total_case_ms.avg` to about `0.91s`, but this still remains bounded-only latency evidence rather than latency-grade maturity. Поэтому contour остаётся blocker-visible: baseline score perfect, но retrieval-distribution/semantic-support maturity не доказана и upstream scorer parity всё ещё отсутствует.
+- external long-term memory benchmark registry из `IMPLEMENTATION_GATES.md` intentionally deferred until product readiness. Historical LongMemEval/MemoryAgentBench/LoCoMo/AMA-Bench prep and bounded-run notes below are provenance only; do not run or refresh them before explicit post-readiness authorization. Their absence does not block internal product readiness.
+- Historical only: the old bounded `MemoryAgentBench / accurate_retrieval` profile recorded mixed retrieval-support results. It is not current release evidence, is not to be rerun before product readiness, and does not block the internal release gate.
 - Queue 1 scientific benchmark honesty ещё не равна финальному automatic promotion: measured approval остаётся human-gated.
 - Queue 4 regression explain surface production-visible, но measured regression quality на live sample остаётся `insufficient_sample`, пока не накоплен двусторонний sample contour.
 - Queue 5 capacity forecast surface production-visible только как forecast-only/read-only contour; exact live window values из `observe snapshot` не являются долговечным implementation-status claim.
@@ -350,7 +357,7 @@ Seamless переход через continuity restore уже materialized: но�
 
 Что это значит practically:
 - если claim уже закрыт, но fresh proof не прогнан в текущей рабочей линии, он не должен звучать как свежий green verdict;
-- если claim закрыт только внутренним harness или только external prep/synthetic smoke proof без real benchmark runtime+score lane, его нельзя называть внешне benchmark-grade;
+- external prep/synthetic smoke and bounded benchmark artifacts are not current product-readiness evidence; do not claim external benchmark-grade maturity before a separately authorized post-readiness evaluation;
 - если runtime surface возвращает `insufficient_sample`, `pending_human_review`, `blocked`, `partial` или `proof-refresh-required`, документация должна показывать именно это состояние;
 - если proof реально красный, соответствующий checkbox или status claim должен быть снят до исправления и повторной проверки.
 
@@ -358,11 +365,11 @@ Fresh proof-refresh 2026-04-24:
 - `proof_benchmark_contamination_preflight.sh` is green;
 - `proof_mcp_task_matrix.sh` is green after strict-heavy contamination preflight and explicit failed-run artifact handling;
 - `proof_observability.sh` is green; dashboard `MCP task matrix compare` no longer degrades to `ещё нет данных`;
-- `proof_memory_external_benchmarks.sh` is green for dataset download, adapter workspace preparation, normalized case preparation and one synthetic runtime+baseline-score smoke only; it is explicitly not a full scored external benchmark verdict;
+- Historical/deferred only: previous `proof_memory_external_benchmarks.sh` runs covered dataset prep and synthetic smoke; do not rerun or count them toward current product readiness;
 - therefore Stage 10 is again fresh-green, while historical red runs remain useful root-cause context only.
 
 Fresh proof-refresh 2026-04-25:
-- `proof_memory_external_benchmarks.sh` reran green in the same prep/synthetic-smoke boundary only.
+- Historical/deferred record: `proof_memory_external_benchmarks.sh` previously ran in the prep/synthetic-smoke boundary; it is not part of the current workflow.
 - MemoryAgentBench prep produced multi-GiB normalized/request artifacts, so agents must not treat this proof as a cheap recurring full benchmark runtime or as external maturity.
 - `proof_observability.sh` reran green for Queue 4/5 read-only dashboard/raw snapshot guardrails only. It does not prove measured regression quality or durable capacity-quality numbers.
 
@@ -378,7 +385,7 @@ Fresh bounded real runtime 2026-04-26:
 - продолжать писать, что ближайший этап `Этап 8` или `Этап 1`;
 - считать Stage 0-10 fresh-green без matching fresh proof bundle и dashboard/raw parity;
 - принимать old docs line anchors за source-of-truth;
-- замалчивать remaining external benchmark maturity gap after prep/synthetic-smoke/bounded-real proof;
+- запускать external datasets/judges/scorers до product readiness и отдельного разрешения владельца;
 - выдавать advisory/projection surfaces за truth-authoritative runtime.
 
 ## Короткая карта внедрения

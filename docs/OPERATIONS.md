@@ -252,6 +252,23 @@ Proof-refresh 2026-04-25: `./scripts/proof_memory_bridge_search.sh` и
 `cargo test --quiet --bin memory` прошли зелёно. Это подтверждает release bridge
 output/explainability contract, но не заменяет отдельные retrieval-quality proofs.
 
+Compatibility bridge forget contract:
+- `memory forget <memory-card-id> --project <project-code> [--namespace continuity] [--reason ...]`
+  delegates to `amai memory forget-card` and uses the registry-bound `amai-cli-v1` principal;
+- forgetting is an audited retraction, never a row delete;
+- the common `forget_memory_card_with_admission` path is shared with MCP and rechecks active
+  identity, read admission, exact scope and ownership/most-specific `can_delete` in the same SQL
+  statement that locks, retracts, and writes the audit transition;
+- the state change and audit record are atomic; a repeated or denied forget leaves the card and
+  its transition history unchanged;
+- read/write/delete grants bound to a role or team fail closed when that role/team is disabled;
+  isolated integration coverage tests role- and team-bound cross-project read/write grants and
+  foreign-card delete grants after deactivation;
+- vector cleanup failure is surfaced as deferred cleanup and does not roll back the authoritative
+  PostgreSQL retraction;
+- `scripts/test_isolated.sh cli_forget_retracts_owned_cards_and_fails_closed_for_foreign_scope_or_owner`
+  is the isolated integration proof for authorization, cross-project denial, and audit materialization.
+
 Если нужен cheap remote/smoke contour под слабый VPS:
 
 ```bash
@@ -847,8 +864,11 @@ cargo run -- project register \
   не превращался в почти абсолютный path с `..`;
 - если тот же физический корень уже зарегистрирован под другим `project code`, команда обязана завершиться ошибкой;
 - использовать alias-path вроде `../Art` вместо уже зарегистрированного абсолютного `repo_root` запрещено: это не новый проект, а конфликт регистрации.
-- использовать вложенную подпапку уже bound project root как новый проект запрещено: path-based startup
+- использовать произвольную вложенную подпапку уже bound project root как новый проект запрещено: path-based startup
   должен трактовать её как child/descendant hint и вернуть canonical project root;
+- исключение только для восстановления exact root, который уже принадлежал тому же project code и сейчас
+  отмечен `relocated_from`: явный `project register` может вернуть его в primary, сохранив текущий root
+  как `relocated_from`. Неподтверждённые child paths по-прежнему fail-closed;
 - если переданный root является parent hint для ровно одного child/relocated binding, он резолвится в
   этот project и возвращает canonical `ami.projects.repo_root`; если таких child bindings несколько,
   resolve обязан fail-closed как ambiguous;
@@ -1827,9 +1847,9 @@ cargo run --release -- verify degradation
 Эти цифры относятся именно к `hot cached retrieval`.
 Cold/full path нужно оценивать отдельно через оба контура:
 - `./scripts/proof_performance.sh` для micro cold retrieval contour;
-- `./scripts/proof_cold_benchmark.sh` для proof full-cold contour;
-- `./scripts/proof_cold_benchmark_self_contained.sh` для repo-local self-contained contour;
-- `./scripts/proof_cold_benchmark_canonical.sh` для canonical large repo-pool contour, который имеет право обновлять `Cold End-to-End Benchmark / latest_cold_path_benchmark`.
+- `./scripts/proof_cold_benchmark_self_contained.sh` для isolated repo-local self-contained contour до product readiness;
+- `./scripts/proof_cold_benchmark.sh` только если sibling repo `../my_langgraph_agent` существует и подготовлен в test contour;
+- `./scripts/proof_cold_benchmark_canonical.sh` использует remote Git repo pool и отложен до product readiness и отдельного разрешения; до этого не запускать и не обновлять `Cold End-to-End Benchmark / latest_cold_path_benchmark`.
 Проверять только один из них недостаточно.
 
 ## Token benchmark proof
@@ -1897,7 +1917,7 @@ cargo run --release -- verify token-benchmark \
 - проверяет explain path по alias и по human-readable benchmark name;
 - fail-ит, если benchmark registry или CLI drift-нули.
 
-Отдельно materialized и внешний retrieval/vector readiness contour:
+Отдельно описан future external retrieval/vector evaluation contour. **Не запускать до product readiness и отдельного явного решения владельца.** Команды ниже сохранены как future runbook; они не входят в текущий pre-release gate:
 
 ```bash
 cargo run -- benchmark external-check
@@ -1911,24 +1931,24 @@ cargo run -- benchmark external-harvest --benchmark vectordbbench --dataset dbpe
 ./scripts/proof_external_benchmark_adapter.sh
 ```
 
-Это не замена `Amai` end-to-end benchmark-ам.
-Его задача уже другая:
+Это future optional evaluation contour, не текущая release-readiness проверка и не замена внутренним `Amai` end-to-end proof-ам.
+После product readiness и отдельного разрешения его задача будет:
 - проверить, что эта машина готова к внешним comparative benchmark-ам;
 - честно развести:
   - `general framework + adapter`
   - `ANN core ceiling`
   - `payload/filter pressure`.
 
-External long-term memory имеет отдельные proof lanes:
+External long-term memory has separate deferred proof lanes. Do not run these commands before product readiness and explicit owner authorization:
 
 ```bash
 ./scripts/proof_memory_external_benchmarks.sh
 ./scripts/proof_memory_external_real_bounded.sh
 ```
 
-Первый proof закрывает dataset/source prep, adapter workspace, normalized cases и synthetic runtime/score smoke. Второй proof закрывает только bounded, dataset-specific LongMemEval runtime+baseline-score evidence: real requests, predictions, status, metrics and score for `AMAI_EXTERNAL_MEMORY_REAL_LIMIT` cases. Relaxed retrieval retry в этом proof означает только retrieval participation, а не semantic precision. Ни один из этих proof-ов не доказывает official upstream scorer parity или full external benchmark-grade maturity.
+Если после product readiness и отдельного разрешения владельца external evaluation будет возобновлена: первый proof закрывает dataset/source prep, adapter workspace, normalized cases и synthetic runtime/score smoke. Второй proof закрывает только bounded, dataset-specific LongMemEval runtime+baseline-score evidence: real requests, predictions, status, metrics and score for `AMAI_EXTERNAL_MEMORY_REAL_LIMIT` cases. Relaxed retrieval retry в этом proof означает только retrieval participation, а не semantic precision. Ни один из этих proof-ов не доказывает official upstream scorer parity или full external benchmark-grade maturity. До такого разрешения эти proof-ы не запускать.
 
-Текущий канонический порядок для Amai:
+Планируемый порядок внешней оценки после product readiness (не выполнять сейчас):
 - `VectorDBBench`
   - как первый apples-to-apples framework для vector/filter layer;
 - `ann-benchmarks`

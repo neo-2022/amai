@@ -47,6 +47,18 @@
 - transcript/history чата для `Amai` — это input/projection surface, а не source of truth;
 - истина о памяти, continuity и рабочем состоянии живёт в `Amai`.
 
+## Graph-first restore and evidence dependency extension (active)
+
+The task graph is being extended with immutable, revisioned evidence references to memory items,
+memory provenance, indexed code documents and code symbols. Currentness is evaluated against the
+canonical source at read time; stale links are visible for diagnosis but excluded from current-only
+reads, and concurrent writes are serialized against source-row changes. The database records
+lifecycle/staleness audit events.
+
+This is not yet a replacement for ExecCtl. Graph-first restore remains shadow-only until the
+explicit control-invariant parity and non-regression gate passes. The implementation status and
+acceptance requirements live in docs/IMPLEMENTATION_STATUS.md and docs/IMPLEMENTATION_GATES.md.
+
 ## Когда этот документ обязательно обновлять
 
 Этот обзор нельзя оставлять stale после больших смысловых сдвигов проекта.

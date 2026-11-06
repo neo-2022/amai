@@ -1,6 +1,10 @@
 # Memory Bench Runbook
 
-This runbook prepares Amai for external memory benchmarks without introducing Python-only core paths.
+> **DEFERRED — DO NOT RUN BEFORE PRODUCT READINESS.** This is a future evaluation runbook and historical artifact catalog, not part of the current development/release gate. Do not download external datasets, execute external benchmark suites, invoke external judges/scorers, or refresh these artifacts until internal product readiness is established and the owner explicitly authorizes a separate post-readiness evaluation. Internal tests, local retrieval/isolation proofs, and local performance/cold/load checks are the current readiness evidence.
+>
+> **Ollama/Gemma are removed from the active workflow.** Local Ollama/Gemma judge/review lanes described below are deprecated and must not be run or counted as current evidence. Their unavailability is not a blocker.
+
+This deferred runbook documents a future optional external-memory evaluation path without introducing Python-only core paths. It is not used before product readiness.
 
 Status-truth boundary:
 - `cargo run -- benchmark external-check` is a source/tool preflight only; unstable upstream probes may be marked blocked/timeout and must not be interpreted as Amai runtime/evaluator maturity.
@@ -16,8 +20,8 @@ Status-truth boundary:
 - `./scripts/proof_memory_external_official_judge_live_balanced.sh` is the six-type bounded operator lane: it selects one raw `longmemeval_s_cleaned` record for each official LongMemEval question type, normalizes through `external-memory-prepare --source-path`, runs Amai predictions for those six cases, then delegates to the same official judge live guard.
 - Official LongMemEval judge provenance is now fail-closed on endpoint identity too: the default official lane requires `https://api.openai.com/v1`. Any other OpenAI-compatible relay/proxy endpoint must block the official lane by default with `official_judge_api_base_url_not_official`; only the explicit local proof/debug override may use a non-official base URL, and those artifacts must stay non-official provenance.
 - `./scripts/proof_memory_external_provider_diagnostic.sh` is the provider-path diagnostic lane for this gap: it probes `/models`, `/responses`, and `/chat/completions` on a configured OpenAI-compatible base URL, proves whether the provider is live for the current client model, and separately shows whether the official LongMemEval judge model/path is actually available there. This is diagnostic truth only; it must not be cited as official judge execution or upstream parity evidence.
-- `./scripts/proof_memory_external_local_gemma_judge_live_balanced.sh` is the provider-independent local judge lane: it selects one raw `longmemeval_s_cleaned` record for each official LongMemEval question type, normalizes through `external-memory-prepare --source-path`, runs six Amai predictions, judges them through local Ollama chat (default `gemma4:e4b`), and then reconciles that local eval log through `external-memory-local-score`. This lane is intentionally non-official: it must keep `official_upstream_provenance_eligible=false` and `official_upstream_scorer_parity=false`, and it may be cited only for local regression/diagnostic evidence.
-- `./scripts/proof_memory_external_local_semantic_retrieval_judge.sh` is the bounded repo-owned semantic retrieval lane: it consumes `cases.jsonl` plus runtime `*.case-metrics.jsonl`, judges the ranked preview set through local Ollama (default `gemma4:e4b`), writes per-case JSONL plus `external_memory_local_semantic_retrieval_judge_v2`, and is the primary bounded retrieval-relevance/support proof layer for the `proof_memory_external_real_bounded*.sh` scripts. It also fail-closes on empty cases/case-metrics, blank base URL or model, and case-metric bench/dataset mismatches before any live judge attempt, while malformed ranked preview rows surface as `case_blocker_counts` instead of being silently accepted. It is intentionally non-official and ranked-preview-set-scoped.
+- DEPRECATED/HISTORICAL ONLY (do not run): `./scripts/proof_memory_external_local_gemma_judge_live_balanced.sh` and its local judge/scoring artifacts are retired and are not part of the active workflow.
+- DEFERRED UNTIL POST-READINESS AUTHORIZATION (do not run now): `./scripts/proof_memory_external_local_semantic_retrieval_judge.sh` is a legacy external-evaluation judge contour. Its old local-model dependency has been removed from the active workflow; this script is not current readiness evidence.
 - `./scripts/proof_memory_external_official_score_reconcile.sh` proves the Rust-only official LongMemEval eval-log reconciliation lane: it reads upstream-style `evaluate_qa.py` JSONL output, checks the `gpt-4o-2024-08-06` label contract, computes official-style overall/task-averaged/abstention metrics, and keeps live judge parity fail-closed.
 - It does not prove full external benchmark-grade memory maturity.
 - Full maturity requires real benchmark runtime predictions, real benchmark scoring across the materialized datasets, and upstream scorer parity where the upstream benchmark has its own scorer.
@@ -70,7 +74,7 @@ Accepted evidence boundary:
 - `proof_memory_external_official_judge_live_balanced.sh` may be cited only as six-type bounded live-operator evidence. It proves official question-type coverage for the bounded sample and source-path normalization, not representative dataset distribution or full LongMemEval maturity.
 - `external-memory-official-score.boundary_version` is currently `external_memory_official_score_reconciliation_v1`; a reconciled output requires all six LongMemEval question types, `autoeval_label.model = gpt-4o-2024-08-06`, matching `question_id` values, and no invalid/missing eval-log records.
 - `external-memory-official-score.official_upstream_scorer_parity` must remain `false` until live official judge provenance and a full dataset runtime+score lane are proven. A valid eval-results JSONL file proves only that the official log contract can be consumed and summarized.
-- `external-memory-local-judge.boundary_version` is currently `external_memory_local_judge_execution_v1`; it reuses the embedded upstream LongMemEval prompt templates but executes them through local Ollama chat, writes `local_judge_provenance`, and must always keep `official_upstream_provenance_eligible=false` and `official_upstream_scorer_parity=false`.
+- Historical/deprecated only: `external-memory-local-judge.boundary_version` (`external_memory_local_judge_execution_v1`) belongs to a retired local judge lane. Ollama/Gemma are not used; these artifacts are not current evidence and the lane must not be run.
 - `external-memory-local-score.boundary_version` is currently `external_memory_local_score_reconciliation_v1`; a reconciled output requires all six official LongMemEval question types, matching `question_id` values, valid `autoeval_label` records and, when requested, a matching local model label. `metrics.abstention_accuracy` may be `null` when the curated proof slice has `abstention_count=0`; that is a truthful local-slice result, not a contract failure.
 
 Proxy relevance limitations:
@@ -97,11 +101,11 @@ Current claim inventory:
 - official judge execution/log proof surface: `./scripts/proof_memory_external_official_judge.sh`;
 - bounded official judge live-operator proof surface: `./scripts/proof_memory_external_official_judge_live_bounded.sh`;
 - balanced six-type official judge live-operator proof surface: `./scripts/proof_memory_external_official_judge_live_balanced.sh`;
-- balanced local Gemma judge proof surface: `./scripts/proof_memory_external_local_gemma_judge_live_balanced.sh`;
+- deprecated historical artifact only (not runnable/current evidence): `./scripts/proof_memory_external_local_gemma_judge_live_balanced.sh`;
 - official score reconciliation proof surface: `./scripts/proof_memory_external_official_score_reconcile.sh`;
 - raw lane: `state/external-benchmarks/memory/**/latest/{cases,requests,manifest}.json*`, synthetic predictions/score output, and bounded real outputs under `tmp/external-memory-real-bounded/`;
-- accepted freshness: 2026-04-25 bounded prep rerun, 2026-04-26 bounded real LongMemEval runtime+baseline-score proof, plus 2026-06-01 local Ollama/Gemma balanced judge proof;
-- downgrade rule: any wording that implies benchmark-grade long-term memory maturity before real predictions, real scoring and upstream scorer parity must be marked `external-maturity-gap` or `proof-refresh-required`.
+- historical artifact dates are provenance only and do not represent current release-readiness evidence; prior Ollama/Gemma artifacts are deprecated and not used;
+- current policy: external benchmark work is deferred until product readiness; do not run the commands below before explicit owner authorization. No external benchmark-grade maturity claim may be made from historical artifacts.
 
 ## Benchmarks
 

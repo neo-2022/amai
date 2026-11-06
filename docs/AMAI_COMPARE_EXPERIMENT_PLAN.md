@@ -144,7 +144,7 @@
 - `session_id`;
 - `agent_label` для человека;
 - `model`;
-- `runtime_adapter` (через какой runtime/API идёт вызов: OpenAI, Anthropic, Ollama, OpenAI-compatible gateway и т.д.);
+- `runtime_adapter` (через какой поддерживаемый runtime/API идёт вызов: hosted provider API или OpenAI-compatible gateway);
 - `model_provider` (чей это model/backend бренд, если он вообще отделим от runtime);
 - `execution_mode` (где реально крутится модель: `local`, `cloud`, `hybrid`);
 - `repo_root` или другой project binding (привязка к проекту), если есть;
@@ -680,7 +680,9 @@ Online compare surface и benchmark compare surface должны хранить�
 - явные подписи метрики над benchmark-графиком;
 - touch-friendly открытие подсказок по benchmark-кнопкам, не только hover.
 
-### Этап 3. Качественные benchmark-контуры
+### Этап 3. Качественные benchmark-контуры (после product readiness; deferred)
+
+Этот этап не входит в pre-release product-readiness gate. Не скачивать внешние датасеты и не запускать внешние scorers/judges до отдельного решения владельца после достижения внутренней готовности.
 
 - группа benchmark-кнопок `Качество`;
 - `MCP-задачи агента`;
@@ -691,9 +693,9 @@ Online compare surface и benchmark compare surface должны хранить�
 - LoCoMo;
 - отдельные quality summary и quality verdicts над графиком.
 
-### Этап 4. Следующий слой
+### Этап 4. Следующий слой (post-readiness, optional)
 
-- AgentBench / AssistantBench / FACTS Grounding как следующие benchmark-контуры;
+- AgentBench / AssistantBench / FACTS Grounding как возможные будущие benchmark-контуры после отдельного разрешения;
 - coding-agent benchmark-кнопки после стабилизации базового compare-режима;
 - multi-agent summary как отдельный слой, но не вместо основного графика.
 

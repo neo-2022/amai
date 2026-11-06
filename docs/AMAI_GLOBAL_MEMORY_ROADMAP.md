@@ -1709,7 +1709,7 @@ Retrieval не должен сразу прыгать в сырые логи и 
 - утверждения ниже считаются валидными только после такой сверки:
   - named forgetting jobs surfaced в runtime через `memory run-job --job-kind ...`;
   - `de_duplication_job`, `compaction_job`, `pruning_job`, `cold_archive_job`, `revalidation_job` исполняются как first-class CLI contour;
-  - `summarization_job` materialized как explicit no-op contract, а не скрытое отсутствие реализации.
+  - `summarization_job` materialized как реальная `episode-summarization-v1`: детерминированные digest-карточки с provenance и fingerprint источников (изменение текста/evidence без смены ID вызывает refresh), idempotent refresh, supersede предыдущей версии, отзыв сводок при утрате eligible-источников, periodic sweep и последующее индексирование. До введения sensitivity-aware retrieval разрешены только публичные source items.
 
 И отдельно правило:
 - forgetting должен быть explainable;

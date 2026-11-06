@@ -9,13 +9,13 @@
 
 ## Главный закон этого документа
 
-Если для этапа уже существует готовый benchmark, proof-script или measured matrix harness, агент обязан сначала использовать именно его.
+Если для этапа уже существует готовый внутренний benchmark, proof-script или measured matrix harness, агент обязан сначала использовать именно его. External benchmark suites остаются deferred до product readiness.
 
 То есть:
-- готовые benchmark/proof контуры обязательны;
+- применимые внутренние test/proof контуры обязательны; external benchmark suites are deferred until product readiness;
 - ad-hoc локальная проверка может быть только дополнением;
-- локальная самопроверка не заменяет существующий benchmark-harness;
-- если harness подходит этапу, без него этап нельзя честно закрывать.
+- локальная самопроверка не заменяет существующий применимый внутренний benchmark/proof harness;
+- если внутренний harness подходит этапу, без него этап нельзя честно закрывать; external harnesses до product readiness не требуются.
 - checkbox этапа нельзя закрывать после одного удобного blocking-proof;
 - сначала обязателен весь уже materialized и подходящий для этапа набор harness;
 - если изменение задевает соседний shared contour того же этапа
@@ -71,38 +71,46 @@
    - debug/fix;
    - retest.
 
+## Client onboarding / continuity lifecycle bundle
+
+Если изменение затрагивает MCP client config, connect/reconnect/disconnect, managed startup instructions, native hooks или workspace/global config ownership, использовать существующие proofs:
+
+- `./scripts/proof_client_continuity_lifecycle.sh` — isolated connect/reconnect/disconnect, preservation of unrelated settings, guarded edits, and shared Codex/Cline user-global config conflicts; Continue workspace-local behavior is included.
+- `./scripts/proof_client_auto_startup_opencode.sh` — isolated OpenCode artifacts/startup contract; synthetic-only.
+- `./scripts/proof_client_auto_startup_kimi_code.sh` — isolated Kimi dispatcher/config contract; synthetic-only.
+- `./scripts/proof_client_auto_startup_opencode_live.sh` — when the OpenCode CLI is installed, actual headless `session.created` hook evidence, exact session-ID/ExecCtl lease-owner equality, and disabled-marker negative control. It creates a local OpenCode session but does not invoke a model and does not certify GUI/TUI interaction.
+
+Truth boundary: a synthetic Kimi dispatcher test does not establish a native Kimi Code SessionStart. Kimi Code remains Tier-2 until the actual CLI/session is available and its session anchor and negative control pass. Do not close the required-return workline or report task-wide Tier-1 while that native evidence is missing.
+
 ## Канонический benchmark registry
 
 Этот список нужен затем, чтобы агент не выбирал benchmarks по памяти и не ждал напоминаний пользователя.
 
 ### Retrieval / memory bundle
 
-Если изменение задевает retrieval, scope filtering, visibility, relation graph, context pack, truth/artifact split, dashboard benchmark surface или любую memory-plane производительность, обязательны:
+Если изменение задевает retrieval, scope filtering, visibility, relation graph, context pack, truth/artifact split, dashboard benchmark surface или любую memory-plane производительность, обязательны применимые внутренние proof-ы:
 - `./scripts/proof_performance.sh`
 - `./scripts/proof_accuracy.sh`
 - `./scripts/proof_load.sh`
 - `./scripts/proof_memory_task_matrix.sh`
-- `./scripts/proof_cold_benchmark.sh`
-- `./scripts/proof_cold_benchmark_self_contained.sh`
-- `./scripts/proof_cold_benchmark_canonical.sh`
-- `./scripts/proof_memory_external_benchmarks.sh`
+- `./scripts/proof_cold_benchmark_self_contained.sh` (isolated, repo-local pre-readiness cold proof)
+- `./scripts/proof_cold_benchmark.sh` only when its configured sibling repository exists and is explicitly prepared in the isolated contour; absence of `../my_langgraph_agent` is not a product blocker
+- `./scripts/proof_cold_benchmark_canonical.sh` is deferred until product readiness because it materializes a repo pool with remote Git clones; do not run it before explicit post-readiness authorization
 - dashboard-check через `/api/dashboard` для:
   - `Hot Load Benchmark / latest_retrieval_load_hot`
   - `Hot Retrieval Benchmark / latest_retrieval_hot`
   - `Cold End-to-End Benchmark / latest_cold_path_benchmark`
   - `Accuracy / Isolation Verification / latest_retrieval_accuracy`
 
-### External vector / Qdrant bundle
+### Internal vector / Qdrant regression bundle
 
-Если изменение задевает vector path, semantic retrieval, Qdrant integration, external compare-layer или benchmark-Qdrant contour, обязательны:
-- `./scripts/proof_external_benchmark_env.sh`
-- `./scripts/proof_external_benchmark_adapter.sh`
-- raw harvest/result verdict для `VectorDBBench / QdrantLocal`
+Если изменение задевает vector path, semantic retrieval, Qdrant integration или scope filtering, до product readiness обязательны внутренние проверки по риску изменения:
+- `./scripts/proof_memory_task_matrix.sh`
+- `./scripts/proof_accuracy.sh`
+- `./scripts/proof_performance.sh`
+- relevant scope/isolation and negative-path proofs.
 
-Правило:
-- если `benchmark_qdrant` surfaced в `/api/dashboard`, его надо перепроверять и там;
-- если `benchmark_qdrant` сейчас `null`, нельзя делать вид, что dashboard-check был выполнен;
-- в таком случае источником истины считается raw harvest/result verdict external contour.
+External VectorDBBench / ANN datasets, external harvest and external adapter proofs are deferred until product readiness and explicit owner authorization. They are not pre-release gates. Если legacy external benchmark card already exists in a dashboard snapshot, it is historical/deferred data and must not be presented as a current release-readiness verdict.
 
 ### Token / compare bundle
 
@@ -113,22 +121,21 @@
 - `./scripts/proof_token_art_live_turn_savings.sh`
 - `./scripts/proof_benchmark_matrix.sh`
 
-### External memory benchmark registry (обязательно подключить)
+### External memory benchmark registry (deferred until product readiness)
 
-Эти бенчи обязательны для зрелости memory-плана Amai. Пока они не materialized в repo,
-нельзя закрывать этапы, где требуется долгосрочная память и агентная причинность.
-Если harness ещё нет, добавляем его и фиксируем источники данных.
+LongMemEval, AMA-Bench, MemoryAgentBench, LoCoMo, official upstream scorers and external judge providers are intentionally deferred until the product reaches internal product readiness and the owner explicitly authorizes a post-readiness evaluation. Do not download external datasets, run external benchmark harnesses, invoke external judges, or spend time on scorer parity during pre-release implementation.
 
-Текущая status-truth оговорка:
-- для уже отмеченных Stage 0-10 checkbox-ов отсутствие этих external harnesses не должно молча превращаться в fake-green external benchmark maturity;
-- пока registry/harness/source/real-runtime/real-score/upstream-parity lane не materialized, любой claim вида `external benchmark-grade long-term memory` обязан маркироваться как `proof-refresh-required` или `external-maturity-gap`;
-- если fresh audit показывает, что конкретный stage был закрыт только на внутреннем fixture/proof bundle при обязательном external benchmark requirement, `IMPLEMENTATION_STATUS.md` обязан явно отделить `internal-stage-closed` от `external-benchmark-maturity-not-proven`;
-- если fresh external harness после materialization падает, соответствующий stage claim снимается до root-cause, fix и повторного proof.
+Pre-release readiness is established through internal source-of-truth checks, the isolated full test suite, scope/isolation and negative-path proofs, local memory task matrix, and applicable local accuracy/performance/cold/load proofs. External benchmark maturity is not a prerequisite for internal stage closure or product readiness.
 
-Итог:
-- внутренний stage checkbox не заменяет external memory benchmark maturity;
-- external registry не является декоративным roadmap пунктом;
-- команда должна materialize-ить его как отдельный proof contour или честно держать gap открытым.
+Truth boundary:
+- do not claim external benchmark-grade maturity before an authorized external evaluation actually runs;
+- existing registry/harness/source/real-runtime/real-score/upstream-parity notes below are historical/future-runbook material only, not active pre-release instructions;
+- do not refresh, download, score, or promote those artifacts until product readiness and explicit authorization;
+- after readiness, external benchmark evaluation may be planned as a separate optional workstream, with its own scope, budget, privacy and provider approvals.
+
+#### Historical implementation notes (future-only; do not execute before product readiness)
+
+The detailed dataset/scorer requirements below are retained as future-runbook provenance. They apply only if external evaluation is explicitly authorized after product readiness; they are not current stage-close or release gates.
 
 Fresh status 2026-04-24:
 - `./scripts/proof_memory_external_benchmarks.sh` теперь является proof для `download + adapter workspace + normalized case preparation + synthetic runtime/score smoke`, а не для полного scored benchmark verdict;
@@ -146,12 +153,12 @@ Fresh bounded real runtime 2026-04-26:
 - `./scripts/proof_memory_external_real_bounded_ama_bench.sh` materializes bounded, dataset-specific AMA-Bench execution evidence: limited `ama_bench_manual` normalized cases, real `external-memory-run` predictions, runtime status/case metrics and `external-memory-score` baseline output, while keeping `official_scorer_boundary.source_kind=official_scorer_contract_unavailable`.
 - `./scripts/proof_memory_external_real_bounded_memoryagentbench.sh` materializes bounded, dataset-specific MemoryAgentBench execution evidence: limited `memoryagentbench_conflict_resolution`, `memoryagentbench_long_range_understanding`, and `memoryagentbench_test_time_learning` normalized cases, real `external-memory-run` predictions, runtime status/case metrics and `external-memory-score` baseline output, while keeping `official_scorer_boundary.source_kind=official_scorer_contract_unavailable`. Fresh reruns also materialize and bounded-proof-check the joint invariant `top_ranked_relevance_and_gold_answer_supported_retrieval_cases <= top_ranked_gold_answer_supported_retrieval_cases` for these named profiles, and now fail-closed on explicit boolean-typed `runtime_corpus_sha256` / `runtime_corpus_reused_from_previous_case` fields. On the current default bounded limit (`AMAI_EXTERNAL_MEMORY_REAL_LIMIT=3`), the bounded truth is profile-specific: `conflict_resolution` and `test_time_learning` must show one corpus hash with `2/3` reused cases and `index_project_ms=0` on the reused cases, while `long_range_understanding` must show three distinct corpus hashes with `0/3` reused cases. This is a bounded proof requirement for those datasets, not a general promotion gate or cache maturity claim.
 - `./scripts/proof_memory_external_real_bounded_memoryagentbench_accurate_retrieval_blocked.sh` materializes the bounded `memoryagentbench_accurate_retrieval` slice as a still-blocker-visible contour, and the benchmark-specific shaping blocker is indeed gone in the bounded run. But the truthful retrieval story is explicitly split: on the current default bounded limit (`AMAI_EXTERNAL_MEMORY_REAL_LIMIT=3`), the slice carries perfect baseline answers while the primary local semantic retrieval lane stays negative (`question_relevant_cases=0/3`, `gold_answer_supported_cases=0/3`). The runtime proxy surfaces are mixed rather than uniformly positive: `retrieval_answer_cases=2`, `fallback_scan_cases=1`, `top_ranked_relevant_retrieval_cases=2`, `gold_answer_supported_retrieval_cases=0`, `top_ranked_structural_fact_supported_cases=0`, `benchmark_specific_query_override_cases=0`, `benchmark_specific_answer_extraction_cases=0`, `benchmark_specific_shaping_present=false` and `generic_runtime_maturity=true`. The runtime also now proves identical-corpus reuse on this default fixed slice: `runtime_corpus_unique_sha_count=1`, `runtime_corpus_reused_cases=2`, reused cases keep `index_project_ms=0`. The bounded latency story has also advanced further: after correcting the synthetic-runtime edge-cache skip gate to match the actual `.md` runtime corpus shape, the current bounded run now materializes cold first-case `index_project_ms` at about `0.87s`, bounded `index_project_ms.avg` at about `0.29s`, and bounded `total_case_ms.avg` at about `0.91s`. `latency_maturity=false` still stays blocker-visible, but no longer because cold indexing dominates the slice average; the remaining latency blocker is simply that this is not a latency-grade contour, only a fixed bounded slice. This reuse is intentionally narrow and fail-closed: it is same-process, same-run, byte-identical materialized runtime-corpus reuse guarded by the current `paths.txt` materialization, not a persistent cross-run cache, not a claim about hidden environment dependencies, and not semantic equivalence. That means the bounded slice is now generic on the runtime/query/extraction side, but it still does not show positive semantic retrieval support on the current ranked-preview-set lane. The same proof writes `bounded-proof-contract.json`, and that contract must keep `benchmark_grade_maturity=false`, `official_upstream_scorer_parity=false`, `answer_source_rate_semantic_proof=false`, `latency_maturity=false` and blocker-visible semantic/scorer reasons. The script now also re-runs targeted Rust negative tests for malformed/missing resume identity fields and for the `paths.txt`/same-hash reuse gate, so the bounded contour no longer relies on a happy-path-only launcher story for those reject paths; those tests prove reject-path behavior, not a broader filesystem-stability guarantee.
-- `./scripts/proof_qdrant_postgres_failure_contract.sh` materializes the cross-store `Qdrant/Postgres` recovery-contract contour as a standalone harness instead of leaving it implicit inside the bounded MemoryAgentBench lane. It must keep the four branch classes explicit and green via targeted Rust tests: `before_qdrant_update` must surface `consistency_state=postgres_failure_before_qdrant_update` with `required_action=retry_or_investigate_postgres_before_retrying_qdrant_mutation`; compensated rollback branches must surface `cross_store_consistency_restored_by_compensation` with `no_further_cross_store_recovery_required`; `commit_outcome_unknown` branches must surface `cross_store_consistency_unknown_commit_outcome` with `manual_cross_store_investigation_required`; compensation-failure branches must surface `cross_store_inconsistent_after_compensation_failure` with the same manual-investigation action. The harness now also requires an emitter-level observability test for the live failure-verdict stage `index_project.qdrant_postgres_failure_verdict`, a real forced runtime test that enters `index_project_file_under_lock`, and proof that every `manual_cross_store_investigation_required` branch writes a durable remediation bundle instead of leaving operator recovery as a log-only hint. For the existing-document compensation-failure runtime lane that means `failure_mode=existing_document_inconsistent_state`, `compensation_ok=false`, and a surfaced remediation bundle path on the observability lane. It writes `tmp/qdrant-postgres-failure-contract/proof-contract.json`; use that artifact as the machine-readable disclaimer for explicit branch mapping, emitted observability fields, the forced runtime seam scope, the remediation-bundle requirement, and the fact that this remains forced-failure proof rather than distributed-transaction or crash-safe runtime maturity. This harness proves the explicit recovery contract, the shared log rendering for forced failure branches, one truthful runtime orchestration path, and the presence of a durable operator handoff artifact; it is not a distributed-transaction maturity claim and does not prove crash-safe or semantic benchmark behavior by itself.
+- `./scripts/proof_qdrant_postgres_failure_contract.sh` materializes the cross-store `Qdrant/Postgres` recovery-contract contour as a standalone harness instead of leaving it implicit inside the bounded MemoryAgentBench lane. It must keep the four branch classes explicit and green via targeted Rust tests: `before_qdrant_update` must surface `consistency_state=postgres_failure_before_qdrant_update` with `required_action=retry_or_investigate_postgres_before_retrying_qdrant_mutation`; compensated rollback branches must surface `cross_store_consistency_restored_by_compensation` with `no_further_cross_store_recovery_required`; `commit_outcome_unknown` branches must surface `cross_store_consistency_unknown_commit_outcome` with `manual_cross_store_investigation_required`; compensation-failure branches must surface `cross_store_inconsistent_after_compensation_failure` with the same manual-investigation action. The harness also requires an emitter-level observability test for `index_project.qdrant_postgres_failure_verdict`, a forced runtime test entering `index_project_file_under_lock`, and a test-only remediation-bundle assertion for manual-investigation branches. **The remediation-bundle writer and verdict structures are under `#[cfg(test)]`; they are not a production recovery queue.** Production cleanup retry is a separate mechanism: the source now persists fsynced scoped cleanup-intent markers and maintenance replays them under the document advisory lock. That production marker lifecycle still requires isolated fault-injection tests and must not be inferred from this unit harness. The script writes `tmp/qdrant-postgres-failure-contract/proof-contract.json`; use it only as a machine-readable disclaimer for explicit branch mapping, emitted observability fields, the forced runtime seam, and the fact that this remains forced-failure proof rather than distributed-transaction or crash-safe runtime maturity. This harness does not prove production durable retry, distributed-transaction maturity, or semantic benchmark behavior.
 - This proof explicitly remains `bounded_real_runtime_score`, not full external benchmark-grade maturity: it is limited by `AMAI_EXTERNAL_MEMORY_REAL_LIMIT`, uses Amai baseline scoring, and still lacks official upstream scorer parity.
 - Runtime metrics must show at least one retrieval-backed case after relaxed benchmark-query retry; fallback-only real predictions are not accepted as retrieval/runtime evidence.
 - Runtime metrics must include `answer_source_boundary.boundary_version = external_memory_answer_source_boundary_v1`; bounded proof must require non-zero `retrieval_hit_cases`, but `retrieval_answer_cases > 0` is no longer a universal closure contract because some bounded slices truthfully complete through fallback scan while still materializing retrieval hits and local semantic evidence. `semantic_precision_maturity` stays `false` until retrieval-answer coverage and semantic relevance are separately validated.
 - Runtime metrics must still include `retrieval_relevance_boundary.boundary_version = external_memory_retrieval_relevance_boundary_v1` and `gold_answer_relevance_boundary.boundary_version = external_memory_gold_answer_relevance_boundary_v1`, but bounded proof closure must no longer depend on their positive proxy counts as the primary evidence layer. These two boundaries remain legacy accounting only: `judge_kind=query_overlap_proxy` and `judge_kind=gold_answer_lexical_overlap` must stay visible as blocker-bearing secondary signals, not be silently promoted into semantic precision.
-- Every bounded real external-memory proof must also run `./scripts/proof_memory_external_local_semantic_retrieval_judge.sh` and validate its summary `boundary_version = external_memory_local_semantic_retrieval_judge_v2`. That local lane is the primary bounded semantic-evidence contour: it judges the ranked preview set against the benchmark question and, when a gold answer exists, against the benchmark answer through a local Ollama model. The underlying lane now also validates the ranked-preview contract itself: empty cases, empty case-metrics, blank base URL or model, and case-metric bench/dataset mismatches fail closed before the live judge loop, while malformed ranked preview rows are surfaced as case-level blockers in `case_blocker_counts` instead of being silently treated as clean evidence. It must keep `official_upstream_provenance_eligible=false`, `official_upstream_scorer_parity=false`, `semantic_precision_maturity=false`, and blocker `ranked_retrieval_preview_set_only` visible because it is still a bounded local diagnostic lane, not full retrieval-distribution maturity or upstream parity.
+- Future-only requirement if external evaluation is explicitly re-authorized: a bounded real external-memory proof would also run `./scripts/proof_memory_external_local_semantic_retrieval_judge.sh` and validate its summary `boundary_version = external_memory_local_semantic_retrieval_judge_v2`. That local lane is the primary bounded semantic-evidence contour: it judges the ranked preview set against the benchmark question and, when a gold answer exists, against the benchmark answer through a legacy local model provider (deprecated; not used in the current workflow). The underlying lane historically validated the ranked-preview contract itself: empty cases, empty case-metrics, blank base URL or model, and case-metric bench/dataset mismatches fail closed before the live judge loop, while malformed ranked preview rows are surfaced as case-level blockers in `case_blocker_counts` instead of being silently treated as clean evidence. It must keep `official_upstream_provenance_eligible=false`, `official_upstream_scorer_parity=false`, `semantic_precision_maturity=false`, and blocker `ranked_retrieval_preview_set_only` visible because it is still a bounded local diagnostic lane, not full retrieval-distribution maturity or upstream parity.
 - For bounded `memoryagentbench_accurate_retrieval`, runtime metrics must also include `structural_fact_relevance_boundary.boundary_version = external_memory_structural_fact_relevance_boundary_v1`; `judge_kind=anchored_fact_shape_proxy`, `proxy_applicable_cases > 0`, and `top_ranked_structural_fact_supported_cases <= proxy_applicable_cases` are required. This is a stronger bounded contract than raw query overlap because it checks whether the top-ranked snippet structurally expresses the asked fact shape, but it is explicitly limited to those structural fact question shapes. It does not redefine the benchmark name, does not prove generic retrieval accuracy outside that shape, still keeps `semantic_precision_maturity=false`, and must stay blocker-visible as `anchored_fact_shape_proxy_not_semantic_judgment`.
 - For bounded `memoryagentbench_accurate_retrieval`, proof must also keep the human-visible winner preview aligned with the support verdict: when `retrieval_payload_top_ranked_gold_answer_supported=true` on the bounded winner, `retrieval_payload_top_ranked_preview` must surface the answer-bearing span rather than an arbitrary leading excerpt. This is an explainability contract only, not a semantic-maturity gate.
 - Relaxed benchmark-query retry is recall recovery evidence only. Query-overlap and gold-answer lexical overlap relevance are bounded proxies only. Neither proves semantic precision, answer relevance or upstream scorer parity.
@@ -165,8 +172,8 @@ Fresh bounded real runtime 2026-04-26:
 - `./scripts/proof_memory_external_official_judge_api_failure.sh` must cover local API-failure blockers for simulated HTTP 429, HTTP 5xx, HTTP 200 response-contract violations and connection-refused transport responses: summary status stays `blocked`, `official_judge_live_execution_failed` plus the classified failure are visible, eval-results JSONL is absent, and the configured dummy key value is not written to the summary, including hostile fake error bodies that echo the key.
 - `./scripts/proof_memory_external_official_judge_live_bounded.sh` is the bounded live-operator guard: without the configured API key it must prove `official_judge_api_key_not_materialized` and no eval log; with the key it must materialize the bounded official eval log, verify provenance fields do not persist the key value, and run `external-memory-official-score` on that log.
 - `./scripts/proof_memory_external_provider_diagnostic.sh` is the provider-path diagnostic guard for this gap: it must enumerate the provider catalog through `/models`, probe the current client model through `/responses`, and separately probe `/chat/completions` for both the provider model and the official LongMemEval judge model. It may prove `provider live` and `official judge incompatible` at the same time; that combination is diagnostic truth, not official scorer evidence.
-- `./scripts/proof_memory_external_local_gemma_judge_live_balanced.sh` is the provider-independent local regression guard: it must select one raw `longmemeval_s_cleaned` record for each official question type, normalize through `external-memory-prepare --source-path`, run six Amai runtime predictions, execute `external-memory-local-judge` against a local Ollama model, and reconcile that log with `external-memory-local-score`. The summary and score artifacts must keep `official_upstream_provenance_eligible=false` and `official_upstream_scorer_parity=false`. This contour is valid for local diagnostics/regression only; it must not be cited as official parity evidence.
-- `./scripts/proof_memory_external_local_semantic_retrieval_judge.sh` is the bounded repo-owned semantic retrieval-evidence guard. It consumes normalized `cases.jsonl` plus runtime `*.case-metrics.jsonl`, judges the ranked preview set through local Ollama, writes per-case `judge_results` JSONL and a machine-readable summary, and is the required primary evidence layer for bounded retrieval relevance/support claims in `proof_memory_external_real_bounded*.sh`. It now fail-closes on empty cases/case-metrics, blank base URL or model, and case-metric bench/dataset mismatches before any live judge call, and it surfaces malformed ranked preview rows as `case_blocker_counts` rather than silently accepting them. It is intentionally non-official and ranked-preview-set-scoped; it must not be cited as full retrieval-distribution maturity or upstream scorer parity.
+- Deprecated historical artifact only: `./scripts/proof_memory_external_local_gemma_judge_live_balanced.sh` and its local judge output are retired, must not be run, and are not current readiness evidence.
+- Deferred future-only artifact: `./scripts/proof_memory_external_local_semantic_retrieval_judge.sh` is not part of the active workflow; its old local judge dependency and artifacts are not used for current readiness.
 - `external-memory-run` itself must not materialize a nested synthetic project from `state/external-benchmarks/runtime/**/repo`. Runtime corpus indexing for benchmark cases must stay inside the already bound caller project plus the requested namespace; creating a descendant alias project there is a fail-closed defect against the repo-root binding law.
 - Missing-key/offline official judge summaries, including the default proof plus bounded and balanced live-operator summaries, must not contain `[REDACTED_OFFICIAL_JUDGE_API_KEY]`; the marker is allowed only in hostile echo-key or key-backed response redaction paths where a materialized key value was actually removed.
 - This no-key/offline hygiene guard validates artifact cleanliness only. It does not prove live/API-dependent judge execution, upstream scorer parity, or benchmark-grade maturity.
@@ -183,7 +190,7 @@ Accepted evidence boundary для этого registry:
 - local official judge API-failure proof = deterministic fake-provider contract only; it must not be cited as live provider evidence or benchmark-grade maturity;
 - bounded live official judge proof = operator lane for the current `longmemeval_s_cleaned` bounded artifacts only; no-key success is a secret-gate proof, while key-backed success remains bounded and does not close full dataset/upstream parity;
 - balanced six-type live official judge proof = bounded official-question-type coverage and source-path normalization proof only; it avoids first-N sample type gaps but still does not prove distributional representativeness, full runtime, or upstream parity;
-- balanced local Gemma judge proof = provider-independent local runtime/judge/score regression evidence only; it proves the local non-official lane and must keep `official_upstream_scorer_parity=false`;
+- legacy local Gemma judge artifacts are historical only and are not accepted as current proof or used in the product-readiness workflow;
 - synthetic `external-memory-official-score` eval-log reconciliation = official log schema/metric contract only;
 - bounded real `external-memory-run/score` proof = named dataset/limit runtime+baseline-score evidence plus answer-source accounting, with local semantic retrieval evidence judged through `external_memory_local_semantic_retrieval_judge_v2`; this is still bounded/local evidence, not full retrieval precision or benchmark maturity;
 - empty `cases.jsonl`, `total=0` manifest, manual marker or stale `stage=running` status = no closure evidence;
@@ -516,12 +523,13 @@ TODO:
 - `./scripts/proof_memory_task_matrix.sh`
 - `./scripts/proof_accuracy.sh`
 - `./scripts/proof_performance.sh`
-- `./scripts/proof_cold_benchmark.sh`
-- `./scripts/proof_cold_benchmark_self_contained.sh`
-- `./scripts/proof_cold_benchmark_canonical.sh`
+- `./scripts/proof_cold_benchmark_self_contained.sh` (internal self-contained contour)
+- optional legacy sibling-repository cold proof only if its repo root is configured and present
+- canonical remote-repository-pool cold benchmark deferred until product readiness and explicit authorization
 - `./scripts/proof_load.sh`
-- `./scripts/proof_external_benchmark_env.sh`
-- `./scripts/proof_external_benchmark_adapter.sh`
+- `./scripts/proof_memory_task_matrix.sh` (internal Qdrant/retrieval regression)
+
+External adapter/environment proofs are deferred until product readiness.
 
 ### Чем дебажить
 
@@ -548,14 +556,11 @@ TODO:
 - для cold-path это значит проверять три вещи вместе:
 - для reproducibility / clean-machine story это значит проверять четыре вещи вместе:
   - `retrieval_benchmark_cold` через `./scripts/proof_performance.sh`;
-  - proof full-cold contour через `./scripts/proof_cold_benchmark.sh`;
-  - repo-local self-contained contour через `./scripts/proof_cold_benchmark_self_contained.sh`;
-  - canonical dashboard-driving cold contour через `./scripts/proof_cold_benchmark_canonical.sh`, а затем ещё и `Cold End-to-End Benchmark / latest_cold_path_benchmark`.
-- если touched surface включает vector/Qdrant lane, нельзя пропускать external bundle:
-  - `./scripts/proof_external_benchmark_env.sh`;
-  - `./scripts/proof_external_benchmark_adapter.sh`;
-  - raw harvest/result verdict для `VectorDBBench / QdrantLocal`;
-  - `benchmark_qdrant` на dashboard проверяется только если он реально surfaced и не `null`.
+  - repo-local self-contained cold contour через `./scripts/proof_cold_benchmark_self_contained.sh`;
+  - optional legacy full-cold contour only if its sibling repository is available in the isolated contour;
+  - remote-repository-pool canonical cold contour and dashboard promotion are deferred until product readiness and explicit owner authorization.
+- если touched surface включает vector/Qdrant lane, нельзя пропускать внутренние retrieval accuracy/scope/isolation/performance proofs;
+- external adapter, dataset download and `VectorDBBench / QdrantLocal` harvest are deferred until product readiness and do not block a pre-release stage.
 
 ## Этап 2. Typed memory envelope + provenance
 
@@ -667,6 +672,33 @@ TODO:
   - `pending_link_proposal` через `memory_link_decision` обязан оставлять `evidence_request` с `pending_link_ttl_epoch_ms` и `additional_evidence_request`;
 - `pending_link_proposal` при low-confidence routing должен оставлять `evidence_request` на task-graph слое, а не висеть только отдельной truth-записью;
 - `open / closed / archived` читаются честно на current-state слое.
+- For the active Graph-first Restore Authority extension (not a Stage 3 checkbox re-open):
+  - ami.task_node_edges must enforce same workspace/project/namespace endpoints at the database layer;
+  - ami.task_node_edge_events must be append-only and lifecycle changes must update edge state + append audit in one statement;
+  - dependency edge kinds (depends_on, blocks, continues) must reject directed cycles at the database boundary, including concurrent writers;
+  - bounded startup/restore projection must account for its synthetic root separately, preserve actual visible parent/pending-return edges, avoid dangling preview edges, and expose edge-preview truncation;
+  - projection remains truth_claim=false and ExecCtl remains authoritative until an explicit promotion gate proves control-invariant parity, full edge/node coverage, hostile scope isolation, concurrency safety, and speed/accuracy non-regression;
+  - the bounded CLI traversal surface (memory traverse-task-node-dependencies) must enforce exact-scope roots, explicit depth/node/edge budgets, no dangling returned edges, and truthful truncation/omitted-edge lower bounds;
+  - evidence nodes for memory_item, memory_provenance, code_document and code_symbol must bind to the canonical source revision and exact workspace/project/namespace scope; source mutation must produce stale/missing/expired/quarantined state rather than silently retarget a reference;
+  - task_evidence_edges must store the captured source revision, enforce composite task/evidence scope FKs, serialize concurrent source writes via row locks, reject stale links, expose stale links for inspection but omit them from current-only reads, and append lifecycle/stale-detection audit events idempotently;
+  - adversarial evidence proof must mutate memory and indexed code revisions, reject cross-namespace references, prove append-only audit behavior, and hold a source update open while a competing link blocks and then fails closed after the new revision commits;
+  - current required proofs: scripts/test_isolated.sh --bin amai task_node_edge -- --nocapture, scripts/test_isolated.sh --bin amai evidence_graph -- --nocapture, scripts/proof_isolated.sh ./scripts/proof_graph_first_startup_restore_projection.sh, full scripts/test_isolated.sh, cargo check --all-targets, cargo fmt --all --check, and git diff --check.
+
+### Code indexing and revision-safe publication
+
+This subsection tightens acceptance for the existing graph-first/evidence workline. It is not a second indexing roadmap, a second scheduler, or a new source-revision authority. PostgreSQL code documents plus `ami.evidence_nodes`, `ami.evidence_nodes_currentness`, and `ami.task_evidence_edges` remain canonical; Qdrant and edge caches remain derived projections. These are acceptance requirements, not claims that the current implementation already satisfies them.
+
+- **One source revision per analysis.** The inventory/checkpoint must retain the expected canonical relative path, size and content hash for each source revision. Analysis and chunk generation must use bytes matching that identity. If the file changes, disappears, becomes a symlink escape, or leaves the admitted scope between inventory and publication, retry within a bounded policy or defer/quarantine that candidate; never publish analysis under a hash for different bytes. Full-reconcile deletion/cleanup is permitted only after a complete successful inventory and drained applicable queue/cursor.
+- **Path containment and exact scope.** Explicit path lists, including `--paths-file`, must reject traversal and symlink escapes and must prove that both the canonical project root and each target resolve within the admitted root. Absolute paths are acceptable only when their canonical targets remain within that root. Apply exact workspace/project/namespace admission at indexing, persistence, vector lookup and hydration boundaries.
+- **Chunk bounds and source spans.** Enforce hard per-chunk byte and model-token limits in Amai itself; backend batch hints alone are not a bound. Giant single-line files must not bypass the limits. Tests must cover Unicode, CRLF, empty files, invalid syntax, huge JSON and nested JSON, large supported-language files, and oversized lines. Start/end spans must refer to the original source bytes; where chunk text is normalized, the mapping to original spans must be explicit and tested rather than implying that normalized text offsets are source offsets.
+- **Honest structural coverage.** For each eligible file, record the actual analysis mode and a reason-coded fallback/degradation state. Exceeding the tree-sitter size/time budget must not silently look like full structural indexing when structure/import/export/call/symbol data is absent. Report file-weighted and byte-weighted structure coverage and expose the bytes/files affected by fallback or unsupported syntax; a file-count ratio alone is not a sufficient coverage claim.
+- **Bounded embedding work.** Keep model initialization out of repeated per-file hot paths where the worker lifecycle permits it. Bound embedding batches by explicit Amai-side chunk/byte/token budgets and apply backpressure between parsing, embedding and persistence. Record cold and warm model-init cost separately from embedding throughput and peak memory. Set throughput/RSS targets only after an authorized reproducible baseline; do not guess target numbers.
+- **Scope-preserving semantic hydration.** Preserve the originating project/namespace/visibility scope for each Qdrant candidate through result flattening. SQL hydration must validate both the point ID and the exact admitted scope/source revision, not hydrate by UUID alone. Duplicate point IDs that resolve ambiguously across scopes must be surfaced or rejected fail-closed, never silently overwritten by last-write-wins map insertion. Include cross-project and cross-namespace negative controls.
+- **Recoverable cross-store publication.** A failed candidate generation must not displace the last known-good searchable revision. Stage candidate vector/document state, persist canonical PostgreSQL rows and immutable evidence coherently, and switch the active revision only after all required postconditions are verified. Exercise interruption/failure at each write boundary, replay idempotency and cleanup failure. If compensation cannot be proven successful, preserve the prior active revision and write a durable diagnostic/incident instead of reporting a green index state.
+- **Cache and cleanup consistency.** SQLite document rows, FTS rows and sidecar state must have one recoverable generation/commit contract. Cache identity and fallback lookup must include exact namespace/scope; a stale sidecar may not override newer canonical state. Do not evict cache state before authoritative PostgreSQL cleanup unless the prior cache generation can be restored on failure. Test stale-sidecar, duplicate-key and namespace-negative cases.
+- **Honest worker health.** Supervise the actual indexing worker/task handle, heartbeat age, durable cursor/generation movement and successful publication progress. A live parent heartbeat or process alone must not report a dead/stalled child as healthy. Recovery must resume the same durable source generation, remain idempotent, and verify PostgreSQL/Qdrant agreement plus a query canary before declaring the index healthy.
+- **Proof boundary.** Add these cases to the existing isolated Rust retrieval/vector/evidence regression bundle when the corresponding test execution is authorized by the canonical proof policy. Do not create a parallel proof registry or claim acceptance from static source review alone; no stage or gate closes until the applicable full bundle and negative controls pass.
+
 
 ## Этап 3A. Ранний procedural seed contour
 
@@ -906,7 +938,7 @@ Companion non-regression:
 - pruning не убивает truth;
 - archive path объясним;
 - named forgetting jobs surfaced как first-class runtime contour, а не живут только в roadmap;
-- `summarization_job` либо explicit no-op, либо с доказанным effect, но не silent missing branch;
+- `summarization_job` создаёт/обновляет provenance-связанные digest-карточки; source fingerprint включает содержимое и evidence, internal/confidential и свежие эпизоды исключены, до появления sensitivity-aware retrieval допускаются только `public`; isolated integration proof проверяет in-place edit, повторный запуск, смену версии, отзыв устаревшей сводки и неизменность source items;
 - governance/dashboard surface показывает breakdown forgetting jobs, а не только aggregate audit count;
 - stale current knowledge уходит в `pending_review`, а не продолжает жить как fresh;
 - `raw_capture / operator_write / verified_write_back / durable / legal_hold / retain_forever` не попадают под auto-prune/archive;
@@ -969,7 +1001,7 @@ Fresh refresh 2026-04-25:
 - `./scripts/proof_skill_production_grade.sh` — основной proof-скрипт Stage 10A;
 - `cargo check --tests` / `cargo test` — compile + unit/integration coverage;
 - manual multi-level verification при доступном стеке: cross-project auth rejection, evaluator verdict drift, semantic ranking tie-break correctness;
-- при затрагивании retrieval/vector lane — прогнать external/Qdrant bundle из IMPLEMENTATION_GATES.md.
+- при затрагивании retrieval/vector lane — прогнать внутренние memory-task-matrix, accuracy, scope/isolation и performance proofs; external/Qdrant evaluation deferred until product readiness.
 
 Критерии закрытия:
 - `cargo check --tests` и `cargo test` без ошибок;
@@ -1010,13 +1042,24 @@ Compatibility memory bridge boundary:
 - `proof_memory_bridge_search.sh` is the required proof for `memory search` compatibility output;
 - it must rebuild `target/release/amai` and `target/release/memory` before checking output, otherwise stale release binaries can hide source changes;
 - `memory search` must always print `Почему вошло` and `Почему часть не вошла`, including zero-hit, cache-hit and missing-decision-trace paths;
-- targeted `cargo test --bin memory` should cover explanation fallbacks when bridge output formatting changes;
+- `proof_memory_bridge_forget.sh` is the end-to-end proof for `memory forget`; it must create a card owned by the canonical CLI principal in `amai_test`, invoke the built compatibility bridge, and verify the audited `retracted/inactive` transition;
+- `memory forget` must delegate to `amai memory forget-card`; neither bridge arguments nor environment overrides may select the principal;
+- targeted `cargo test --bin memory` should cover command argument parsing and routing when bridge behavior changes;
 - docs must keep `AMAI-AUDIT-BRIDGE-001` tied to release bridge behavior, not to a `cargo run` developer path.
 
 Fresh refresh 2026-04-25:
 - `./scripts/proof_memory_bridge_search.sh` passed after rebuilding release binaries.
 - `cargo test --quiet --bin memory` passed with 11 tests.
 - This proves the compatibility bridge output/explainability contract only; retrieval relevance quality remains governed by context-pack/retrieval proofs.
+Fresh refresh 2026-10-22:
+- `./scripts/proof_memory_bridge_forget.sh` passed against `amai_test` after rebuilding the release `amai` and `memory` binaries.
+- The end-to-end proof deliberately set `AMAI_AGENT_CODE=amai-mcp-v1-hermes` while forgetting a CLI-owned card; the command still used the registry-bound `amai-cli-v1` identity, returned `retracted/inactive`, and materialized exactly one `cli_memory_forget` audit transition.
+- `./scripts/test_isolated.sh` passed the full isolated suite (1,735 main tests, 244 bootstrap tests, and 14 compatibility bridge tests) before the bounded observe-snapshot retry was added; targeted role/team read/write and forget integration tests passed after active-role/team guards were added.
+- `./scripts/proof_memory_bridge_forget.sh` passed against `amai_test` with the hostile `AMAI_AGENT_CODE` override; the registry-bound `amai-cli-v1` principal was used and exactly one audited `retracted/inactive` transition was materialized.
+- The last successful `./scripts/proof_mcp_task_matrix.sh` run passed strict benchmark-contamination preflight and all 11 live matrix tasks. The latest rerun failed closed on one `postgres.deadlocks_delta` critical; an immediate follow-up snapshot was green. A bounded one-retry rule now accepts only that sole transient critical when the next snapshot is green, and otherwise remains fail-closed. This newest retry and proof-lock change is pending rerun.
+- `./scripts/proof_observability.sh` passed before the latest proof-lock wrapper change. The current shared build is temporarily blocked by a concurrent mainline compile error: `src/postgres.rs:95` calls private `postgres_bootstrap_runtime::memory_item_freshness_schema_is_current` at `src/postgres/postgres_bootstrap_runtime.rs:272`. Do not edit those mainline-owned files from the CLI-forget workline; re-run the gates after the mainline owner fixes the compile error.
+- The formal report gate remains blocked by the canonical startup state (`gate_semantics_consistent=false`, blocking `resume_required_return_task`, unpromoted redirect and missing active-lease source binding) and absent six-role decisions/signoff artifacts. The current remote shell has no host-bound `CODEX_THREAD_ID`; do not impersonate the prior thread or fabricate role consensus/signatures. Complete the report gate only after a thread-bound client safely promotes the explicit user redirect and the six role reviews are materialized.
+- `proof_memory_bridge_forget.sh`, `proof_mcp_task_matrix.sh`, and `proof_observability.sh` now acquire the same `amai-test-isolated.lock` used by `test_isolated.sh`, preventing those proof windows from overlapping other agents' serialized `amai_test` fixtures, DDL and cleanup. The MCP matrix's synthetic continuity handoff also sets `AMAI_REPO_ROOT` to a valid temporary root with read-only marker symlinks, so proof-generated handoff files do not target the shared operator worktree.
 
 Operational MCP launcher freshness boundary:
 - `proof_mcp_launcher_freshness.sh` is the required proof for MCP stdio launcher changes;
@@ -1200,7 +1243,7 @@ If that contour touches retrieval/vector/context-pack runtime, add:
 - `./scripts/proof_performance.sh`;
 - `./scripts/proof_load.sh`;
 - cold benchmark bundle;
-- external/Qdrant bundle.
+- external/Qdrant evaluation is deferred until product readiness and is not a pre-release gate.
 
 Passing this gate means `evidence-only internal shadow explanation is safe to
 surface as read-only projection`.

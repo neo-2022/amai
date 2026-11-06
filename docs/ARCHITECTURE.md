@@ -71,6 +71,15 @@ Semantic accelerator:
 - memory card vectors;
 - поиск похожих по смыслу фрагментов только после того, как правила уже определили допустимую область поиска.
 
+### Memory-card semantic retrieval
+
+- `ami.memory_cards` в PostgreSQL — authoritative truth для scope, lifecycle и provenance.
+- `src/memory_vectors.rs` — Qdrant projection: batch indexing pending cards, direct indexing карточки после `amai_memory_remember`, semantic candidate search и cleanup неактивных points.
+- `config/memory_retrieval.toml` — runtime source of truth для `minimum_semantic_similarity` и `semantic_preferred_fraction`; значения являются стартовой operational policy, а не доказательством benchmark-grade precision.
+- MCP recall сначала выполняет scoped PostgreSQL lexical lookup, затем при доступности политики/эмбеддингов/Qdrant добавляет semantic-only кандидатов. Каждый векторный hit повторно проверяется по PostgreSQL на project, namespace, `status=active` и `truth_state=current`.
+- Ошибка семантического слоя или invalid policy не должна ломать lexical fallback. Qdrant никогда не авторитетен для разрешения доступа или истины.
+- Изменение threshold или fusion поведения требует внутренних retrieval accuracy/isolation regressions и обновления соответствующего memory-retrieval evidence. Внешняя benchmark calibration намеренно отложена до product readiness и не является текущим gate; benchmark-grade claims без отдельной post-readiness оценки запрещены.
+
 ### S3-compatible storage
 
 Artifact plane:
@@ -540,3 +549,36 @@ Machine-readable профиль:
 Внутри read-only runtime publish layer теперь тоже есть два подслоя:
 - human-first dashboard для обычного пользователя;
 - engineering scrape layer для Prometheus/Grafana.
+
+
+## Graph-first task and versioned evidence graph (active extension, 2026-10-23)
+
+PostgreSQL remains the canonical store. The task dependency graph and evidence graph are separate,
+scope-bound layers joined by explicit revisioned references:
+
+- ami.task_nodes and ami.task_node_edges hold task commitments and typed directed dependencies.
+- ami.task_node_edge_events is the append-only task-edge lifecycle journal; dependency-cycle checks
+  run in PostgreSQL so direct SQL writers cannot bypass the topology invariant.
+- ami.evidence_nodes stores immutable references to canonical memory_item, memory_provenance,
+  code_document and code_symbol records. Each node captures an entity revision; code references
+  include the indexed file hash and content fingerprint, while memory references include the object
+  version and policy/content fields.
+- ami.evidence_nodes_currentness derives current/stale/missing/expired/quarantined state from the
+  canonical source. Evidence snapshots do not silently follow a changed source.
+- ami.task_evidence_edges connects a task node to one captured evidence revision. Composite scope
+  foreign keys prevent cross-workspace/project/namespace links. Database row locks plus a revision
+  recheck serialize evidence-link writes against source mutations; a stale reference is rejected.
+- ami.task_evidence_edge_events records link creation, direct lifecycle transitions and idempotent
+  stale detections. Current-only reads omit stale evidence while diagnostic reads can expose it.
+- Canonical write/indexer triggers capture revisions automatically; task-node creation or binding
+  updates automatically link matching current evidence, and source changes automatically audit stale
+  links and propose links to the new revision. Existing sources are backfilled once at schema bootstrap.
+- Startup/restore consumes a bounded evidence preview attached to visible task nodes. Only current
+  revisions enter usable context; stale references are diagnostic-only, and an evidence read failure
+  falls back to ExecCtl. The projection remains truth_claim=false.
+  This is an internal runtime contract, not a user-operated evidence CRUD workflow.
+
+This remains an active extension, not a claim of authority promotion. The bounded startup/restore
+projection remains shadow-only (truth_claim=false); ExecCtl is still the control authority until a
+separate graph/ExecCtl parity and non-regression gate passes. See IMPLEMENTATION_STATUS.md,
+IMPLEMENTATION_GATES.md and AMAI_TASK_TREE_PLAN.md for the live acceptance contract.
