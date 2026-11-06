@@ -222,26 +222,30 @@ pub fn run_cleanup(
         managed_target_sizes.push((root.clone(), target_total_bytes));
         let active_plan = plan_target_cleanup(
             entries.clone(),
-            now,
-            target.ttl_hours,
-            target.keep_latest,
-            &target.entry_cleanup_strategy,
-            &protected_paths,
-            &mut remaining_limit,
-            mode,
+            TargetCleanupPlanOptions {
+                now,
+                ttl_hours: target.ttl_hours,
+                keep_latest: target.keep_latest,
+                entry_cleanup_strategy: &target.entry_cleanup_strategy,
+                protected_paths: &protected_paths,
+                remaining_limit: &mut remaining_limit,
+                mode,
+            },
         )?;
         let aggressive_preview = if aggressive {
             active_plan.clone()
         } else {
             plan_target_cleanup(
                 entries,
-                now,
-                target.ttl_hours,
-                target.keep_latest,
-                &target.entry_cleanup_strategy,
-                &protected_paths,
-                &mut preview_limit,
-                CleanupMode::Aggressive,
+                TargetCleanupPlanOptions {
+                    now,
+                    ttl_hours: target.ttl_hours,
+                    keep_latest: target.keep_latest,
+                    entry_cleanup_strategy: &target.entry_cleanup_strategy,
+                    protected_paths: &protected_paths,
+                    remaining_limit: &mut preview_limit,
+                    mode: CleanupMode::Aggressive,
+                },
             )?
         };
 
@@ -414,16 +418,29 @@ pub fn read_latest_summary(repo_root: &Path) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
-fn plan_target_cleanup(
-    mut entries: Vec<CleanupEntry>,
+struct TargetCleanupPlanOptions<'a> {
     now: SystemTime,
     ttl_hours: u64,
     keep_latest: usize,
-    entry_cleanup_strategy: &str,
-    protected_paths: &[PathBuf],
-    remaining_limit: &mut usize,
+    entry_cleanup_strategy: &'a str,
+    protected_paths: &'a [PathBuf],
+    remaining_limit: &'a mut usize,
     mode: CleanupMode,
+}
+
+fn plan_target_cleanup(
+    mut entries: Vec<CleanupEntry>,
+    options: TargetCleanupPlanOptions<'_>,
 ) -> Result<TargetCleanupPlan> {
+    let TargetCleanupPlanOptions {
+        now,
+        ttl_hours,
+        keep_latest,
+        entry_cleanup_strategy,
+        protected_paths,
+        remaining_limit,
+        mode,
+    } = options;
     entries.sort_by_key(|entry| Reverse(entry.modified));
     let ttl = Duration::from_secs(ttl_hours.saturating_mul(3_600));
     let keep_latest = if matches!(mode, CleanupMode::Aggressive) {
@@ -903,9 +920,10 @@ fn summary_path(repo_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        CleanupEntry, CleanupMode, apply_windows_vm_lab_preserve_evidence, collect_repo_inventory,
-        current_protected_paths, default_max_unmanaged_roots, default_unmanaged_root_alert_bytes,
-        immediate_entries, plan_target_cleanup, windows_vm_lab_reclaimable_bytes,
+        CleanupEntry, CleanupMode, TargetCleanupPlanOptions,
+        apply_windows_vm_lab_preserve_evidence, collect_repo_inventory, current_protected_paths,
+        default_max_unmanaged_roots, default_unmanaged_root_alert_bytes, immediate_entries,
+        plan_target_cleanup, windows_vm_lab_reclaimable_bytes,
     };
     use filetime::{FileTime, set_file_mtime};
     use std::fs;
@@ -935,13 +953,15 @@ mod tests {
         let mut limit = usize::MAX;
         let plan = plan_target_cleanup(
             entries,
-            now,
-            24,
-            1,
-            "delete_entry",
-            &[],
-            &mut limit,
-            CleanupMode::Conservative,
+            TargetCleanupPlanOptions {
+                now,
+                ttl_hours: 24,
+                keep_latest: 1,
+                entry_cleanup_strategy: "delete_entry",
+                protected_paths: &[],
+                remaining_limit: &mut limit,
+                mode: CleanupMode::Conservative,
+            },
         )
         .expect("plan");
         assert_eq!(plan.scanned, 3);
@@ -977,13 +997,15 @@ mod tests {
         let mut limit = 1;
         let plan = plan_target_cleanup(
             entries,
-            now,
-            24,
-            0,
-            "delete_entry",
-            &protected,
-            &mut limit,
-            CleanupMode::Conservative,
+            TargetCleanupPlanOptions {
+                now,
+                ttl_hours: 24,
+                keep_latest: 0,
+                entry_cleanup_strategy: "delete_entry",
+                protected_paths: &protected,
+                remaining_limit: &mut limit,
+                mode: CleanupMode::Conservative,
+            },
         )
         .expect("plan");
         assert_eq!(plan.protected, 1);
@@ -1012,13 +1034,15 @@ mod tests {
         let mut limit = usize::MAX;
         let plan = plan_target_cleanup(
             entries,
-            now,
-            24,
-            1,
-            "delete_entry",
-            &[],
-            &mut limit,
-            CleanupMode::Aggressive,
+            TargetCleanupPlanOptions {
+                now,
+                ttl_hours: 24,
+                keep_latest: 1,
+                entry_cleanup_strategy: "delete_entry",
+                protected_paths: &[],
+                remaining_limit: &mut limit,
+                mode: CleanupMode::Aggressive,
+            },
         )
         .expect("plan");
         assert_eq!(plan.kept_latest, 0);

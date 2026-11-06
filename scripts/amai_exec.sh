@@ -4,6 +4,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
 
+# Allow a one-shot, explicitly selected binary for controlled continuity recovery
+# or isolated client startup. Never silently fall back to a build when this override
+# is present but invalid.
+if [[ -n "${AMAI_EXEC_BINARY_PATH:-}" ]]; then
+  if [[ "${AMAI_EXEC_BINARY_PATH}" != /* || ! -f "${AMAI_EXEC_BINARY_PATH}" || ! -x "${AMAI_EXEC_BINARY_PATH}" ]]; then
+    printf 'AMAI_EXEC_BINARY_PATH must be an absolute path to an executable file: %s\n' "${AMAI_EXEC_BINARY_PATH}" >&2
+    exit 127
+  fi
+  exec "${AMAI_EXEC_BINARY_PATH}" "$@"
+fi
+
 binary_is_fresh() {
   local binary="$1"
   [[ -x "$binary" ]] || return 1

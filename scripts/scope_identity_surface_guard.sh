@@ -9,7 +9,16 @@ if [[ "${1:-}" == "--json" ]]; then
   json_mode=1
 fi
 
-dsn="$(grep '^AMI_POSTGRES_DSN=' .env | cut -d= -f2-)"
+# Respect the caller's isolated proof DSN first. Falling back to .env is only
+# for standalone operator runs; proof harnesses set AMI_POSTGRES_DSN=.../amai_test.
+dsn="${AMI_POSTGRES_DSN:-}"
+if [[ -z "${dsn}" && -f .env ]]; then
+  dsn="$(grep '^AMI_POSTGRES_DSN=' .env | cut -d= -f2-)"
+fi
+if [[ -z "${dsn}" ]]; then
+  echo "scope_identity_surface_guard: AMI_POSTGRES_DSN is required" >&2
+  exit 2
+fi
 
 readarray -t direct_insert_hits < <(
   rg -n "INSERT INTO ami\\.memory_items" src scripts sql 2>/dev/null \
@@ -17,7 +26,19 @@ readarray -t direct_insert_hits < <(
     | grep -v '^src/postgres/postgres_memory_runtime.rs:' \
     | grep -v '^scripts/proof_scope_identity_control_plane.sh:' \
     | grep -v '^scripts/proof_typed_memory_envelope_contract.sh:' \
-    | grep -v '^scripts/proof_runtime_sufficiency_router.sh:'
+    | grep -v '^scripts/proof_runtime_sufficiency_router.sh:' \
+    | grep -v '^scripts/proof_forgetting_consolidation.sh:' \
+    | while IFS=: read -r file line content; do
+        # Direct inserts inside Rust #[cfg(test)] modules are fixtures, not
+        # production write paths. Keep scanning any insert before the test module.
+        if [[ "${file}" == *.rs ]]; then
+          test_start="$(awk '/#\[cfg\(test\)\]/{cfg_line=NR} /mod tests[[:space:]]*\{/{if (cfg_line) {print cfg_line; exit}}' "${file}")"
+          if [[ -n "${test_start}" && "${line}" -ge "${test_start}" ]]; then
+            continue
+          fi
+        fi
+        printf '%s:%s:%s\n' "${file}" "${line}" "${content}"
+      done
 )
 
 readarray -t retrieval_mentions < <(

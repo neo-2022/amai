@@ -32,12 +32,15 @@ binary_is_fresh() {
       return 1
     fi
   done
-  local path
+  local path newer_path
   for path in src sql; do
     [[ -e "$path" ]] || continue
-    if find "$path" -type f -newer "$binary" -print -quit 2>/dev/null | grep -q .; then
+    # A failed freshness scan must never make a stale binary look current.
+    if ! newer_path="$(find "$path" -type f -newer "$binary" -print -quit 2>/dev/null)"; then
+      printf 'Amai could not verify binary freshness under %s; refusing to trust the existing binary\n' "$path" >&2
       return 1
     fi
+    [[ -z "$newer_path" ]] || return 1
   done
   return 0
 }

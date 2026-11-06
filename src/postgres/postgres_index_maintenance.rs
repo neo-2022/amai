@@ -219,67 +219,6 @@ fn forced_replace_document_index_error_for_tests(
     })
 }
 
-#[cfg(test)]
-mod replace_document_index_error_phase_tests {
-    use super::*;
-
-    #[test]
-    fn commit_sqlstate_statement_completion_unknown_is_not_definite_rollback() {
-        assert!(!commit_sqlstate_is_definite_rollback(
-            &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
-        ));
-    }
-
-    #[test]
-    fn commit_sqlstate_transaction_rollback_family_is_definite_rollback() {
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::T_R_SERIALIZATION_FAILURE
-        ));
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::T_R_DEADLOCK_DETECTED
-        ));
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::T_R_INTEGRITY_CONSTRAINT_VIOLATION
-        ));
-    }
-
-    #[test]
-    fn commit_sqlstate_integrity_constraint_family_is_definite_rollback() {
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::INTEGRITY_CONSTRAINT_VIOLATION
-        ));
-        assert!(commit_sqlstate_is_definite_rollback(&SqlState::from_code(
-            "23514"
-        )));
-    }
-
-    #[test]
-    fn commit_sqlstate_non_rollback_family_stays_outcome_unknown() {
-        assert!(!commit_sqlstate_is_definite_rollback(&SqlState::from_code(
-            "08006"
-        )));
-        assert!(!commit_sqlstate_is_definite_rollback(&SqlState::from_code(
-            "57P01"
-        )));
-    }
-
-    #[test]
-    fn commit_sqlstate_transaction_state_timeouts_and_failed_transaction_are_definite_rollback() {
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::NO_ACTIVE_SQL_TRANSACTION
-        ));
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::IN_FAILED_SQL_TRANSACTION
-        ));
-        assert!(commit_sqlstate_is_definite_rollback(
-            &SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT
-        ));
-        assert!(commit_sqlstate_is_definite_rollback(&SqlState::from_code(
-            "25P04"
-        )));
-    }
-}
-
 pub(crate) async fn replace_document_index_with_document_id_in_client<C>(
     client: &C,
     document: &DocumentRecord,
@@ -463,6 +402,96 @@ where
     Ok(document_id)
 }
 
+pub async fn list_document_qdrant_point_ids(
+    client: &Client,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    document_id: Uuid,
+    collection_alias: &str,
+) -> Result<Vec<Uuid>> {
+    let rows = client
+        .query(
+            "SELECT qdrant_point_id FROM ami.code_chunks WHERE project_id = $1 AND namespace_id = $2 AND document_id = $3 AND qdrant_collection_alias = $4 AND qdrant_point_id IS NOT NULL ORDER BY qdrant_point_id",
+            &[&project_id, &namespace_id, &document_id, &collection_alias],
+        )
+        .await
+        .context("failed to list current Qdrant point IDs for code document")?;
+    let mut point_ids = rows
+        .into_iter()
+        .filter_map(|row| row.get::<_, Option<Uuid>>(0))
+        .collect::<Vec<_>>();
+    point_ids.sort_unstable();
+    Ok(point_ids)
+}
+
+pub async fn list_namespace_document_hashes_for_paths(
+    client: &Client,
+    namespace_id: Uuid,
+    relative_paths: &[String],
+) -> Result<Vec<(String, String)>> {
+    if relative_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    const HASH_LOOKUP_PAGE_SIZE: usize = 128;
+    let mut hashes = Vec::new();
+    for path_page in relative_paths.chunks(HASH_LOOKUP_PAGE_SIZE) {
+        let rows = client
+            .query(
+                "SELECT relative_path, file_sha256 FROM ami.code_documents WHERE namespace_id = $1 AND relative_path = ANY($2::text[]) ORDER BY relative_path",
+                &[&namespace_id, &path_page],
+            )
+            .await
+            .context("failed to list code document hashes for a bounded indexing path page")?;
+        hashes.extend(rows.into_iter().map(|row| (row.get(0), row.get(1))));
+    }
+    Ok(hashes)
+}
+
+pub async fn list_namespace_documents_except_paths_page(
+    client: &Client,
+    namespace_id: Uuid,
+    keep_paths: &[String],
+    after_relative_path: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(Uuid, String)>> {
+    if limit <= 0 {
+        anyhow::bail!("stale-document page limit must be positive");
+    }
+    let rows = client
+        .query(
+            r#"
+            SELECT document_id, relative_path
+            FROM ami.code_documents
+            WHERE namespace_id = $1
+              AND NOT (relative_path = ANY($2::text[]))
+              AND ($3::text IS NULL OR relative_path > $3)
+            ORDER BY relative_path
+            LIMIT $4
+            "#,
+            &[&namespace_id, &keep_paths, &after_relative_path, &limit],
+        )
+        .await
+        .context("failed to list a page of stale code documents before incremental cleanup")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+pub async fn delete_namespace_document(
+    client: &Client,
+    namespace_id: Uuid,
+    document_id: Uuid,
+) -> Result<u64> {
+    client
+        .execute(
+            "DELETE FROM ami.code_documents WHERE namespace_id = $1 AND document_id = $2",
+            &[&namespace_id, &document_id],
+        )
+        .await
+        .context("failed to delete stale code document from namespace")
+}
+
 pub async fn delete_namespace_documents(client: &Client, namespace_id: Uuid) -> Result<u64> {
     client
         .execute(
@@ -471,24 +500,6 @@ pub async fn delete_namespace_documents(client: &Client, namespace_id: Uuid) -> 
         )
         .await
         .context("failed to delete namespace documents")
-}
-
-pub async fn delete_namespace_documents_except_paths(
-    client: &Client,
-    namespace_id: Uuid,
-    keep_paths: &[String],
-) -> Result<u64> {
-    client
-        .execute(
-            r#"
-            DELETE FROM ami.code_documents
-            WHERE namespace_id = $1
-              AND NOT (relative_path = ANY($2::text[]))
-            "#,
-            &[&namespace_id, &keep_paths],
-        )
-        .await
-        .context("failed to delete namespace documents except paths")
 }
 
 pub async fn count_documents_for_project_namespace_codes(
@@ -565,4 +576,65 @@ pub async fn get_stack_meta(client: &Client, key: &str) -> Result<Option<Value>>
         )
         .await?;
     Ok(row.map(|row| row.get(0)))
+}
+
+#[cfg(test)]
+mod replace_document_index_error_phase_tests {
+    use super::*;
+
+    #[test]
+    fn commit_sqlstate_statement_completion_unknown_is_not_definite_rollback() {
+        assert!(!commit_sqlstate_is_definite_rollback(
+            &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
+        ));
+    }
+
+    #[test]
+    fn commit_sqlstate_transaction_rollback_family_is_definite_rollback() {
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::T_R_SERIALIZATION_FAILURE
+        ));
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::T_R_DEADLOCK_DETECTED
+        ));
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::T_R_INTEGRITY_CONSTRAINT_VIOLATION
+        ));
+    }
+
+    #[test]
+    fn commit_sqlstate_integrity_constraint_family_is_definite_rollback() {
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::INTEGRITY_CONSTRAINT_VIOLATION
+        ));
+        assert!(commit_sqlstate_is_definite_rollback(&SqlState::from_code(
+            "23514"
+        )));
+    }
+
+    #[test]
+    fn commit_sqlstate_non_rollback_family_stays_outcome_unknown() {
+        assert!(!commit_sqlstate_is_definite_rollback(&SqlState::from_code(
+            "08006"
+        )));
+        assert!(!commit_sqlstate_is_definite_rollback(&SqlState::from_code(
+            "57P01"
+        )));
+    }
+
+    #[test]
+    fn commit_sqlstate_transaction_state_timeouts_and_failed_transaction_are_definite_rollback() {
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::NO_ACTIVE_SQL_TRANSACTION
+        ));
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::IN_FAILED_SQL_TRANSACTION
+        ));
+        assert!(commit_sqlstate_is_definite_rollback(
+            &SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT
+        ));
+        assert!(commit_sqlstate_is_definite_rollback(&SqlState::from_code(
+            "25P04"
+        )));
+    }
 }

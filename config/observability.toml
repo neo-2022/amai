@@ -164,6 +164,8 @@ critical_symbol_precision = 0.90
 target_semantic_precision = 0.98
 alert_semantic_precision = 0.90
 critical_semantic_precision = 0.85
+# Older accuracy evidence becomes unknown for the current SLA; the original result remains visible.
+proof_max_age_hours = 168
 
 [load]
 target_hot_qps = 1200000.0
