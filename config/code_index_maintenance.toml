@@ -1,0 +1,13 @@
+# Bounded incremental code indexing. Kept separate so previous releases can still
+# parse config/maintenance.toml during a guarded rollback.
+# Small batches return control frequently and let large initial backfills share CPU fairly.
+# Source files >= 512 KiB receive a dedicated pass, aligned with the tree-sitter analysis budget.
+batch_files = 10
+full_reconcile_interval_seconds = 21600
+# The observer computes a metadata fingerprint for every indexable file in each root.
+# Keep its poll aligned with the 60-second index schedule to avoid four redundant tree walks per pass.
+watch_poll_seconds = 60
+
+# Only explicitly reviewed, stable symlink roots may be listed here.
+# Keep this table empty until project-root boundaries have been checked.
+[allowed_symlink_roots]

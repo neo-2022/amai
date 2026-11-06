@@ -953,17 +953,17 @@ fn canonicalize_rust_visible_path(
             .then(|| targets.iter().next().cloned())
             .flatten();
     }
-    if let Some((prefix, suffix)) = trimmed.split_once("::") {
-        if let Some(targets) = visible_trait_targets.get(prefix) {
-            if targets.len() != 1 {
-                return None;
-            }
-            let base = targets
-                .iter()
-                .next()
-                .expect("single visible selector target");
-            return Some(format!("{base}::{suffix}"));
+    if let Some((prefix, suffix)) = trimmed.split_once("::")
+        && let Some(targets) = visible_trait_targets.get(prefix)
+    {
+        if targets.len() != 1 {
+            return None;
         }
+        let base = targets
+            .iter()
+            .next()
+            .expect("single visible selector target");
+        return Some(format!("{base}::{suffix}"));
     }
     if trimmed.contains("::") {
         return Some(trimmed.to_string());
@@ -1050,17 +1050,16 @@ fn append_resolved_reference_edges(
                 .entry(source_key.clone())
                 .or_default()
                 .insert(resolution.target_file_key.clone());
-            if reference_kind == "import_ref" {
-                if let Some((selector, target_path)) =
+            if reference_kind == "import_ref"
+                && let Some((selector, target_path)) =
                     extract_rust_reference_visible_selector(reference)
-                {
-                    rust_visible_selectors_by_source
-                        .entry(source_key.clone())
-                        .or_default()
-                        .entry(selector)
-                        .or_default()
-                        .insert(target_path);
-                }
+            {
+                rust_visible_selectors_by_source
+                    .entry(source_key.clone())
+                    .or_default()
+                    .entry(selector)
+                    .or_default()
+                    .insert(target_path);
             }
             if let Some(symbol_node_id) = resolution.target_symbol_node_id {
                 let symbol_relation = if reference_kind == "import_ref" {
@@ -1375,7 +1374,7 @@ fn resolve_rust_path_target(
     path: &str,
     lookup: &GraphLookup,
 ) -> Option<ReferenceResolution> {
-    let (base_dir, segments) = rust_reference_base_and_segments(&source_file.relative_path, &path)?;
+    let (base_dir, segments) = rust_reference_base_and_segments(&source_file.relative_path, path)?;
     let path_target = select_rust_target_path(
         &source_file.project_code,
         &source_file.namespace_code,
@@ -1657,14 +1656,13 @@ fn rust_selector_candidates(
         if let Some(resolved) = canonicalize_rust_visible_path(trimmed, visible_selectors) {
             candidates.insert(resolved.clone());
             candidates.insert(terminal_path_name(&resolved));
-        } else if trimmed.contains("::")
+        } else if (trimmed.contains("::")
             && trimmed
                 .split_once("::")
                 .and_then(|(prefix, _)| visible_selectors.get(prefix))
-                .is_some()
+                .is_some())
+            || visible_selectors.get(trimmed).is_some()
         {
-            return Vec::new();
-        } else if visible_selectors.get(trimmed).is_some() {
             return Vec::new();
         }
     }
@@ -2010,9 +2008,7 @@ fn normalize_relative_path(path: PathBuf) -> Option<String> {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if parts.pop().is_none() {
-                    return None;
-                }
+                parts.pop()?;
             }
             Component::Normal(segment) => parts.push(segment.to_string_lossy().into_owned()),
             Component::RootDir | Component::Prefix(_) => return None,

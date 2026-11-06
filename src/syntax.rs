@@ -137,14 +137,14 @@ fn symbol_metadata(language: &str, node: Node<'_>, bytes: &[u8]) -> Value {
     metadata.insert("language".to_string(), json!(language));
     metadata.insert("node_kind".to_string(), json!(node.kind()));
     metadata.insert("text".to_string(), json!(snippet(node, bytes, 240)));
-    if language == "rust" {
-        if let Some(owner) = rust_symbol_owner_context(node, bytes) {
-            metadata.insert("owner_kind".to_string(), json!(owner.owner_kind));
-            metadata.insert("owner_name".to_string(), json!(owner.owner_name));
-            metadata.insert("owner_path".to_string(), json!(owner.owner_path));
-            if let Some(trait_name) = owner.trait_name {
-                metadata.insert("trait_name".to_string(), json!(trait_name));
-            }
+    if language == "rust"
+        && let Some(owner) = rust_symbol_owner_context(node, bytes)
+    {
+        metadata.insert("owner_kind".to_string(), json!(owner.owner_kind));
+        metadata.insert("owner_name".to_string(), json!(owner.owner_name));
+        metadata.insert("owner_path".to_string(), json!(owner.owner_path));
+        if let Some(trait_name) = owner.trait_name {
+            metadata.insert("trait_name".to_string(), json!(trait_name));
         }
     }
     Value::Object(metadata)
@@ -393,8 +393,8 @@ fn collect_chunks(
         .into_iter()
         .filter(|node| node.end_byte() > node.start_byte())
         .filter_map(|node| {
-            let content = node.utf8_text(bytes).ok()?.trim().to_string();
-            if content.is_empty() {
+            let content = node.utf8_text(bytes).ok()?.to_string();
+            if content.trim().is_empty() {
                 return None;
             }
             let start_byte = node.start_byte() as i32;
