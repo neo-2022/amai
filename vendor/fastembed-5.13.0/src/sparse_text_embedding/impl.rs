@@ -1,8 +1,8 @@
 #[cfg(feature = "hf-hub")]
 use crate::common::load_tokenizer_hf_hub;
 use crate::{
-    models::sparse::{models_list, SparseModel},
     ModelInfo, SparseEmbedding,
+    models::sparse::{SparseModel, models_list},
 };
 #[cfg(feature = "hf-hub")]
 use anyhow::Context;
@@ -22,7 +22,7 @@ use std::thread::available_parallelism;
 
 #[cfg(feature = "hf-hub")]
 use super::SparseInitOptions;
-use super::{SparseTextEmbedding, DEFAULT_BATCH_SIZE};
+use super::{DEFAULT_BATCH_SIZE, SparseTextEmbedding};
 
 impl SparseTextEmbedding {
     /// Try to generate a new SparseTextEmbedding Instance
@@ -33,7 +33,7 @@ impl SparseTextEmbedding {
     #[cfg(feature = "hf-hub")]
     pub fn try_new(options: SparseInitOptions) -> Result<Self> {
         use super::SparseInitOptions;
-        use ort::{session::builder::GraphOptimizationLevel, session::Session};
+        use ort::{session::Session, session::builder::GraphOptimizationLevel};
 
         let SparseInitOptions {
             max_length,
@@ -41,9 +41,10 @@ impl SparseTextEmbedding {
             cache_dir,
             show_download_progress,
             execution_providers,
+            intra_threads,
         } = options;
 
-        let threads = available_parallelism()?.get();
+        let threads = intra_threads.unwrap_or(available_parallelism()?.get());
 
         let model_repo = SparseTextEmbedding::retrieve_model(
             model_name.clone(),

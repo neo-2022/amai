@@ -3,11 +3,11 @@
 #[cfg(feature = "hf-hub")]
 use crate::common::load_tokenizer_hf_hub;
 use crate::{
-    common::load_tokenizer,
-    models::{text_embedding::models_list, ModelTrait},
-    pooling::Pooling,
     Embedding, EmbeddingModel, EmbeddingOutput, ModelInfo, OutputKey, QuantizationMode,
     SingleBatchOutput,
+    common::load_tokenizer,
+    models::{ModelTrait, text_embedding::models_list},
+    pooling::Pooling,
 };
 #[cfg(feature = "hf-hub")]
 use anyhow::Context;
@@ -16,7 +16,7 @@ use anyhow::Result;
 use hf_hub::api::sync::ApiRepo;
 use ndarray::Array;
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session},
+    session::{Session, builder::GraphOptimizationLevel},
     value::Value,
 };
 #[cfg(feature = "hf-hub")]
@@ -27,7 +27,7 @@ use tokenizers::Tokenizer;
 #[cfg(feature = "hf-hub")]
 use super::TextInitOptions;
 use super::{
-    output, InitOptionsUserDefined, TextEmbedding, UserDefinedEmbeddingModel, DEFAULT_BATCH_SIZE,
+    DEFAULT_BATCH_SIZE, InitOptionsUserDefined, TextEmbedding, UserDefinedEmbeddingModel, output,
 };
 
 impl TextEmbedding {
@@ -44,8 +44,12 @@ impl TextEmbedding {
             execution_providers,
             cache_dir,
             show_download_progress,
+            intra_threads,
         } = options;
-        let threads = available_parallelism()?.get();
+        let threads = match intra_threads {
+            Some(threads) => threads,
+            None => available_parallelism()?.get(),
+        };
 
         let model_repo = TextEmbedding::retrieve_model(
             model_name.clone(),

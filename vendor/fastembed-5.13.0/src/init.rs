@@ -14,6 +14,9 @@ pub struct InitOptionsWithLength<M> {
     pub cache_dir: PathBuf,
     pub show_download_progress: bool,
     pub max_length: usize,
+    /// Optional ONNX Runtime intra-op thread limit. `None` preserves FastEmbed's
+    /// historical behavior of using all CPUs visible to the process.
+    pub intra_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +36,7 @@ impl<M: Default + HasMaxLength> Default for InitOptionsWithLength<M> {
             cache_dir: get_cache_dir().into(),
             show_download_progress: true,
             max_length: M::MAX_LENGTH,
+            intra_threads: None,
         }
     }
 }
@@ -60,6 +64,12 @@ impl<M: Default + HasMaxLength> InitOptionsWithLength<M> {
     /// Set the maximum length
     pub fn with_max_length(mut self, max_length: usize) -> Self {
         self.max_length = max_length;
+        self
+    }
+
+    /// Set the ONNX Runtime intra-op thread limit.
+    pub fn with_intra_threads(mut self, intra_threads: usize) -> Self {
+        self.intra_threads = Some(intra_threads.max(1));
         self
     }
 

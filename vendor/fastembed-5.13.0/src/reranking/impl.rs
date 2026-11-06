@@ -2,7 +2,7 @@
 use anyhow::Context;
 use anyhow::Result;
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session},
+    session::{Session, builder::GraphOptimizationLevel},
     value::Value,
 };
 use std::thread::available_parallelism;
@@ -10,19 +10,19 @@ use std::thread::available_parallelism;
 #[cfg(feature = "hf-hub")]
 use crate::common::load_tokenizer_hf_hub;
 use crate::{
-    common::load_tokenizer, models::reranking::reranker_model_list, RerankerModel,
-    RerankerModelInfo,
+    RerankerModel, RerankerModelInfo, common::load_tokenizer,
+    models::reranking::reranker_model_list,
 };
 #[cfg(feature = "hf-hub")]
-use hf_hub::{api::sync::ApiBuilder, Cache};
-use ndarray::{s, Array};
+use hf_hub::{Cache, api::sync::ApiBuilder};
+use ndarray::{Array, s};
 use tokenizers::Tokenizer;
 
 #[cfg(feature = "hf-hub")]
 use super::RerankInitOptions;
 use super::{
-    OnnxSource, RerankInitOptionsUserDefined, RerankResult, TextRerank, UserDefinedRerankingModel,
-    DEFAULT_BATCH_SIZE,
+    DEFAULT_BATCH_SIZE, OnnxSource, RerankInitOptionsUserDefined, RerankResult, TextRerank,
+    UserDefinedRerankingModel,
 };
 
 impl TextRerank {
@@ -59,9 +59,10 @@ impl TextRerank {
             execution_providers,
             cache_dir,
             show_download_progress,
+            intra_threads,
         } = options;
 
-        let threads = available_parallelism()?.get();
+        let threads = intra_threads.unwrap_or(available_parallelism()?.get());
 
         let cache = Cache::new(cache_dir);
         let api = ApiBuilder::from_cache(cache)
