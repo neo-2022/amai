@@ -5,7 +5,11 @@ fn build_query_embedder(cfg: &AppConfig) -> Result<TextEmbedding> {
         "multilingual_e5_base" => EmbeddingModel::MultilingualE5Base,
         other => return Err(anyhow!("unsupported code embedding model: {other}")),
     };
-    TextEmbedding::try_new(InitOptions::new(model).with_show_download_progress(false))
+    TextEmbedding::try_new(
+        InitOptions::new(model)
+            .with_show_download_progress(false)
+            .with_intra_threads(crate::config::embedding_intra_threads()?),
+    )
 }
 
 fn embed_query(cfg: &AppConfig, query: &str) -> Result<(Vec<f32>, u128)> {
@@ -47,33 +51,23 @@ fn embed_query(cfg: &AppConfig, query: &str) -> Result<(Vec<f32>, u128)> {
 
 fn local_repo_document_snippet(repo_root: &str, relative_path: &str) -> Result<Option<String>> {
     let trimmed = relative_path.trim();
-    if trimmed.is_empty() {
+    let Some(clean_relative_path) = normalized_safe_relative_path(trimmed) else {
         return Ok(None);
-    }
-    let repo_root = Path::new(repo_root);
-    let joined = if let Some(clean_relative_path) = normalized_safe_relative_path(trimmed) {
-        repo_root.join(clean_relative_path)
-    } else if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
-    } else {
-        let canonical_repo_root = match repo_root.canonicalize() {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        let joined = repo_root.join(trimmed);
-        let canonical_path = match joined.canonicalize() {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        if !canonical_path.starts_with(&canonical_repo_root) || !canonical_path.is_file() {
-            return Ok(None);
-        }
-        return read_file_snippet(&canonical_path, 2000).map(Some);
     };
-    if !joined.is_file() {
+    let repo_root = Path::new(repo_root);
+    let canonical_repo_root = match repo_root.canonicalize() {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let joined = repo_root.join(clean_relative_path);
+    let canonical_path = match joined.canonicalize() {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    if !canonical_path.starts_with(&canonical_repo_root) || !canonical_path.is_file() {
         return Ok(None);
     }
-    read_file_snippet(&joined, 2000).map(Some)
+    read_file_snippet(&canonical_path, 2000).map(Some)
 }
 
 fn read_file_snippet(path: &PathBuf, max_bytes: usize) -> Result<String> {
@@ -96,6 +90,13 @@ fn normalized_safe_relative_path(value: &str) -> Option<PathBuf> {
         }
     }
     (!normalized.as_os_str().is_empty()).then_some(normalized)
+}
+
+fn context_pack_cache_allowed(args: &ContextPackArgs) -> bool {
+    if args.disable_cache {
+        return false;
+    }
+    std::env::var_os("AMAI_AGENT_CODE").is_none()
 }
 
 fn scope_signature(visible_scopes: &[ResolvedVisibleScope]) -> String {
@@ -200,7 +201,7 @@ async fn try_execute_context_pack_stats_cached(
     if let Some(stats) = try_context_pack_stats_from_local_fast_cache(cfg, args, persist)? {
         return Ok(Some(stats));
     }
-    if args.disable_cache {
+    if !context_pack_cache_allowed(args) {
         return Ok(None);
     }
 
@@ -261,7 +262,7 @@ fn try_context_pack_stats_from_local_fast_cache(
     args: &ContextPackArgs,
     persist: bool,
 ) -> Result<Option<ContextPackStats>> {
-    if args.disable_cache {
+    if !context_pack_cache_allowed(args) {
         return Ok(None);
     }
     let started = Instant::now();
@@ -611,4 +612,3 @@ fn mode_rank(mode: &str) -> Result<u8> {
         other => Err(anyhow!("unsupported retrieval mode: {other}")),
     }
 }
-

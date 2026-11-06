@@ -16,12 +16,6 @@ pub async fn build_context_pack(
     let compact_output =
         cli_visible_context_pack_payload(&caller_payload, args.token_source_kind.as_str());
     let compact_output_json = serde_json::to_string(&compact_output)?;
-    let _ = token_budget::observe_cli_context_pack_tool_overhead(
-        db,
-        &context_pack_id,
-        compact_output_json.as_str(),
-    )
-    .await?;
     if prepared.stats.cache_hit {
         eprintln!(
             "context pack cache hit: {} :: scope={}",
@@ -90,15 +84,15 @@ pub async fn execute_context_pack_with_options(
     db: &mut Client,
     args: &ContextPackArgs,
     persist: bool,
-    track_token_usage: bool,
+    record_delivery: bool,
 ) -> Result<ContextPackStats> {
-    if !track_token_usage
+    if !record_delivery
         && let Some(stats) = try_execute_context_pack_stats_cached(cfg, db, args, persist).await?
     {
         return Ok(stats);
     }
     Ok(
-        execute_context_pack_capture_with_options(cfg, db, args, persist, track_token_usage)
+        execute_context_pack_capture_with_options(cfg, db, args, persist, record_delivery)
             .await?
             .stats,
     )
@@ -109,14 +103,14 @@ pub async fn execute_context_pack_capture_with_options(
     db: &mut Client,
     args: &ContextPackArgs,
     persist: bool,
-    track_token_usage: bool,
+    record_delivery: bool,
 ) -> Result<ContextPackResult> {
     if let Some(cached) = try_execute_context_pack_fast_cached(cfg, args, persist)? {
         let mut payload =
             materialize_context_pack_caller_payload(db, args, &cached.payload, &cached.stats)
                 .await?;
-        if track_token_usage {
-            record_context_pack_token_budget_event(db, &mut payload, args).await?;
+        if record_delivery {
+            record_context_pack_delivery_event(db, &mut payload, args).await?;
         }
         return Ok(ContextPackResult {
             payload,
@@ -136,8 +130,8 @@ pub async fn execute_context_pack_capture_with_options(
         &prepared.stats,
     )
     .await?;
-    if track_token_usage {
-        record_context_pack_token_budget_event(db, &mut payload, args).await?;
+    if record_delivery {
+        record_context_pack_delivery_event(db, &mut payload, args).await?;
     }
     Ok(ContextPackResult {
         payload,
@@ -145,7 +139,7 @@ pub async fn execute_context_pack_capture_with_options(
     })
 }
 
-async fn record_context_pack_token_budget_event(
+async fn record_context_pack_delivery_event(
     db: &Client,
     payload: &mut Value,
     args: &ContextPackArgs,
@@ -153,9 +147,8 @@ async fn record_context_pack_token_budget_event(
     if !payload.is_object() {
         return Ok(());
     }
-    let token_budget_payload = with_whole_cycle_observed_overrides(payload, args);
-    token_budget::record_context_pack_event(db, &token_budget_payload, &args.token_source_kind)
-        .await?;
+    // Persist only the core working-state delivery lineage here. Token usage
+    // analytics are deliberately detached from the context-pack hot path.
     let skip_working_state_live_repeat = args.token_source_kind == "live_context_pack"
         && payload["retrieval_runtime"]["cache_hit"].as_bool() == Some(true);
     if !skip_working_state_live_repeat {
@@ -185,7 +178,9 @@ async fn materialize_context_pack_caller_payload(
     } else {
         payload.clone()
     };
-    Ok(with_whole_cycle_observed_overrides(&payload, args))
+    // Token usage annotations are not part of the default context-pack payload.
+    // Return the prepared pack without an extra full-payload clone/augmentation.
+    Ok(payload)
 }
 
 async fn same_thread_cache_reuse_payload_if_needed(

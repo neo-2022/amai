@@ -20,6 +20,15 @@ async fn persist_context_pack(
     args: &ContextPackArgs,
     prepared: &mut PreparedContextPack,
 ) -> Result<()> {
+    persist_context_pack_with_cache_policy(cfg, db, args, prepared).await
+}
+
+async fn persist_context_pack_with_cache_policy(
+    cfg: &AppConfig,
+    db: &mut Client,
+    args: &ContextPackArgs,
+    prepared: &mut PreparedContextPack,
+) -> Result<()> {
     let payload_sha256 = hex_sha256(prepared.payload_json.as_bytes());
     let object_key = format!(
         "context-packs/{}/{}/{}.json",
@@ -190,7 +199,7 @@ fn cache_context_pack_entry(
     prepared: &PreparedContextPack,
     durably_persisted: bool,
 ) -> Result<()> {
-    if args.disable_cache {
+    if !context_pack_cache_allowed(args) {
         return Ok(());
     }
     let edge_cache_path = edge_cache::ensure(&cfg.edge_cache_path)?;

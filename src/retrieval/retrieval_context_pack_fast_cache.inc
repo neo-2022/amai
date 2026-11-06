@@ -1,7 +1,7 @@
 const DEFAULT_FAST_CACHE_MODE: &str = "__namespace_default__";
 
 fn should_bypass_fast_context_pack_cache(args: &ContextPackArgs) -> bool {
-    args.disable_cache
+    !context_pack_cache_allowed(args)
         || matches!(
             args.token_source_kind.as_str(),
             "proof_context_pack" | "verify_context_pack"

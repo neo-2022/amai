@@ -155,6 +155,47 @@
     }
 
     #[test]
+    fn local_repo_document_snippet_rejects_absolute_and_symlink_escape_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "amai-retrieval-path-boundary-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let outside = root.with_file_name("amai-retrieval-path-boundary-outside.txt");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::write(root.join("inside.txt"), "inside").expect("write inside");
+        std::fs::write(&outside, "outside").expect("write outside");
+
+        assert!(
+            local_repo_document_snippet(root.to_str().expect("root utf8"), outside.to_str().expect("outside utf8"))
+                .expect("absolute lookup")
+                .is_none()
+        );
+        assert_eq!(
+            local_repo_document_snippet(root.to_str().expect("root utf8"), "inside.txt")
+                .expect("relative lookup"),
+            Some("inside".to_string())
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape.txt")).expect("symlink");
+            assert!(
+                local_repo_document_snippet(root.to_str().expect("root utf8"), "escape.txt")
+                    .expect("symlink lookup")
+                    .is_none()
+            );
+        }
+
+        let _ = std::fs::remove_file(root.join("escape.txt"));
+        let _ = std::fs::remove_file(root.join("inside.txt"));
+        let _ = std::fs::remove_dir(&root);
+        let _ = std::fs::remove_file(outside);
+    }
+
+    #[test]
     fn model_visible_context_pack_payload_keeps_required_fields_and_drops_heavy_runtime_details() {
         let payload = json!({
             "context_pack_id": "ctx-1",

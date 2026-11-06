@@ -12,6 +12,7 @@ use crate::working_state;
 use crate::workspace_graph;
 use anyhow::{Context, Result, anyhow};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
+use qdrant_client::Payload;
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -150,7 +151,6 @@ static LOCAL_FAST_CONTEXT_PACK_CACHE: OnceLock<
 > = OnceLock::new();
 static THREAD_CONTEXT_PACK_DELIVERY_CACHE: OnceLock<RwLock<HashMap<String, HashSet<String>>>> =
     OnceLock::new();
-
 
 include!("retrieval_runtime_entrypoints.inc");
 include!("retrieval_runtime_prepare.inc");

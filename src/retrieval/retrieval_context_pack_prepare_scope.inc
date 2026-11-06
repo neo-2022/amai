@@ -3,6 +3,16 @@ async fn prepare_context_pack(
     db: &mut Client,
     args: &ContextPackArgs,
 ) -> Result<PreparedContextPack> {
+    // Resolve the trusted principal before any cache lookup or retrieval work.
+    // Ordinary MCP requests are bound by the dispatcher; direct CLI requests use
+    // the canonical CLI principal so raw evidence follows the same ACL contract.
+    let memory_principal_code = if std::env::var_os("AMAI_AGENT_CODE").is_some() {
+        let code = postgres::configured_memory_principal_code()?;
+        postgres::ensure_mcp_memory_principal(db, &code).await?;
+        code
+    } else {
+        postgres::ensure_cli_memory_principal(db).await?
+    };
     let resolve_started = Instant::now();
     let project = postgres::get_project_by_code(db, &args.project).await?;
     let namespace =
@@ -17,14 +27,15 @@ async fn prepare_context_pack(
     let resolve_scope_ms = resolve_started.elapsed().as_millis();
     let scope_signature = scope_signature(&visible_scopes);
     let cache_key = cache_key(cfg, args, &effective_mode);
-    let edge_cache_path = if args.disable_cache || !cfg.edge_cache_path.exists() {
+    let cache_allowed = context_pack_cache_allowed(args);
+    let edge_cache_path = if !cache_allowed || !cfg.edge_cache_path.exists() {
         None
     } else {
         Some(cfg.edge_cache_path.clone())
     };
 
     let cache_lookup_started = Instant::now();
-    if !args.disable_cache {
+    if cache_allowed {
         if let Some(cached) = local_context_pack_cache_get(&cache_key, &scope_signature)? {
             let cache_lookup_ms = cache_lookup_started.elapsed().as_millis();
             return prepared_from_cached_payload(
@@ -334,8 +345,9 @@ async fn prepare_context_pack(
         }
     }
     let memory_limit = args.limit_chunks.min(8);
-    let skip_memory_lookup = memory_limit > 0
+    let skip_memory_lookup_by_budget = memory_limit > 0
         && should_skip_memory_lookup(args, documents.len(), symbols.len(), chunks.len(), 0);
+    let skip_memory_lookup = memory_limit > 0 && skip_memory_lookup_by_budget;
     if memory_limit > 0 && !skip_memory_lookup {
         let now_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -343,39 +355,53 @@ async fn prepare_context_pack(
             .as_millis() as i64;
         let at_epoch_ms = args.at_epoch_ms.unwrap_or(now_epoch_ms);
         for scope in &visible_scopes {
-            let scope_card_stats = postgres::memory_card_search_temporal_stats_for_namespace(
-                db,
-                scope.visible.project.project_id,
-                scope.namespace.namespace_id,
-                &args.query,
-                Some(at_epoch_ms),
-            )
-            .await?;
+            let scope_card_stats =
+                postgres::memory_card_search_temporal_stats_for_namespace_as_agent(
+                    db,
+                    scope.visible.project.project_id,
+                    scope.namespace.namespace_id,
+                    &args.query,
+                    Some(at_epoch_ms),
+                    &memory_principal_code,
+                )
+                .await?;
             memory_card_prefilter_match_count += scope_card_stats.prefilter_match_count;
             memory_card_excluded_by_temporal_window += scope_card_stats.excluded_by_temporal_window;
             memory_card_excluded_by_current_truth_state +=
                 scope_card_stats.excluded_by_current_truth_state;
             let mut scope_card_exclusions =
-                postgres::memory_card_temporal_exclusion_diagnostics_for_namespace(
+                postgres::memory_card_temporal_exclusion_diagnostics_for_namespace_as_agent(
                     db,
                     scope.visible.project.project_id,
                     scope.namespace.namespace_id,
                     &args.query,
                     Some(at_epoch_ms),
                     4,
+                    &memory_principal_code,
                 )
                 .await?;
             memory_card_temporal_exclusions.append(&mut scope_card_exclusions);
-            let mut scope_cards = postgres::search_memory_cards_for_namespace(
+            let mut scope_cards = postgres::search_memory_cards_for_namespace_as_agent(
                 db,
                 scope.visible.project.project_id,
                 scope.namespace.namespace_id,
                 &args.query,
                 memory_limit as i64,
                 Some(at_epoch_ms),
+                &memory_principal_code,
             )
             .await?;
             memory_cards.append(&mut scope_cards);
+        }
+        // Использование усиливает память: карточки, попавшие в выдачу, получают access_count/strength.
+        if !memory_cards.is_empty() {
+            let used_card_ids = memory_cards
+                .iter()
+                .map(|card| card.memory_card_id)
+                .collect::<Vec<_>>();
+            if let Err(error) = postgres::touch_memory_cards_access(db, &used_card_ids).await {
+                tracing::warn!(%error, "memory card access touch failed");
+            }
         }
         let (summary_sufficient, _) = summary_layer_sufficiency(
             documents.len(),
@@ -405,6 +431,7 @@ async fn prepare_context_pack(
                         &scope_card_ids,
                         Some(at_epoch_ms),
                         relation_limit,
+                        &memory_principal_code,
                     )
                     .await?,
                 );
@@ -438,7 +465,7 @@ async fn prepare_context_pack(
     let mut raw_evidence_excluded_by_current_truth_state = 0_i64;
     let mut raw_evidence_temporal_exclusions = Vec::new();
     if !structured_sufficient {
-        let raw_limit = args.limit_semantic_chunks.max(4).min(16) as i64;
+        let raw_limit = args.limit_semantic_chunks.clamp(4, 16) as i64;
         for scope in &visible_scopes {
             let scope_raw_stats = postgres::raw_evidence_search_temporal_stats_for_namespace(
                 db,
@@ -446,6 +473,7 @@ async fn prepare_context_pack(
                 scope.namespace.namespace_id,
                 &args.query,
                 Some(at_epoch_ms),
+                &memory_principal_code,
             )
             .await?;
             raw_evidence_prefilter_match_count += scope_raw_stats.prefilter_match_count;
@@ -460,6 +488,7 @@ async fn prepare_context_pack(
                     &args.query,
                     Some(at_epoch_ms),
                     4,
+                    &memory_principal_code,
                 )
                 .await?;
             raw_evidence_temporal_exclusions.append(&mut scope_raw_exclusions);
@@ -471,9 +500,19 @@ async fn prepare_context_pack(
                     &args.query,
                     raw_limit,
                     Some(at_epoch_ms),
+                    &memory_principal_code,
                 )
                 .await?,
             );
+        }
+    }
+    if !raw_evidence.is_empty() {
+        let used_item_ids = raw_evidence
+            .iter()
+            .map(|item| item.memory_item_id)
+            .collect::<Vec<_>>();
+        if let Err(error) = postgres::touch_memory_items_access(db, &used_item_ids).await {
+            tracing::warn!(%error, "memory item access touch failed");
         }
     }
     let benchmark_compact_payload = should_use_benchmark_compact_payload(&args.token_source_kind);
@@ -628,6 +667,9 @@ async fn prepare_context_pack(
         retrieval_lower_bound_ms_precise: None,
     };
     let payload = json!({
+        "security_context": {
+            "principal_code": memory_principal_code.clone(),
+        },
         "context_pack_id": context_pack_id,
         "stack_name": cfg.stack_name,
         "tool_name": "Art-memory-agent-index",
@@ -715,4 +757,3 @@ async fn prepare_context_pack(
         artifact_state: None,
     })
 }
-

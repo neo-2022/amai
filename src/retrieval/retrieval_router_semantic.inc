@@ -1,3 +1,74 @@
+fn scoped_qdrant_candidate_from_payload(
+    point_id: Uuid,
+    payload: &Value,
+    project_id: Uuid,
+    project_code: &str,
+    namespace_id: Uuid,
+    namespace_code: &str,
+    collection_alias: &str,
+) -> Option<postgres::ScopedQdrantPointCandidate> {
+    let payload_project_id = payload
+        .get("project_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())?;
+    let payload_namespace_id = payload
+        .get("namespace_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())?;
+    let payload_project_code = payload.get("project_code").and_then(Value::as_str)?;
+    let payload_namespace_code = payload.get("namespace_code").and_then(Value::as_str)?;
+    if payload_project_id != project_id
+        || payload_namespace_id != namespace_id
+        || payload_project_code != project_code
+        || payload_namespace_code != namespace_code
+    {
+        return None;
+    }
+    let document_id = payload
+        .get("document_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())?;
+    let file_sha256 = match payload.get("file_sha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value))
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(value.clone())
+        }
+        _ => return None,
+    };
+    Some(postgres::ScopedQdrantPointCandidate {
+        point_id,
+        project_id,
+        namespace_id,
+        document_id,
+        collection_alias: collection_alias.to_string(),
+        file_sha256,
+    })
+}
+
+const SEMANTIC_QDRANT_OVERFETCH_FACTOR: usize = 16;
+const SEMANTIC_QDRANT_MAX_CANDIDATES_PER_SCOPE: usize = 512;
+
+fn semantic_qdrant_max_candidate_limit(requested_limit: usize) -> usize {
+    let requested_limit = requested_limit.max(1);
+    let overfetch_budget = requested_limit
+        .saturating_mul(SEMANTIC_QDRANT_OVERFETCH_FACTOR)
+        .min(SEMANTIC_QDRANT_MAX_CANDIDATES_PER_SCOPE);
+    requested_limit.saturating_add(overfetch_budget)
+}
+
+fn next_semantic_qdrant_candidate_limit(
+    current_limit: usize,
+    maximum_limit: usize,
+    any_scope_returned_full_page: bool,
+) -> Option<usize> {
+    if !any_scope_returned_full_page || current_limit >= maximum_limit {
+        return None;
+    }
+    Some(current_limit.saturating_mul(2).min(maximum_limit))
+}
+
 async fn semantic_chunks(
     cfg: &AppConfig,
     db: &Client,
@@ -81,7 +152,6 @@ async fn semantic_chunks(
         ));
     }
 
-    let search_started = Instant::now();
     let qdrant_client = match qdrant::connect(cfg) {
         Ok(client) => client,
         Err(error) => {
@@ -99,84 +169,153 @@ async fn semantic_chunks(
             ));
         }
     };
-    let per_project_limit = limit.max(1);
-    let mut points = Vec::new();
-    for scope in visible_scopes {
-        let result = match qdrant::search_namespace_points(
-            &qdrant_client,
-            &cfg.qdrant_alias_code,
-            vector.clone(),
-            &scope.visible.project.code,
-            &scope.namespace.code,
-            per_project_limit,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                return Ok(semantic_fallback_result(
-                    query,
-                    limit,
-                    lexical_signal_count,
-                    lexical_fallback_chunks,
-                    SemanticTimings {
-                        query_embed_ms,
-                        search_ms: search_started.elapsed().as_millis(),
-                        ..SemanticTimings::default()
-                    },
-                    "vector_layer_unavailable",
-                    Some(error.to_string()),
-                ));
+    let maximum_search_limit = semantic_qdrant_max_candidate_limit(limit);
+    let mut search_limit = limit.max(1);
+    let mut search_ms = 0u128;
+    let mut hydrate_ms = 0u128;
+    // Stale Qdrant points are rejected by PostgreSQL hydration. If they occupy the top-K
+    // result window, progressively request more candidates until the requested number of
+    // current, hydrated chunks is available or the bounded per-scope ceiling is reached.
+    let (hits, rejected_scope_candidates, overfetch_exhausted) = loop {
+        let search_started = Instant::now();
+        let mut scored_candidates = Vec::new();
+        let mut round_rejected_scope_candidates = 0usize;
+        let mut any_scope_returned_full_page = false;
+        for scope in visible_scopes {
+            let result = match qdrant::search_namespace_points(
+                &qdrant_client,
+                &cfg.qdrant_alias_code,
+                vector.clone(),
+                scope.visible.project.project_id,
+                &scope.visible.project.code,
+                scope.namespace.namespace_id,
+                &scope.namespace.code,
+                search_limit,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    search_ms = search_ms.saturating_add(search_started.elapsed().as_millis());
+                    return Ok(semantic_fallback_result(
+                        query,
+                        limit,
+                        lexical_signal_count,
+                        lexical_fallback_chunks,
+                        SemanticTimings {
+                            query_embed_ms,
+                            search_ms,
+                            hydrate_ms,
+                        },
+                        "vector_layer_unavailable",
+                        Some(error.to_string()),
+                    ));
+                }
+            };
+            any_scope_returned_full_page |= result.len() >= search_limit;
+            for point in result {
+                let point_id = match point.id.and_then(|id| id.point_id_options) {
+                    Some(PointIdOptions::Uuid(value)) => Uuid::parse_str(&value).ok(),
+                    _ => None,
+                };
+                let Some(point_id) = point_id else {
+                    round_rejected_scope_candidates =
+                        round_rejected_scope_candidates.saturating_add(1);
+                    continue;
+                };
+                let payload: Value = Payload::from(point.payload).into();
+                let Some(candidate) = scoped_qdrant_candidate_from_payload(
+                    point_id,
+                    &payload,
+                    scope.visible.project.project_id,
+                    &scope.visible.project.code,
+                    scope.namespace.namespace_id,
+                    &scope.namespace.code,
+                    &cfg.qdrant_alias_code,
+                ) else {
+                    round_rejected_scope_candidates =
+                        round_rejected_scope_candidates.saturating_add(1);
+                    continue;
+                };
+                scored_candidates.push((candidate, point.score));
             }
-        };
-        points.extend(result);
-    }
-    let search_ms = search_started.elapsed().as_millis();
+        }
+        search_ms = search_ms.saturating_add(search_started.elapsed().as_millis());
 
-    let hydrate_started = Instant::now();
-    let mut scored_points = Vec::new();
-    let mut point_ids = Vec::new();
-    for point in points {
-        let point_id = match point.id.and_then(|id| id.point_id_options) {
-            Some(PointIdOptions::Uuid(value)) => Uuid::parse_str(&value).ok(),
-            _ => None,
+        let hydrate_started = Instant::now();
+        let candidates = scored_candidates
+            .iter()
+            .map(|(candidate, _)| candidate.clone())
+            .collect::<Vec<_>>();
+        let hydrated = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            postgres::list_chunks_by_scoped_qdrant_candidates(db, &candidates).await?
         };
-        let Some(point_id) = point_id else {
-            continue;
-        };
-        point_ids.push(point_id);
-        scored_points.push((point_id, point.score));
-    }
+        let hydrated_by_candidate = hydrated.into_iter().collect::<HashMap<_, _>>();
+        let mut round_hits = Vec::new();
+        for (candidate, score) in scored_candidates {
+            let Some(mut chunk) = hydrated_by_candidate.get(&candidate).cloned() else {
+                continue;
+            };
+            chunk.score = score;
+            round_hits.push(semantic_chunk_to_json(&chunk));
+        }
+        hydrate_ms = hydrate_ms.saturating_add(hydrate_started.elapsed().as_millis());
 
-    let hydrated = postgres::list_chunks_by_qdrant_point_ids(db, &point_ids).await?;
-    let hydrated_by_point = hydrated.into_iter().collect::<HashMap<_, _>>();
-    let mut hits = Vec::new();
-    for (point_id, score) in scored_points {
-        let Some(mut chunk) = hydrated_by_point.get(&point_id).cloned() else {
-            continue;
-        };
-        chunk.score = score;
-        hits.push(semantic_chunk_to_json(&chunk));
-    }
-    let hydrate_ms = hydrate_started.elapsed().as_millis();
+        round_hits.sort_by(|left, right| {
+            right["score"]
+                .as_f64()
+                .partial_cmp(&left["score"].as_f64())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut seen = HashSet::new();
+        round_hits.retain(|hit| {
+            let key = format!(
+                "{}::{}",
+                hit["provenance"]["chunk_id"].as_str().unwrap_or(""),
+                hit["provenance"]["path"].as_str().unwrap_or("")
+            );
+            seen.insert(key)
+        });
 
-    hits.sort_by(|left, right| {
-        right["score"]
-            .as_f64()
-            .partial_cmp(&left["score"].as_f64())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut seen = HashSet::new();
-    hits.retain(|hit| {
-        let key = format!(
-            "{}::{}",
-            hit["provenance"]["chunk_id"].as_str().unwrap_or(""),
-            hit["provenance"]["path"].as_str().unwrap_or("")
-        );
-        seen.insert(key)
-    });
+        if round_hits.len() >= limit {
+            break (round_hits, round_rejected_scope_candidates, false);
+        }
+        match next_semantic_qdrant_candidate_limit(
+            search_limit,
+            maximum_search_limit,
+            any_scope_returned_full_page,
+        ) {
+            Some(next_limit) => search_limit = next_limit,
+            None => {
+                let overfetch_exhausted = any_scope_returned_full_page
+                    && search_limit >= maximum_search_limit
+                    && round_hits.len() < limit;
+                break (
+                    round_hits,
+                    round_rejected_scope_candidates,
+                    overfetch_exhausted,
+                );
+            }
+        }
+    };
     if hits.is_empty() && !lexical_fallback_chunks.is_empty() {
         let fallback_hits = lexical_fallback_hits(query, lexical_fallback_chunks);
+        let mut detail = (rejected_scope_candidates > 0).then(|| {
+            format!(
+                "rejected {rejected_scope_candidates} malformed or out-of-scope Qdrant candidates"
+            )
+        });
+        if overfetch_exhausted {
+            let note = format!(
+                "bounded Qdrant overfetch reached {search_limit} candidates per scope before hydrating the requested {limit} current chunks"
+            );
+            detail = Some(match detail {
+                Some(existing) => format!("{existing}; {note}"),
+                None => note,
+            });
+        }
         return Ok((
             fallback_hits
                 .iter()
@@ -192,15 +331,34 @@ async fn semantic_chunks(
                 query_terms: query_terms(query),
                 lexical_signal_count,
                 accepted_hits: fallback_hits.len().min(limit),
-                rejected_hits: 0,
+                rejected_hits: rejected_scope_candidates,
                 abstained: false,
                 reason: None,
-                detail: None,
+                detail,
             },
         ));
     }
     let semantic_guard = apply_semantic_relevance_guard(query, lexical_signal_count, hits);
     let mut guarded_hits = semantic_guard.0;
+    let mut guard_summary = semantic_guard.1;
+    guard_summary.rejected_hits = guard_summary
+        .rejected_hits
+        .saturating_add(rejected_scope_candidates);
+    if rejected_scope_candidates > 0 {
+        guard_summary.detail = Some(format!(
+            "rejected {rejected_scope_candidates} malformed or out-of-scope Qdrant candidates; {}",
+            guard_summary.detail.unwrap_or_default()
+        ));
+    }
+    if overfetch_exhausted {
+        let detail = format!(
+            "bounded Qdrant overfetch reached {search_limit} candidates per scope before hydrating the requested {limit} current chunks"
+        );
+        guard_summary.detail = Some(match guard_summary.detail.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing}; {detail}"),
+            _ => detail,
+        });
+    }
     guarded_hits.truncate(limit);
     Ok((
         guarded_hits,
@@ -209,7 +367,7 @@ async fn semantic_chunks(
             search_ms,
             hydrate_ms,
         },
-        semantic_guard.1,
+        guard_summary,
     ))
 }
 
@@ -460,12 +618,20 @@ fn apply_semantic_relevance_guard(
     hits: Vec<Value>,
 ) -> (Vec<Value>, SemanticGuardSummary) {
     let query_terms = query_terms(query);
+    let identifier_query = is_identifier_like_query(query);
     let require_overlap = lexical_signal_count == 0 && !query_terms.is_empty();
     let mut accepted_hits = Vec::new();
     let mut rejected_hits = 0usize;
 
     for hit in hits {
-        if !require_overlap || semantic_hit_has_query_overlap(&hit, &query_terms) {
+        let relevant = if identifier_query {
+            semantic_hit_has_exact_identifier_match(&hit, query)
+        } else if require_overlap {
+            semantic_hit_has_query_overlap(&hit, &query_terms)
+        } else {
+            true
+        };
+        if relevant {
             accepted_hits.push(hit);
         } else {
             rejected_hits += 1;
@@ -473,7 +639,8 @@ fn apply_semantic_relevance_guard(
     }
 
     let accepted_count = accepted_hits.len();
-    let abstained = require_overlap && accepted_count == 0 && rejected_hits > 0;
+    let abstained =
+        (require_overlap || identifier_query) && accepted_count == 0 && rejected_hits > 0;
     (
         accepted_hits,
         SemanticGuardSummary {
@@ -482,7 +649,9 @@ fn apply_semantic_relevance_guard(
             accepted_hits: accepted_count,
             rejected_hits,
             abstained,
-            reason: if abstained {
+            reason: if abstained && identifier_query {
+                Some("semantic_identifier_query_missing_exact_match")
+            } else if abstained {
                 Some("semantic_hits_missing_query_overlap")
             } else {
                 None
@@ -490,6 +659,33 @@ fn apply_semantic_relevance_guard(
             detail: None,
         },
     )
+}
+
+fn is_identifier_like_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    trimmed.contains('_')
+        || trimmed.contains("::")
+        || trimmed.contains("->")
+        || trimmed
+            .chars()
+            .zip(trimmed.chars().skip(1))
+            .any(|(previous, next)| previous.is_lowercase() && next.is_uppercase())
+}
+
+fn semantic_hit_has_exact_identifier_match(hit: &Value, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let relative_path = hit["relative_path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let content = hit["content"].as_str().unwrap_or_default().to_lowercase();
+    relative_path.contains(&needle) || content.contains(&needle)
 }
 
 fn semantic_hit_has_query_overlap(hit: &Value, query_terms: &[String]) -> bool {
@@ -549,4 +745,3 @@ fn semantic_guard_to_json(guard: &SemanticGuardSummary) -> Value {
         "detail": guard.detail
     })
 }
-

@@ -120,7 +120,7 @@ pub fn degradation_proof_scenarios(local_fast_cache_ttl_ms: u128) -> Result<Vec<
         "stable semantic fallback",
         4,
         1,
-        &[lexical_chunk.clone()],
+        std::slice::from_ref(&lexical_chunk),
         SemanticTimings::default(),
         "vector_layer_unavailable",
         Some("synthetic Qdrant outage".to_string()),
