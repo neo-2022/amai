@@ -1587,6 +1587,14 @@ ALTER TABLE ami.memory_cards
     ADD COLUMN IF NOT EXISTS qdrant_point_id UUID,
     ADD COLUMN IF NOT EXISTS qdrant_collection_alias TEXT;
 
+-- Жизненный цикл смысловой памяти: использование усиливает карточку, время ослабляет (см. src/consolidator.rs).
+ALTER TABLE ami.memory_cards
+    ADD COLUMN IF NOT EXISTS access_count BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS strength DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    ADD COLUMN IF NOT EXISTS strength_updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS consolidated_at TIMESTAMPTZ;
+
 UPDATE ami.memory_cards
 SET derivation_kind = 'extract'
 WHERE derivation_kind IS NULL
@@ -1825,6 +1833,9 @@ ALTER TABLE ami.memory_items
 
 ALTER TABLE ami.memory_items
     ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ;
+
+ALTER TABLE ami.memory_items
+    ADD COLUMN IF NOT EXISTS freshness_updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
 ALTER TABLE ami.memory_items
     ADD COLUMN IF NOT EXISTS decay_policy TEXT NOT NULL DEFAULT 'standard';
@@ -2128,6 +2139,21 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
+    IF ROW(
+        NEW.item_kind, NEW.identity_key, NEW.title, NEW.summary, NEW.body,
+        NEW.truth_state, NEW.trust_state, NEW.verification_state, NEW.lifecycle_state,
+        NEW.source_event_ids, NEW.artifact_refs, NEW.message_refs, NEW.evidence_span,
+        NEW.observed_at_epoch_ms, NEW.recorded_at_epoch_ms, NEW.valid_from_epoch_ms,
+        NEW.valid_to_epoch_ms, NEW.last_verified_at_epoch_ms, NEW.metadata
+    ) IS DISTINCT FROM ROW(
+        OLD.item_kind, OLD.identity_key, OLD.title, OLD.summary, OLD.body,
+        OLD.truth_state, OLD.trust_state, OLD.verification_state, OLD.lifecycle_state,
+        OLD.source_event_ids, OLD.artifact_refs, OLD.message_refs, OLD.evidence_span,
+        OLD.observed_at_epoch_ms, OLD.recorded_at_epoch_ms, OLD.valid_from_epoch_ms,
+        OLD.valid_to_epoch_ms, OLD.last_verified_at_epoch_ms, OLD.metadata
+    ) THEN
+        NEW.freshness_updated_at = now();
+    END IF;
     NEW.updated_at = now();
     NEW.object_version = COALESCE(OLD.object_version, 1) + 1;
     RETURN NEW;
@@ -2513,6 +2539,1659 @@ CREATE TRIGGER trg_ami_task_events_reject_delete
 BEFORE DELETE ON ami.task_events
 FOR EACH ROW
 EXECUTE FUNCTION ami.reject_task_event_mutation();
+
+-- Canonical directed dependencies between task commitments. The composite
+-- endpoint foreign keys make cross-project/namespace edges impossible in v1;
+-- cross-project transfer remains a separate explicit policy workflow.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ami_task_nodes_scope_identity
+    ON ami.task_nodes(task_node_id, workspace_id, project_id, namespace_id);
+
+CREATE TABLE IF NOT EXISTS ami.task_node_edges (
+    task_node_edge_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES ami.workspaces(workspace_id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES ami.projects(project_id) ON DELETE CASCADE,
+    namespace_id UUID NOT NULL REFERENCES ami.namespaces(namespace_id) ON DELETE CASCADE,
+    source_task_node_id UUID NOT NULL,
+    target_task_node_id UUID NOT NULL,
+    edge_kind TEXT NOT NULL CHECK (
+        edge_kind IN (
+            'depends_on',
+            'blocks',
+            'supports',
+            'contradicts',
+            'evidence_for',
+            'derived_from',
+            'continues',
+            'supersedes',
+            'related_to',
+            'duplicates',
+            'other'
+        )
+    ),
+    edge_state TEXT NOT NULL DEFAULT 'proposed' CHECK (
+        edge_state IN ('proposed', 'active', 'inactive', 'superseded', 'archived', 'quarantined')
+    ),
+    trust_state TEXT NOT NULL DEFAULT 'proposed' CHECK (
+        trust_state IN ('raw', 'proposed', 'verified', 'disputed', 'quarantined')
+    ),
+    validity_basis TEXT NOT NULL DEFAULT 'explicit' CHECK (
+        validity_basis IN ('explicit', 'classifier', 'operator', 'imported', 'derived')
+    ),
+    score DOUBLE PRECISION CHECK (score IS NULL OR (score >= 0.0 AND score <= 1.0)),
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source_kind TEXT,
+    source_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    artifact_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    message_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    evidence_span JSONB NOT NULL DEFAULT '{}'::jsonb,
+    derivation_kind TEXT NOT NULL DEFAULT 'extract' CHECK (
+        derivation_kind IN (
+            'raw_capture', 'extract', 'summary', 'merge', 'import',
+            'verified_write_back', 'operator_write'
+        )
+    ),
+    schema_version TEXT NOT NULL DEFAULT 'task-node-edge-envelope-v1',
+    recorded_at_epoch_ms BIGINT,
+    valid_from_epoch_ms BIGINT,
+    valid_to_epoch_ms BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT task_node_edges_not_self_link CHECK (source_task_node_id <> target_task_node_id),
+    CONSTRAINT task_node_edges_validity_window CHECK (
+        valid_from_epoch_ms IS NULL OR valid_to_epoch_ms IS NULL OR valid_to_epoch_ms >= valid_from_epoch_ms
+    ),
+    CONSTRAINT task_node_edges_source_scope_fkey
+        FOREIGN KEY (source_task_node_id, workspace_id, project_id, namespace_id)
+        REFERENCES ami.task_nodes(task_node_id, workspace_id, project_id, namespace_id)
+        ON DELETE CASCADE,
+    CONSTRAINT task_node_edges_target_scope_fkey
+        FOREIGN KEY (target_task_node_id, workspace_id, project_id, namespace_id)
+        REFERENCES ami.task_nodes(task_node_id, workspace_id, project_id, namespace_id)
+        ON DELETE CASCADE,
+    CONSTRAINT task_node_edges_identity_key UNIQUE (source_task_node_id, target_task_node_id, edge_kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ami_task_node_edges_source_state
+    ON ami.task_node_edges(project_id, namespace_id, source_task_node_id, edge_state, trust_state);
+CREATE INDEX IF NOT EXISTS idx_ami_task_node_edges_target_state
+    ON ami.task_node_edges(project_id, namespace_id, target_task_node_id, edge_state, trust_state);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ami_task_node_edges_scope_identity
+    ON ami.task_node_edges(task_node_edge_id, workspace_id, project_id, namespace_id);
+
+CREATE TABLE IF NOT EXISTS ami.task_node_edge_events (
+    task_node_edge_event_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES ami.workspaces(workspace_id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES ami.projects(project_id) ON DELETE CASCADE,
+    namespace_id UUID NOT NULL REFERENCES ami.namespaces(namespace_id) ON DELETE CASCADE,
+    task_node_edge_id UUID NOT NULL,
+    event_kind TEXT NOT NULL CHECK (
+        event_kind IN ('created', 'state_changed', 'trust_changed', 'superseded', 'archived', 'quarantined')
+    ),
+    prior_edge_state TEXT CHECK (
+        prior_edge_state IS NULL OR prior_edge_state IN ('proposed', 'active', 'inactive', 'superseded', 'archived', 'quarantined')
+    ),
+    next_edge_state TEXT CHECK (
+        next_edge_state IS NULL OR next_edge_state IN ('proposed', 'active', 'inactive', 'superseded', 'archived', 'quarantined')
+    ),
+    prior_trust_state TEXT CHECK (
+        prior_trust_state IS NULL OR prior_trust_state IN ('raw', 'proposed', 'verified', 'disputed', 'quarantined')
+    ),
+    next_trust_state TEXT CHECK (
+        next_trust_state IS NULL OR next_trust_state IN ('raw', 'proposed', 'verified', 'disputed', 'quarantined')
+    ),
+    source_event_id TEXT NOT NULL CHECK (btrim(source_event_id) <> ''),
+    source_kind TEXT NOT NULL CHECK (btrim(source_kind) <> ''),
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evidence) = 'object'),
+    source_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    artifact_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    message_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    evidence_span JSONB NOT NULL DEFAULT '{}'::jsonb,
+    derivation_kind TEXT NOT NULL DEFAULT 'operator_write' CHECK (
+        derivation_kind IN ('raw_capture', 'extract', 'summary', 'merge', 'import', 'verified_write_back', 'operator_write')
+    ),
+    schema_version TEXT NOT NULL DEFAULT 'task-node-edge-event-v1' CHECK (btrim(schema_version) <> ''),
+    recorded_at_epoch_ms BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT task_node_edge_events_edge_scope_fkey
+        FOREIGN KEY (task_node_edge_id, workspace_id, project_id, namespace_id)
+        REFERENCES ami.task_node_edges(task_node_edge_id, workspace_id, project_id, namespace_id)
+        ON DELETE CASCADE,
+    CONSTRAINT task_node_edge_events_source_identity UNIQUE (task_node_edge_id, event_kind, source_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ami_task_node_edge_events_scope_time
+    ON ami.task_node_edge_events(project_id, namespace_id, task_node_edge_id, created_at DESC);
+
+-- Serialize dependency-topology writes per project/namespace and reject cycles
+-- at the database boundary, including writes that bypass the Rust API.
+CREATE OR REPLACE FUNCTION ami.guard_task_node_edge_dependency_cycle()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    creates_cycle BOOLEAN;
+BEGIN
+    IF NEW.edge_kind NOT IN ('depends_on', 'blocks', 'continues')
+       OR NEW.edge_state NOT IN ('active', 'proposed')
+       OR NEW.trust_state = 'quarantined' THEN
+        RETURN NEW;
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended(NEW.project_id::text || ':' || NEW.namespace_id::text, 0)
+    );
+
+    WITH RECURSIVE reachable(task_node_id) AS (
+        SELECT NEW.target_task_node_id
+        UNION
+        SELECT edge.target_task_node_id
+        FROM ami.task_node_edges edge
+        JOIN reachable current_node
+          ON edge.source_task_node_id = current_node.task_node_id
+        WHERE edge.project_id = NEW.project_id
+          AND edge.namespace_id = NEW.namespace_id
+          AND edge.edge_kind IN ('depends_on', 'blocks', 'continues')
+          AND edge.edge_state IN ('active', 'proposed')
+          AND edge.trust_state <> 'quarantined'
+          AND (TG_OP <> 'UPDATE' OR edge.task_node_edge_id <> NEW.task_node_edge_id)
+    )
+    SELECT EXISTS (
+        SELECT 1 FROM reachable WHERE task_node_id = NEW.source_task_node_id
+    )
+    INTO creates_cycle;
+
+    IF creates_cycle THEN
+        RAISE EXCEPTION 'task-node dependency edge would create a directed cycle'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_task_node_edges_guard_dependency_cycle ON ami.task_node_edges;
+CREATE TRIGGER trg_ami_task_node_edges_guard_dependency_cycle
+BEFORE INSERT OR UPDATE ON ami.task_node_edges
+FOR EACH ROW
+EXECUTE FUNCTION ami.guard_task_node_edge_dependency_cycle();
+
+CREATE OR REPLACE FUNCTION ami.reject_task_node_edge_event_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'ami.task_node_edge_events is append-only';
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_task_node_edge_events_reject_update ON ami.task_node_edge_events;
+CREATE TRIGGER trg_ami_task_node_edge_events_reject_update
+BEFORE UPDATE ON ami.task_node_edge_events
+FOR EACH ROW
+EXECUTE FUNCTION ami.reject_task_node_edge_event_mutation();
+
+DROP TRIGGER IF EXISTS trg_ami_task_node_edge_events_reject_delete ON ami.task_node_edge_events;
+CREATE TRIGGER trg_ami_task_node_edge_events_reject_delete
+BEFORE DELETE ON ami.task_node_edge_events
+FOR EACH ROW
+EXECUTE FUNCTION ami.reject_task_node_edge_event_mutation();
+
+-- Evidence nodes are immutable, versioned references to canonical memory/code entities.
+-- Their currentness is derived at read/write time; an indexed reference never silently
+-- follows a source mutation to a new revision.
+CREATE OR REPLACE FUNCTION ami.evidence_entity_revision(
+    p_entity_kind TEXT,
+    p_entity_id UUID,
+    p_workspace_id UUID,
+    p_project_id UUID,
+    p_namespace_id UUID
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+    revision_value TEXT;
+BEGIN
+    CASE p_entity_kind
+        WHEN 'memory_item' THEN
+            SELECT concat_ws(
+                ':',
+                item.object_version::text,
+                md5(concat_ws(
+                    '|', item.item_kind, coalesce(item.identity_key, ''), item.title,
+                    coalesce(item.summary, ''), coalesce(item.body, ''),
+                    item.visibility_scope, item.sensitivity_class, coalesce(item.owner_agent_id::text, ''),
+                    coalesce(item.source_project_id::text, ''), coalesce(item.import_packet_id::text, ''),
+                    item.truth_state, item.trust_state, item.verification_state, item.lifecycle_state,
+                    item.source_event_ids::text, item.artifact_refs::text,
+                    item.message_refs::text, item.evidence_span::text, item.derivation_kind,
+                    item.metadata::text, item.imported_from::text, item.retention_class,
+                    coalesce(item.ttl_epoch_ms::text, ''), coalesce(item.valid_from_epoch_ms::text, ''),
+                    coalesce(item.valid_to_epoch_ms::text, ''), item.schema_version
+                ))
+            )
+            INTO revision_value
+            FROM ami.memory_items item
+            WHERE item.memory_item_id = p_entity_id
+              AND item.workspace_id = p_workspace_id
+              AND item.project_id = p_project_id
+              AND item.namespace_id = p_namespace_id;
+        WHEN 'memory_provenance' THEN
+            SELECT md5(concat_ws(
+                '|', provenance.source_kind, coalesce(provenance.source_event_id, ''),
+                coalesce(provenance.source_snapshot_id::text, ''),
+                coalesce(provenance.artifact_ref_id::text, ''), provenance.trust_level,
+                provenance.message_refs::text, provenance.evidence_span::text,
+                coalesce(ami.evidence_entity_revision(
+                    'memory_item', provenance.memory_item_id,
+                    provenance.workspace_id, provenance.project_id, provenance.namespace_id
+                ), 'missing'),
+                provenance.derivation_kind, coalesce(provenance.observed_at_epoch_ms::text, ''),
+                coalesce(provenance.recorded_at_epoch_ms::text, ''),
+                coalesce(provenance.valid_from_epoch_ms::text, ''),
+                coalesce(provenance.valid_to_epoch_ms::text, ''),
+                provenance.schema_version, provenance.details::text,
+                provenance.created_at::text
+            ))
+            INTO revision_value
+            FROM ami.memory_provenance provenance
+            WHERE provenance.memory_provenance_id = p_entity_id
+              AND provenance.workspace_id = p_workspace_id
+              AND provenance.project_id = p_project_id
+              AND provenance.namespace_id = p_namespace_id;
+        WHEN 'code_document' THEN
+            SELECT concat_ws(
+                ':', document.file_sha256,
+                md5(document.content),
+                md5(concat_ws(
+                    '|', document.relative_path, coalesce(document.language, ''),
+                    document.source_kind, document.metrics::text, document.structure::text,
+                    document.imports::text, document.exports::text,
+                    document.diagnostics::text, document.metadata::text
+                ))
+            )
+            INTO revision_value
+            FROM ami.code_documents document
+            JOIN ami.projects project ON project.project_id = document.project_id
+            WHERE document.document_id = p_entity_id
+              AND document.project_id = p_project_id
+              AND document.namespace_id = p_namespace_id
+              AND project.workspace_id = p_workspace_id;
+        WHEN 'code_symbol' THEN
+            SELECT concat_ws(
+                ':', document.file_sha256,
+                md5(document.content),
+                md5(concat_ws(
+                    '|', symbol.name, symbol.kind, symbol.start_line::text,
+                    symbol.end_line::text, symbol.start_byte::text,
+                    symbol.end_byte::text, symbol.metadata::text
+                ))
+            )
+            INTO revision_value
+            FROM ami.code_symbols symbol
+            JOIN ami.code_documents document
+              ON document.document_id = symbol.document_id
+             AND document.project_id = symbol.project_id
+             AND document.namespace_id = symbol.namespace_id
+            JOIN ami.projects project ON project.project_id = symbol.project_id
+            WHERE symbol.symbol_id = p_entity_id
+              AND symbol.project_id = p_project_id
+              AND symbol.namespace_id = p_namespace_id
+              AND project.workspace_id = p_workspace_id;
+        ELSE
+            RETURN NULL;
+    END CASE;
+    RETURN revision_value;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.lock_evidence_entity(
+    p_entity_kind TEXT,
+    p_entity_id UUID,
+    p_workspace_id UUID,
+    p_project_id UUID,
+    p_namespace_id UUID
+)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE p_entity_kind
+        WHEN 'memory_item' THEN
+            PERFORM 1 FROM ami.memory_items item
+            WHERE item.memory_item_id = p_entity_id
+              AND item.workspace_id = p_workspace_id
+              AND item.project_id = p_project_id
+              AND item.namespace_id = p_namespace_id
+            FOR SHARE;
+        WHEN 'memory_provenance' THEN
+            PERFORM 1 FROM ami.memory_provenance provenance
+            WHERE provenance.memory_provenance_id = p_entity_id
+              AND provenance.workspace_id = p_workspace_id
+              AND provenance.project_id = p_project_id
+              AND provenance.namespace_id = p_namespace_id
+            FOR SHARE;
+        WHEN 'code_document' THEN
+            PERFORM 1
+            FROM ami.code_documents document
+            JOIN ami.projects project ON project.project_id = document.project_id
+            WHERE document.document_id = p_entity_id
+              AND document.project_id = p_project_id
+              AND document.namespace_id = p_namespace_id
+              AND project.workspace_id = p_workspace_id
+            FOR SHARE OF document;
+        WHEN 'code_symbol' THEN
+            PERFORM 1
+            FROM ami.code_symbols symbol
+            JOIN ami.code_documents document
+              ON document.document_id = symbol.document_id
+             AND document.project_id = symbol.project_id
+             AND document.namespace_id = symbol.namespace_id
+            JOIN ami.projects project ON project.project_id = symbol.project_id
+            WHERE symbol.symbol_id = p_entity_id
+              AND symbol.project_id = p_project_id
+              AND symbol.namespace_id = p_namespace_id
+              AND project.workspace_id = p_workspace_id
+            FOR SHARE OF symbol, document;
+        ELSE
+            RAISE EXCEPTION 'unsupported evidence entity kind: %', p_entity_kind
+                USING ERRCODE = '23514';
+    END CASE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'evidence entity missing or outside exact scope'
+            USING ERRCODE = '23503';
+    END IF;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.evidence_node_freshness_state(
+    p_entity_kind TEXT,
+    p_entity_id UUID,
+    p_workspace_id UUID,
+    p_project_id UUID,
+    p_namespace_id UUID,
+    p_entity_revision TEXT
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+    current_revision TEXT;
+    trust_value TEXT;
+    truth_value TEXT;
+    lifecycle_value TEXT;
+    valid_to_value BIGINT;
+BEGIN
+    current_revision := ami.evidence_entity_revision(
+        p_entity_kind, p_entity_id, p_workspace_id, p_project_id, p_namespace_id
+    );
+    IF current_revision IS NULL THEN
+        RETURN 'missing';
+    END IF;
+    IF current_revision <> p_entity_revision THEN
+        RETURN 'stale';
+    END IF;
+
+    CASE p_entity_kind
+        WHEN 'memory_item' THEN
+            SELECT item.trust_state, item.truth_state, item.lifecycle_state
+            INTO trust_value, truth_value, lifecycle_value
+            FROM ami.memory_items item
+            WHERE item.memory_item_id = p_entity_id
+              AND item.workspace_id = p_workspace_id
+              AND item.project_id = p_project_id
+              AND item.namespace_id = p_namespace_id;
+            IF trust_value = 'quarantined' OR truth_value = 'quarantined'
+               OR lifecycle_value = 'quarantined' THEN
+                RETURN 'quarantined';
+            END IF;
+            IF truth_value IN ('retracted', 'archived')
+               OR lifecycle_value IN ('archived', 'deprecated') THEN
+                RETURN 'expired';
+            END IF;
+        WHEN 'memory_provenance' THEN
+            SELECT provenance.trust_level, provenance.valid_to_epoch_ms
+            INTO trust_value, valid_to_value
+            FROM ami.memory_provenance provenance
+            WHERE provenance.memory_provenance_id = p_entity_id
+              AND provenance.workspace_id = p_workspace_id
+              AND provenance.project_id = p_project_id
+              AND provenance.namespace_id = p_namespace_id;
+            IF trust_value = 'quarantined' THEN
+                RETURN 'quarantined';
+            END IF;
+            IF valid_to_value IS NOT NULL
+               AND valid_to_value < floor(extract(epoch FROM now()) * 1000)::bigint THEN
+                RETURN 'expired';
+            END IF;
+        ELSE
+            NULL;
+    END CASE;
+    RETURN 'current';
+END
+$$;
+
+-- Ensure the provenance envelope exists before automatic evidence capture/backfill functions
+-- reference it. The later legacy ALTER remains idempotent for upgrade compatibility.
+ALTER TABLE ami.memory_provenance
+    ADD COLUMN IF NOT EXISTS message_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS ami.evidence_nodes (
+    evidence_node_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES ami.workspaces(workspace_id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES ami.projects(project_id) ON DELETE CASCADE,
+    namespace_id UUID NOT NULL REFERENCES ami.namespaces(namespace_id) ON DELETE CASCADE,
+    entity_kind TEXT NOT NULL CHECK (
+        entity_kind IN ('memory_item', 'memory_provenance', 'code_document', 'code_symbol')
+    ),
+    entity_id UUID NOT NULL,
+    entity_revision TEXT NOT NULL CHECK (btrim(entity_revision) <> ''),
+    source_kind TEXT NOT NULL CHECK (btrim(source_kind) <> ''),
+    source_event_id TEXT NOT NULL CHECK (btrim(source_event_id) <> ''),
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evidence) = 'object'),
+    source_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(source_event_ids) = 'array'),
+    artifact_refs JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(artifact_refs) = 'array'),
+    message_refs JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(message_refs) = 'array'),
+    evidence_span JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evidence_span) = 'object'),
+    derivation_kind TEXT NOT NULL DEFAULT 'operator_write' CHECK (
+        derivation_kind IN ('raw_capture', 'extract', 'summary', 'merge', 'import', 'verified_write_back', 'operator_write')
+    ),
+    schema_version TEXT NOT NULL DEFAULT 'evidence-node-envelope-v1' CHECK (btrim(schema_version) <> ''),
+    recorded_at_epoch_ms BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT evidence_nodes_scope_identity UNIQUE (
+        evidence_node_id, workspace_id, project_id, namespace_id
+    ),
+    CONSTRAINT evidence_nodes_entity_revision_identity UNIQUE (
+        workspace_id, project_id, namespace_id, entity_kind, entity_id, entity_revision
+    )
+);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'ami.evidence_nodes'::regclass
+          AND conname = 'evidence_nodes_source_event_ids_array'
+    ) THEN
+        ALTER TABLE ami.evidence_nodes
+            ADD CONSTRAINT evidence_nodes_source_event_ids_array
+            CHECK (jsonb_typeof(source_event_ids) = 'array') NOT VALID;
+        ALTER TABLE ami.evidence_nodes VALIDATE CONSTRAINT evidence_nodes_source_event_ids_array;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'ami.evidence_nodes'::regclass
+          AND conname = 'evidence_nodes_artifact_refs_array'
+    ) THEN
+        ALTER TABLE ami.evidence_nodes
+            ADD CONSTRAINT evidence_nodes_artifact_refs_array
+            CHECK (jsonb_typeof(artifact_refs) = 'array') NOT VALID;
+        ALTER TABLE ami.evidence_nodes VALIDATE CONSTRAINT evidence_nodes_artifact_refs_array;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'ami.evidence_nodes'::regclass
+          AND conname = 'evidence_nodes_message_refs_array'
+    ) THEN
+        ALTER TABLE ami.evidence_nodes
+            ADD CONSTRAINT evidence_nodes_message_refs_array
+            CHECK (jsonb_typeof(message_refs) = 'array') NOT VALID;
+        ALTER TABLE ami.evidence_nodes VALIDATE CONSTRAINT evidence_nodes_message_refs_array;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'ami.evidence_nodes'::regclass
+          AND conname = 'evidence_nodes_evidence_span_object'
+    ) THEN
+        ALTER TABLE ami.evidence_nodes
+            ADD CONSTRAINT evidence_nodes_evidence_span_object
+            CHECK (jsonb_typeof(evidence_span) = 'object') NOT VALID;
+        ALTER TABLE ami.evidence_nodes VALIDATE CONSTRAINT evidence_nodes_evidence_span_object;
+    END IF;
+END
+$$;
+
+CREATE INDEX IF NOT EXISTS idx_ami_evidence_nodes_entity_scope
+    ON ami.evidence_nodes(project_id, namespace_id, entity_kind, entity_id, created_at DESC);
+
+CREATE OR REPLACE FUNCTION ami.guard_evidence_node_reference()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    current_revision TEXT;
+BEGIN
+    IF NEW.entity_kind NOT IN ('memory_item', 'memory_provenance', 'code_document', 'code_symbol') THEN
+        RAISE EXCEPTION 'unsupported evidence entity kind: %', NEW.entity_kind
+            USING ERRCODE = '23514';
+    END IF;
+    -- The bootstrap backfill runs in a transaction that already holds schema locks on all
+    -- canonical source tables. capture_evidence_entity computed this revision from that same
+    -- locked snapshot, so repeating every source hash here only doubles migration work.
+    IF current_setting('amai.bulk_evidence_backfill', true) = 'on' THEN
+        RETURN NEW;
+    END IF;
+    PERFORM ami.lock_evidence_entity(
+        NEW.entity_kind, NEW.entity_id, NEW.workspace_id, NEW.project_id, NEW.namespace_id
+    );
+    current_revision := ami.evidence_entity_revision(
+        NEW.entity_kind, NEW.entity_id, NEW.workspace_id, NEW.project_id, NEW.namespace_id
+    );
+    IF current_revision IS NULL OR current_revision <> NEW.entity_revision THEN
+        RAISE EXCEPTION 'evidence node source revision changed before capture'
+            USING ERRCODE = '40001';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_evidence_nodes_validate_reference ON ami.evidence_nodes;
+CREATE TRIGGER trg_ami_evidence_nodes_validate_reference
+BEFORE INSERT ON ami.evidence_nodes
+FOR EACH ROW
+EXECUTE FUNCTION ami.guard_evidence_node_reference();
+
+CREATE OR REPLACE FUNCTION ami.reject_evidence_node_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'ami.evidence_nodes is append-only; capture a new revision instead';
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_evidence_nodes_reject_update ON ami.evidence_nodes;
+CREATE TRIGGER trg_ami_evidence_nodes_reject_update
+BEFORE UPDATE ON ami.evidence_nodes
+FOR EACH ROW
+EXECUTE FUNCTION ami.reject_evidence_node_mutation();
+
+DROP TRIGGER IF EXISTS trg_ami_evidence_nodes_reject_delete ON ami.evidence_nodes;
+CREATE TRIGGER trg_ami_evidence_nodes_reject_delete
+BEFORE DELETE ON ami.evidence_nodes
+FOR EACH ROW
+EXECUTE FUNCTION ami.reject_evidence_node_mutation();
+
+CREATE OR REPLACE VIEW ami.evidence_nodes_currentness AS
+SELECT
+    node.*,
+    ami.evidence_entity_revision(
+        node.entity_kind, node.entity_id, node.workspace_id, node.project_id, node.namespace_id
+    ) AS current_entity_revision,
+    ami.evidence_node_freshness_state(
+        node.entity_kind, node.entity_id, node.workspace_id, node.project_id,
+        node.namespace_id, node.entity_revision
+    ) AS freshness_state
+FROM ami.evidence_nodes node;
+
+CREATE TABLE IF NOT EXISTS ami.task_evidence_edges (
+    task_evidence_edge_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES ami.workspaces(workspace_id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES ami.projects(project_id) ON DELETE CASCADE,
+    namespace_id UUID NOT NULL REFERENCES ami.namespaces(namespace_id) ON DELETE CASCADE,
+    task_node_id UUID NOT NULL,
+    evidence_node_id UUID NOT NULL,
+    relation_kind TEXT NOT NULL CHECK (
+        relation_kind IN ('supports', 'contradicts', 'requires', 'derived_from', 'context_for')
+    ),
+    edge_state TEXT NOT NULL DEFAULT 'proposed' CHECK (
+        edge_state IN ('proposed', 'active', 'inactive', 'superseded', 'archived', 'quarantined')
+    ),
+    trust_state TEXT NOT NULL DEFAULT 'proposed' CHECK (
+        trust_state IN ('raw', 'proposed', 'verified', 'disputed', 'quarantined')
+    ),
+    expected_entity_revision TEXT NOT NULL CHECK (btrim(expected_entity_revision) <> ''),
+    source_kind TEXT NOT NULL CHECK (btrim(source_kind) <> ''),
+    source_event_id TEXT NOT NULL CHECK (btrim(source_event_id) <> ''),
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evidence) = 'object'),
+    source_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    artifact_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    message_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    evidence_span JSONB NOT NULL DEFAULT '{}'::jsonb,
+    derivation_kind TEXT NOT NULL DEFAULT 'operator_write' CHECK (
+        derivation_kind IN ('raw_capture', 'extract', 'summary', 'merge', 'import', 'verified_write_back', 'operator_write')
+    ),
+    schema_version TEXT NOT NULL DEFAULT 'task-evidence-edge-envelope-v1' CHECK (btrim(schema_version) <> ''),
+    recorded_at_epoch_ms BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT task_evidence_edges_task_scope_fkey
+        FOREIGN KEY (task_node_id, workspace_id, project_id, namespace_id)
+        REFERENCES ami.task_nodes(task_node_id, workspace_id, project_id, namespace_id)
+        ON DELETE CASCADE,
+    CONSTRAINT task_evidence_edges_evidence_scope_fkey
+        FOREIGN KEY (evidence_node_id, workspace_id, project_id, namespace_id)
+        REFERENCES ami.evidence_nodes(evidence_node_id, workspace_id, project_id, namespace_id)
+        ON DELETE CASCADE,
+    CONSTRAINT task_evidence_edges_identity UNIQUE (task_node_id, evidence_node_id, relation_kind),
+    CONSTRAINT task_evidence_edges_scope_identity UNIQUE (
+        task_evidence_edge_id, workspace_id, project_id, namespace_id
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_ami_task_evidence_edges_task_state
+    ON ami.task_evidence_edges(project_id, namespace_id, task_node_id, edge_state, trust_state);
+
+CREATE INDEX IF NOT EXISTS idx_ami_task_evidence_edges_evidence_state
+    ON ami.task_evidence_edges(project_id, namespace_id, evidence_node_id, edge_state, trust_state);
+
+CREATE TABLE IF NOT EXISTS ami.task_evidence_edge_events (
+    task_evidence_edge_event_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES ami.workspaces(workspace_id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES ami.projects(project_id) ON DELETE CASCADE,
+    namespace_id UUID NOT NULL REFERENCES ami.namespaces(namespace_id) ON DELETE CASCADE,
+    task_evidence_edge_id UUID NOT NULL,
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('created', 'state_changed', 'trust_changed', 'stale_detected')),
+    prior_edge_state TEXT CHECK (
+        prior_edge_state IS NULL OR prior_edge_state IN ('proposed', 'active', 'inactive', 'superseded', 'archived', 'quarantined')
+    ),
+    next_edge_state TEXT CHECK (
+        next_edge_state IS NULL OR next_edge_state IN ('proposed', 'active', 'inactive', 'superseded', 'archived', 'quarantined')
+    ),
+    prior_trust_state TEXT CHECK (
+        prior_trust_state IS NULL OR prior_trust_state IN ('raw', 'proposed', 'verified', 'disputed', 'quarantined')
+    ),
+    next_trust_state TEXT CHECK (
+        next_trust_state IS NULL OR next_trust_state IN ('raw', 'proposed', 'verified', 'disputed', 'quarantined')
+    ),
+    expected_entity_revision TEXT NOT NULL CHECK (btrim(expected_entity_revision) <> ''),
+    current_entity_revision TEXT,
+    freshness_state TEXT NOT NULL CHECK (
+        freshness_state IN ('current', 'stale', 'missing', 'expired', 'quarantined')
+    ),
+    source_kind TEXT NOT NULL CHECK (btrim(source_kind) <> ''),
+    source_event_id TEXT NOT NULL CHECK (btrim(source_event_id) <> ''),
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evidence) = 'object'),
+    derivation_kind TEXT NOT NULL DEFAULT 'operator_write' CHECK (
+        derivation_kind IN ('raw_capture', 'extract', 'summary', 'merge', 'import', 'verified_write_back', 'operator_write')
+    ),
+    schema_version TEXT NOT NULL DEFAULT 'task-evidence-edge-event-v1' CHECK (btrim(schema_version) <> ''),
+    recorded_at_epoch_ms BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT task_evidence_edge_events_edge_scope_fkey
+        FOREIGN KEY (task_evidence_edge_id, workspace_id, project_id, namespace_id)
+        REFERENCES ami.task_evidence_edges(task_evidence_edge_id, workspace_id, project_id, namespace_id)
+        ON DELETE CASCADE,
+    CONSTRAINT task_evidence_edge_events_source_identity UNIQUE (
+        task_evidence_edge_id, event_kind, source_event_id
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_ami_task_evidence_edge_events_scope_time
+    ON ami.task_evidence_edge_events(project_id, namespace_id, task_evidence_edge_id, created_at DESC);
+
+CREATE OR REPLACE FUNCTION ami.guard_task_evidence_edge_currentness()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    node_kind TEXT;
+    node_id UUID;
+    node_revision TEXT;
+    current_revision TEXT;
+    freshness TEXT;
+BEGIN
+    IF TG_OP = 'UPDATE' AND (
+        NEW.workspace_id IS DISTINCT FROM OLD.workspace_id
+        OR NEW.project_id IS DISTINCT FROM OLD.project_id
+        OR NEW.namespace_id IS DISTINCT FROM OLD.namespace_id
+        OR NEW.task_node_id IS DISTINCT FROM OLD.task_node_id
+        OR NEW.evidence_node_id IS DISTINCT FROM OLD.evidence_node_id
+        OR NEW.relation_kind IS DISTINCT FROM OLD.relation_kind
+        OR NEW.expected_entity_revision IS DISTINCT FROM OLD.expected_entity_revision
+        OR NEW.source_kind IS DISTINCT FROM OLD.source_kind
+        OR NEW.source_event_id IS DISTINCT FROM OLD.source_event_id
+        OR NEW.evidence IS DISTINCT FROM OLD.evidence
+        OR NEW.source_event_ids IS DISTINCT FROM OLD.source_event_ids
+        OR NEW.artifact_refs IS DISTINCT FROM OLD.artifact_refs
+        OR NEW.message_refs IS DISTINCT FROM OLD.message_refs
+        OR NEW.evidence_span IS DISTINCT FROM OLD.evidence_span
+        OR NEW.derivation_kind IS DISTINCT FROM OLD.derivation_kind
+        OR NEW.schema_version IS DISTINCT FROM OLD.schema_version
+        OR NEW.recorded_at_epoch_ms IS DISTINCT FROM OLD.recorded_at_epoch_ms
+    ) THEN
+        RAISE EXCEPTION 'task evidence edge identity and evidence envelope are immutable'
+            USING ERRCODE = '23514';
+    END IF;
+
+    -- The set-oriented backfill has already joined each edge to a current, scope-matched
+    -- evidence node and copied that node's exact revision. Avoid one extra row lock and
+    -- currentness lookup per inserted edge in this controlled transaction.
+    IF current_setting('amai.bulk_evidence_backfill', true) = 'on' THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT node.entity_kind, node.entity_id, node.entity_revision
+    INTO node_kind, node_id, node_revision
+    FROM ami.evidence_nodes node
+    WHERE node.evidence_node_id = NEW.evidence_node_id
+      AND node.workspace_id = NEW.workspace_id
+      AND node.project_id = NEW.project_id
+      AND node.namespace_id = NEW.namespace_id
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'task evidence edge references missing or foreign evidence node'
+            USING ERRCODE = '23503';
+    END IF;
+    IF NEW.expected_entity_revision <> node_revision THEN
+        RAISE EXCEPTION 'task evidence edge expected revision does not match captured evidence node'
+            USING ERRCODE = '23514';
+    END IF;
+
+    PERFORM ami.lock_evidence_entity(
+        node_kind, node_id, NEW.workspace_id, NEW.project_id, NEW.namespace_id
+    );
+    current_revision := ami.evidence_entity_revision(
+        node_kind, node_id, NEW.workspace_id, NEW.project_id, NEW.namespace_id
+    );
+    freshness := ami.evidence_node_freshness_state(
+        node_kind, node_id, NEW.workspace_id, NEW.project_id, NEW.namespace_id, node_revision
+    );
+    IF current_revision IS NULL OR current_revision <> node_revision OR freshness <> 'current' THEN
+        RAISE EXCEPTION 'task evidence edge refused stale or unavailable evidence: %', freshness
+            USING ERRCODE = '40001';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_task_evidence_edges_guard_currentness ON ami.task_evidence_edges;
+CREATE TRIGGER trg_ami_task_evidence_edges_guard_currentness
+BEFORE INSERT OR UPDATE ON ami.task_evidence_edges
+FOR EACH ROW
+EXECUTE FUNCTION ami.guard_task_evidence_edge_currentness();
+
+CREATE OR REPLACE FUNCTION ami.audit_task_evidence_edge_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    revision_now TEXT;
+    node_kind TEXT;
+    node_id UUID;
+BEGIN
+    IF OLD.edge_state IS NOT DISTINCT FROM NEW.edge_state
+       AND OLD.trust_state IS NOT DISTINCT FROM NEW.trust_state THEN
+        RETURN NEW;
+    END IF;
+    SELECT node.entity_kind, node.entity_id
+    INTO STRICT node_kind, node_id
+    FROM ami.evidence_nodes node
+    WHERE node.evidence_node_id = NEW.evidence_node_id
+      AND node.workspace_id = NEW.workspace_id
+      AND node.project_id = NEW.project_id
+      AND node.namespace_id = NEW.namespace_id;
+    revision_now := ami.evidence_entity_revision(
+        node_kind, node_id, NEW.workspace_id, NEW.project_id, NEW.namespace_id
+    );
+    INSERT INTO ami.task_evidence_edge_events (
+        workspace_id, project_id, namespace_id, task_evidence_edge_id,
+        event_kind, prior_edge_state, next_edge_state,
+        prior_trust_state, next_trust_state, expected_entity_revision,
+        current_entity_revision, freshness_state, source_kind, source_event_id,
+        evidence, derivation_kind, schema_version, recorded_at_epoch_ms
+    )
+    VALUES (
+        NEW.workspace_id, NEW.project_id, NEW.namespace_id, NEW.task_evidence_edge_id,
+        CASE
+            WHEN OLD.edge_state IS DISTINCT FROM NEW.edge_state THEN 'state_changed'
+            ELSE 'trust_changed'
+        END,
+        OLD.edge_state, NEW.edge_state, OLD.trust_state, NEW.trust_state,
+        NEW.expected_entity_revision, revision_now, 'current',
+        'database_lifecycle_trigger',
+        concat(
+            'db-transition:', txid_current()::text, ':', NEW.task_evidence_edge_id::text,
+            ':', OLD.edge_state, ':', NEW.edge_state, ':', OLD.trust_state, ':', NEW.trust_state
+        ),
+        jsonb_build_object('transition_source', 'database_trigger'),
+        'operator_write', 'task-evidence-edge-event-v1', NULL
+    )
+    ON CONFLICT (task_evidence_edge_id, event_kind, source_event_id) DO NOTHING;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_task_evidence_edges_audit_update ON ami.task_evidence_edges;
+CREATE TRIGGER trg_ami_task_evidence_edges_audit_update
+AFTER UPDATE ON ami.task_evidence_edges
+FOR EACH ROW
+EXECUTE FUNCTION ami.audit_task_evidence_edge_update();
+
+CREATE OR REPLACE FUNCTION ami.reject_task_evidence_edge_event_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'ami.task_evidence_edge_events is append-only';
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_task_evidence_edge_events_reject_update ON ami.task_evidence_edge_events;
+CREATE TRIGGER trg_ami_task_evidence_edge_events_reject_update
+BEFORE UPDATE ON ami.task_evidence_edge_events
+FOR EACH ROW
+EXECUTE FUNCTION ami.reject_task_evidence_edge_event_mutation();
+
+DROP TRIGGER IF EXISTS trg_ami_task_evidence_edge_events_reject_delete ON ami.task_evidence_edge_events;
+CREATE TRIGGER trg_ami_task_evidence_edge_events_reject_delete
+BEFORE DELETE ON ami.task_evidence_edge_events
+FOR EACH ROW
+EXECUTE FUNCTION ami.reject_task_evidence_edge_event_mutation();
+
+CREATE OR REPLACE VIEW ami.task_evidence_edges_currentness AS
+SELECT
+    edge.*,
+    evidence.entity_kind,
+    evidence.entity_id,
+    evidence.entity_revision,
+    evidence.current_entity_revision,
+    evidence.freshness_state
+FROM ami.task_evidence_edges edge
+JOIN ami.evidence_nodes_currentness evidence
+  ON evidence.evidence_node_id = edge.evidence_node_id
+ AND evidence.workspace_id = edge.workspace_id
+ AND evidence.project_id = edge.project_id
+ AND evidence.namespace_id = edge.namespace_id;
+
+
+CREATE TABLE IF NOT EXISTS ami.evidence_graph_migrations (
+    migration_key TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION ami.insert_automatic_task_evidence_edge(
+    p_task_node_id UUID,
+    p_evidence_node_id UUID,
+    p_relation_kind TEXT,
+    p_match_basis TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    inserted_edge_id UUID;
+    edge_row ami.task_evidence_edges%ROWTYPE;
+BEGIN
+    IF current_setting('amai.bulk_evidence_backfill', true) = 'on' THEN
+        -- The set-oriented backfill already filtered to current evidence and canonical source
+        -- tables remain schema-locked until commit. Avoid re-evaluating the currentness view for
+        -- every candidate pair while preserving exact scope and captured revision identity.
+        INSERT INTO ami.task_evidence_edges (
+            workspace_id, project_id, namespace_id, task_node_id, evidence_node_id,
+            relation_kind, edge_state, trust_state, expected_entity_revision,
+            source_kind, source_event_id, evidence, source_event_ids, artifact_refs,
+            message_refs, evidence_span, derivation_kind, schema_version
+        )
+        SELECT
+            task.workspace_id, task.project_id, task.namespace_id, task.task_node_id,
+            evidence.evidence_node_id, p_relation_kind, 'proposed', 'proposed',
+            evidence.entity_revision, 'automatic_evidence_graph',
+            concat('auto-link:', task.task_node_id::text, ':', evidence.evidence_node_id::text),
+            jsonb_build_object('materialization', 'automatic', 'match_basis', p_match_basis),
+            evidence.source_event_ids, evidence.artifact_refs, evidence.message_refs,
+            evidence.evidence_span, 'extract', 'task-evidence-edge-envelope-v1'
+        FROM ami.task_nodes task
+        JOIN ami.evidence_nodes evidence
+          ON evidence.workspace_id = task.workspace_id
+         AND evidence.project_id = task.project_id
+         AND evidence.namespace_id = task.namespace_id
+         AND evidence.evidence_node_id = p_evidence_node_id
+        WHERE task.task_node_id = p_task_node_id
+          AND task.workspace_id = evidence.workspace_id
+          AND task.project_id = evidence.project_id
+          AND task.namespace_id = evidence.namespace_id
+        ON CONFLICT (task_node_id, evidence_node_id, relation_kind) DO NOTHING
+        RETURNING task_evidence_edge_id INTO inserted_edge_id;
+    ELSE
+        INSERT INTO ami.task_evidence_edges (
+            workspace_id, project_id, namespace_id, task_node_id, evidence_node_id,
+            relation_kind, edge_state, trust_state, expected_entity_revision,
+            source_kind, source_event_id, evidence, source_event_ids, artifact_refs,
+            message_refs, evidence_span, derivation_kind, schema_version
+        )
+        SELECT
+            task.workspace_id, task.project_id, task.namespace_id, task.task_node_id,
+            evidence.evidence_node_id, p_relation_kind, 'proposed', 'proposed',
+            evidence.entity_revision, 'automatic_evidence_graph',
+            concat('auto-link:', task.task_node_id::text, ':', evidence.evidence_node_id::text),
+            jsonb_build_object('materialization', 'automatic', 'match_basis', p_match_basis),
+            evidence.source_event_ids, evidence.artifact_refs, evidence.message_refs,
+            evidence.evidence_span, 'extract', 'task-evidence-edge-envelope-v1'
+        FROM ami.task_nodes task
+        JOIN ami.evidence_nodes_currentness evidence
+          ON evidence.workspace_id = task.workspace_id
+         AND evidence.project_id = task.project_id
+         AND evidence.namespace_id = task.namespace_id
+         AND evidence.evidence_node_id = p_evidence_node_id
+         AND evidence.freshness_state = 'current'
+        WHERE task.task_node_id = p_task_node_id
+          AND task.workspace_id = evidence.workspace_id
+          AND task.project_id = evidence.project_id
+          AND task.namespace_id = evidence.namespace_id
+        ON CONFLICT (task_node_id, evidence_node_id, relation_kind) DO NOTHING
+        RETURNING task_evidence_edge_id INTO inserted_edge_id;
+    END IF;
+
+    IF inserted_edge_id IS NULL THEN
+        RETURN;
+    END IF;
+
+    SELECT * INTO STRICT edge_row
+    FROM ami.task_evidence_edges
+    WHERE task_evidence_edge_id = inserted_edge_id;
+
+    INSERT INTO ami.task_evidence_edge_events (
+        workspace_id, project_id, namespace_id, task_evidence_edge_id,
+        event_kind, prior_edge_state, next_edge_state,
+        prior_trust_state, next_trust_state, expected_entity_revision,
+        current_entity_revision, freshness_state, source_kind, source_event_id,
+        evidence, derivation_kind, schema_version
+    )
+    VALUES (
+        edge_row.workspace_id, edge_row.project_id, edge_row.namespace_id,
+        edge_row.task_evidence_edge_id, 'created', NULL, edge_row.edge_state,
+        NULL, edge_row.trust_state, edge_row.expected_entity_revision,
+        edge_row.expected_entity_revision, 'current', 'automatic_evidence_graph',
+        concat('auto-created:', edge_row.task_evidence_edge_id::text),
+        jsonb_build_object('match_basis', p_match_basis, 'materialization', 'automatic'),
+        'extract', 'task-evidence-edge-event-v1'
+    )
+    ON CONFLICT (task_evidence_edge_id, event_kind, source_event_id) DO NOTHING;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.audit_stale_evidence_entity(
+    p_entity_kind TEXT,
+    p_entity_id UUID,
+    p_workspace_id UUID,
+    p_project_id UUID,
+    p_namespace_id UUID
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    inserted_count BIGINT;
+BEGIN
+    INSERT INTO ami.task_evidence_edge_events (
+        workspace_id, project_id, namespace_id, task_evidence_edge_id,
+        event_kind, prior_edge_state, next_edge_state,
+        prior_trust_state, next_trust_state, expected_entity_revision,
+        current_entity_revision, freshness_state, source_kind, source_event_id,
+        evidence, derivation_kind, schema_version
+    )
+    SELECT
+        edge.workspace_id, edge.project_id, edge.namespace_id, edge.task_evidence_edge_id,
+        'stale_detected', edge.edge_state, edge.edge_state, edge.trust_state, edge.trust_state,
+        edge.expected_entity_revision, edge.current_entity_revision, edge.freshness_state,
+        'automatic_evidence_graph',
+        concat(
+            'auto-stale:', edge.expected_entity_revision, ':',
+            coalesce(edge.current_entity_revision, 'missing'), ':', edge.freshness_state
+        ),
+        jsonb_build_object(
+            'entity_kind', edge.entity_kind, 'entity_id', edge.entity_id,
+            'expected_revision', edge.expected_entity_revision,
+            'current_revision', edge.current_entity_revision,
+            'freshness_state', edge.freshness_state
+        ),
+        'extract', 'task-evidence-edge-event-v1'
+    FROM ami.task_evidence_edges_currentness edge
+    WHERE edge.workspace_id = p_workspace_id
+      AND edge.project_id = p_project_id
+      AND edge.namespace_id = p_namespace_id
+      AND (
+          p_entity_kind IS NULL
+          OR (edge.entity_kind = p_entity_kind AND edge.entity_id = p_entity_id)
+      )
+      AND edge.freshness_state <> 'current'
+    ON CONFLICT (task_evidence_edge_id, event_kind, source_event_id) DO NOTHING;
+    GET DIAGNOSTICS inserted_count = ROW_COUNT;
+    RETURN inserted_count;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.automatic_artifact_ref_is_selective(
+    p_workspace_id UUID,
+    p_project_id UUID,
+    p_namespace_id UUID,
+    p_artifact_ref TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    task_count INTEGER;
+    evidence_count INTEGER;
+BEGIN
+    IF p_artifact_ref IS NULL OR btrim(p_artifact_ref) = '' THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Count at most 1001 matches on each side. Shared artifacts that imply more than 1000
+    -- task/evidence pairs are too broad to justify automatic edges; exact item/provenance and
+    -- source-event bindings remain available for those entities.
+    SELECT count(*) INTO task_count
+    FROM (
+        SELECT 1
+        FROM ami.task_nodes task
+        WHERE task.workspace_id = p_workspace_id
+          AND task.project_id = p_project_id
+          AND task.namespace_id = p_namespace_id
+          AND task.artifact_refs ? p_artifact_ref
+        LIMIT 1001
+    ) matches;
+    IF task_count = 0 OR task_count > 1000 THEN
+        RETURN FALSE;
+    END IF;
+
+    SELECT count(*) INTO evidence_count
+    FROM (
+        SELECT 1
+        FROM ami.evidence_nodes evidence
+        WHERE evidence.workspace_id = p_workspace_id
+          AND evidence.project_id = p_project_id
+          AND evidence.namespace_id = p_namespace_id
+          AND evidence.artifact_refs ? p_artifact_ref
+        LIMIT 1001
+    ) matches;
+    RETURN evidence_count > 0 AND evidence_count <= 1000
+       AND task_count::BIGINT * evidence_count::BIGINT <= 1000;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.auto_link_evidence_node_to_tasks()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    task_row RECORD;
+    relation_value TEXT;
+BEGIN
+    -- Backfill inserts are linked in one set-oriented pass after every source revision exists.
+    IF current_setting('amai.bulk_evidence_backfill', true) = 'on' THEN
+        RETURN NEW;
+    END IF;
+
+    -- Use scoped identity and JSONB GIN lookups instead of scanning every task for each node.
+    FOR task_row IN
+        WITH candidate_matches AS (
+            SELECT task.task_node_id, 'memory_item_binding'::TEXT AS match_basis, 1 AS match_priority
+            FROM ami.task_nodes task
+            WHERE NEW.entity_kind = 'memory_item'
+              AND task.workspace_id = NEW.workspace_id
+              AND task.project_id = NEW.project_id
+              AND task.namespace_id = NEW.namespace_id
+              AND task.memory_item_id = NEW.entity_id
+
+            UNION ALL
+
+            SELECT task.task_node_id, 'memory_provenance_binding'::TEXT, 2
+            FROM ami.memory_provenance provenance
+            JOIN ami.task_nodes task
+              ON task.workspace_id = NEW.workspace_id
+             AND task.project_id = NEW.project_id
+             AND task.namespace_id = NEW.namespace_id
+             AND task.memory_item_id = provenance.memory_item_id
+            WHERE NEW.entity_kind = 'memory_provenance'
+              AND provenance.memory_provenance_id = NEW.entity_id
+              AND provenance.workspace_id = NEW.workspace_id
+              AND provenance.project_id = NEW.project_id
+              AND provenance.namespace_id = NEW.namespace_id
+              AND provenance.memory_item_id IS NOT NULL
+
+            UNION ALL
+
+            SELECT task.task_node_id, 'shared_source_event'::TEXT, 3
+            FROM jsonb_array_elements_text(NEW.source_event_ids) source_ref(value)
+            JOIN ami.task_nodes task
+              ON task.workspace_id = NEW.workspace_id
+             AND task.project_id = NEW.project_id
+             AND task.namespace_id = NEW.namespace_id
+             AND task.source_event_ids ? source_ref.value
+
+            UNION ALL
+
+            SELECT task.task_node_id, 'shared_artifact_reference'::TEXT, 4
+            FROM jsonb_array_elements_text(NEW.artifact_refs) artifact_ref(value)
+            JOIN ami.task_nodes task
+              ON task.workspace_id = NEW.workspace_id
+             AND task.project_id = NEW.project_id
+             AND task.namespace_id = NEW.namespace_id
+             AND task.artifact_refs ? artifact_ref.value
+            WHERE ami.automatic_artifact_ref_is_selective(
+                NEW.workspace_id, NEW.project_id, NEW.namespace_id, artifact_ref.value
+            )
+        )
+        SELECT DISTINCT ON (task_node_id) task_node_id, match_basis
+        FROM candidate_matches
+        ORDER BY task_node_id, match_priority
+    LOOP
+        relation_value := CASE
+            WHEN task_row.match_basis IN ('memory_item_binding', 'memory_provenance_binding', 'shared_source_event')
+                THEN 'supports'
+            ELSE 'context_for'
+        END;
+        PERFORM ami.insert_automatic_task_evidence_edge(
+            task_row.task_node_id, NEW.evidence_node_id, relation_value, task_row.match_basis
+        );
+    END LOOP;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_evidence_nodes_auto_link_tasks ON ami.evidence_nodes;
+CREATE TRIGGER trg_ami_evidence_nodes_auto_link_tasks
+AFTER INSERT ON ami.evidence_nodes
+FOR EACH ROW
+EXECUTE FUNCTION ami.auto_link_evidence_node_to_tasks();
+
+CREATE OR REPLACE FUNCTION ami.auto_link_task_node_to_current_evidence()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    evidence_row RECORD;
+    relation_value TEXT;
+BEGIN
+    -- Candidate branches keep direct bindings scoped and make source/artifact references indexable.
+    FOR evidence_row IN
+        WITH candidate_matches AS (
+            SELECT evidence.evidence_node_id, 'memory_item_binding'::TEXT AS match_basis, 1 AS match_priority
+            FROM ami.evidence_nodes_currentness evidence
+            WHERE evidence.workspace_id = NEW.workspace_id
+              AND evidence.project_id = NEW.project_id
+              AND evidence.namespace_id = NEW.namespace_id
+              AND evidence.freshness_state = 'current'
+              AND evidence.entity_kind = 'memory_item'
+              AND evidence.entity_id = NEW.memory_item_id
+
+            UNION ALL
+
+            SELECT evidence.evidence_node_id, 'memory_provenance_binding'::TEXT, 2
+            FROM ami.memory_provenance provenance
+            JOIN ami.evidence_nodes_currentness evidence
+              ON evidence.workspace_id = NEW.workspace_id
+             AND evidence.project_id = NEW.project_id
+             AND evidence.namespace_id = NEW.namespace_id
+             AND evidence.entity_kind = 'memory_provenance'
+             AND evidence.entity_id = provenance.memory_provenance_id
+             AND evidence.freshness_state = 'current'
+            WHERE provenance.workspace_id = NEW.workspace_id
+              AND provenance.project_id = NEW.project_id
+              AND provenance.namespace_id = NEW.namespace_id
+              AND provenance.memory_item_id = NEW.memory_item_id
+
+            UNION ALL
+
+            SELECT evidence.evidence_node_id, 'shared_source_event'::TEXT, 3
+            FROM jsonb_array_elements_text(NEW.source_event_ids) task_ref(value)
+            JOIN ami.evidence_nodes_currentness evidence
+              ON evidence.workspace_id = NEW.workspace_id
+             AND evidence.project_id = NEW.project_id
+             AND evidence.namespace_id = NEW.namespace_id
+             AND evidence.source_event_ids ? task_ref.value
+             AND evidence.freshness_state = 'current'
+
+            UNION ALL
+
+            SELECT evidence.evidence_node_id, 'shared_artifact_reference'::TEXT, 4
+            FROM jsonb_array_elements_text(NEW.artifact_refs) task_ref(value)
+            JOIN ami.evidence_nodes_currentness evidence
+              ON evidence.workspace_id = NEW.workspace_id
+             AND evidence.project_id = NEW.project_id
+             AND evidence.namespace_id = NEW.namespace_id
+             AND evidence.artifact_refs ? task_ref.value
+             AND evidence.freshness_state = 'current'
+            WHERE ami.automatic_artifact_ref_is_selective(
+                NEW.workspace_id, NEW.project_id, NEW.namespace_id, task_ref.value
+            )
+        )
+        SELECT DISTINCT ON (evidence_node_id) evidence_node_id, match_basis
+        FROM candidate_matches
+        ORDER BY evidence_node_id, match_priority
+    LOOP
+        relation_value := CASE
+            WHEN evidence_row.match_basis IN ('memory_item_binding', 'memory_provenance_binding', 'shared_source_event')
+                THEN 'supports'
+            ELSE 'context_for'
+        END;
+        PERFORM ami.insert_automatic_task_evidence_edge(
+            NEW.task_node_id, evidence_row.evidence_node_id, relation_value, evidence_row.match_basis
+        );
+    END LOOP;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_task_nodes_auto_link_evidence_insert ON ami.task_nodes;
+CREATE TRIGGER trg_ami_task_nodes_auto_link_evidence_insert
+AFTER INSERT ON ami.task_nodes
+FOR EACH ROW
+EXECUTE FUNCTION ami.auto_link_task_node_to_current_evidence();
+
+DROP TRIGGER IF EXISTS trg_ami_task_nodes_auto_link_evidence_update ON ami.task_nodes;
+CREATE TRIGGER trg_ami_task_nodes_auto_link_evidence_update
+AFTER UPDATE OF memory_item_id, source_event_ids, artifact_refs ON ami.task_nodes
+FOR EACH ROW
+EXECUTE FUNCTION ami.auto_link_task_node_to_current_evidence();
+
+CREATE OR REPLACE FUNCTION ami.capture_evidence_entity(
+    p_entity_kind TEXT,
+    p_entity_id UUID,
+    p_workspace_id UUID,
+    p_project_id UUID,
+    p_namespace_id UUID
+)
+RETURNS UUID
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    entity_revision_value TEXT;
+    source_kind_value TEXT;
+    source_event_id_value TEXT;
+    source_event_ids_value JSONB := '[]'::jsonb;
+    artifact_refs_value JSONB := '[]'::jsonb;
+    message_refs_value JSONB := '[]'::jsonb;
+    evidence_span_value JSONB := '{}'::jsonb;
+    derivation_kind_value TEXT := 'extract';
+    evidence_node_id_value UUID;
+    document_path TEXT;
+    document_absolute_path TEXT;
+    document_hash TEXT;
+    symbol_name TEXT;
+BEGIN
+    IF p_namespace_id IS NULL OR p_workspace_id IS NULL THEN
+        RETURN NULL;
+    END IF;
+    entity_revision_value := ami.evidence_entity_revision(
+        p_entity_kind, p_entity_id, p_workspace_id, p_project_id, p_namespace_id
+    );
+    IF entity_revision_value IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    CASE p_entity_kind
+        WHEN 'memory_item' THEN
+            SELECT
+                'automatic_memory_item',
+                coalesce(item.source_event_ids, '[]'::jsonb),
+                coalesce(item.artifact_refs, '[]'::jsonb),
+                coalesce(item.message_refs, '[]'::jsonb),
+                coalesce(item.evidence_span, '{}'::jsonb),
+                item.derivation_kind
+            INTO source_kind_value, source_event_ids_value, artifact_refs_value,
+                 message_refs_value, evidence_span_value, derivation_kind_value
+            FROM ami.memory_items item
+            WHERE item.memory_item_id = p_entity_id
+              AND item.workspace_id = p_workspace_id
+              AND item.project_id = p_project_id
+              AND item.namespace_id = p_namespace_id;
+        WHEN 'memory_provenance' THEN
+            SELECT
+                'automatic_memory_provenance',
+                CASE WHEN provenance.source_event_id IS NULL THEN '[]'::jsonb
+                     ELSE jsonb_build_array(provenance.source_event_id) END,
+                CASE WHEN provenance.artifact_ref_id IS NULL THEN '[]'::jsonb
+                     ELSE jsonb_build_array('artifact-ref-id:' || provenance.artifact_ref_id::text) END,
+                coalesce(provenance.message_refs, '[]'::jsonb),
+                coalesce(provenance.evidence_span, '{}'::jsonb),
+                provenance.derivation_kind
+            INTO source_kind_value, source_event_ids_value, artifact_refs_value,
+                 message_refs_value, evidence_span_value, derivation_kind_value
+            FROM ami.memory_provenance provenance
+            WHERE provenance.memory_provenance_id = p_entity_id
+              AND provenance.workspace_id = p_workspace_id
+              AND provenance.project_id = p_project_id
+              AND provenance.namespace_id = p_namespace_id;
+        WHEN 'code_document' THEN
+            SELECT
+                'automatic_code_document',
+                CASE WHEN jsonb_typeof(document.metadata->'source_event_ids') = 'array'
+                     THEN document.metadata->'source_event_ids' ELSE '[]'::jsonb END,
+                jsonb_build_array(
+                    document.relative_path, document.absolute_path,
+                    'code-document:' || document.relative_path
+                ),
+                '[]'::jsonb,
+                jsonb_build_object(
+                    'relative_path', document.relative_path,
+                    'absolute_path', document.absolute_path,
+                    'file_sha256', document.file_sha256,
+                    'line_count', document.line_count,
+                    'indexed_at', document.indexed_at
+                ),
+                'extract'
+            INTO source_kind_value, source_event_ids_value, artifact_refs_value,
+                 message_refs_value, evidence_span_value, derivation_kind_value
+            FROM ami.code_documents document
+            WHERE document.document_id = p_entity_id
+              AND document.project_id = p_project_id
+              AND document.namespace_id = p_namespace_id;
+        WHEN 'code_symbol' THEN
+            SELECT
+                'automatic_code_symbol',
+                CASE WHEN jsonb_typeof(symbol.metadata->'source_event_ids') = 'array'
+                     THEN symbol.metadata->'source_event_ids' ELSE '[]'::jsonb END,
+                jsonb_build_array(
+                    document.relative_path, document.absolute_path,
+                    'code-document:' || document.relative_path,
+                    'code-symbol:' || symbol.name
+                ),
+                '[]'::jsonb,
+                jsonb_build_object(
+                    'relative_path', document.relative_path,
+                    'symbol_name', symbol.name,
+                    'symbol_kind', symbol.kind,
+                    'start_line', symbol.start_line,
+                    'end_line', symbol.end_line,
+                    'start_byte', symbol.start_byte,
+                    'end_byte', symbol.end_byte
+                ),
+                'extract'
+            INTO source_kind_value, source_event_ids_value, artifact_refs_value,
+                 message_refs_value, evidence_span_value, derivation_kind_value
+            FROM ami.code_symbols symbol
+            JOIN ami.code_documents document
+              ON document.document_id = symbol.document_id
+             AND document.project_id = symbol.project_id
+             AND document.namespace_id = symbol.namespace_id
+            WHERE symbol.symbol_id = p_entity_id
+              AND symbol.project_id = p_project_id
+              AND symbol.namespace_id = p_namespace_id;
+        ELSE
+            RETURN NULL;
+    END CASE;
+
+    IF source_kind_value IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF jsonb_typeof(source_event_ids_value) IS DISTINCT FROM 'array'
+       OR jsonb_typeof(artifact_refs_value) IS DISTINCT FROM 'array'
+       OR jsonb_typeof(message_refs_value) IS DISTINCT FROM 'array'
+       OR jsonb_typeof(evidence_span_value) IS DISTINCT FROM 'object' THEN
+        RETURN NULL;
+    END IF;
+    IF derivation_kind_value NOT IN (
+        'raw_capture', 'extract', 'summary', 'merge', 'import', 'verified_write_back', 'operator_write'
+    ) THEN
+        derivation_kind_value := 'extract';
+    END IF;
+    source_event_id_value := concat(
+        'auto-evidence:', p_entity_kind, ':', p_entity_id::text, ':', md5(entity_revision_value)
+    );
+
+    INSERT INTO ami.evidence_nodes (
+        workspace_id, project_id, namespace_id, entity_kind, entity_id, entity_revision,
+        source_kind, source_event_id, evidence, source_event_ids, artifact_refs,
+        message_refs, evidence_span, derivation_kind, schema_version
+    )
+    VALUES (
+        p_workspace_id, p_project_id, p_namespace_id, p_entity_kind, p_entity_id,
+        entity_revision_value, source_kind_value, source_event_id_value,
+        jsonb_build_object(
+            'materialization', 'automatic',
+            'entity_kind', p_entity_kind,
+            'entity_id', p_entity_id,
+            'entity_revision', entity_revision_value
+        ),
+        source_event_ids_value, artifact_refs_value, message_refs_value, evidence_span_value,
+        derivation_kind_value, 'evidence-node-envelope-v1'
+    )
+    ON CONFLICT (
+        workspace_id, project_id, namespace_id, entity_kind, entity_id, entity_revision
+    ) DO NOTHING
+    RETURNING evidence_node_id INTO evidence_node_id_value;
+    RETURN evidence_node_id_value;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.auto_capture_canonical_evidence()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    workspace_value UUID;
+    dependent_row RECORD;
+BEGIN
+    -- Audit the prior revision exactly once at the canonical mutation boundary. Inserting
+    -- evidence nodes below must remain cheap, especially during the bootstrap backfill.
+    IF TG_OP = 'UPDATE' THEN
+        CASE TG_TABLE_NAME
+            WHEN 'memory_items' THEN
+                PERFORM ami.audit_stale_evidence_entity(
+                    'memory_item', NEW.memory_item_id,
+                    NEW.workspace_id, NEW.project_id, NEW.namespace_id
+                );
+                FOR dependent_row IN
+                    SELECT provenance.memory_provenance_id
+                    FROM ami.memory_provenance provenance
+                    WHERE provenance.memory_item_id = NEW.memory_item_id
+                      AND provenance.workspace_id = NEW.workspace_id
+                      AND provenance.project_id = NEW.project_id
+                      AND provenance.namespace_id = NEW.namespace_id
+                LOOP
+                    PERFORM ami.audit_stale_evidence_entity(
+                        'memory_provenance', dependent_row.memory_provenance_id,
+                        NEW.workspace_id, NEW.project_id, NEW.namespace_id
+                    );
+                END LOOP;
+            WHEN 'memory_provenance' THEN
+                PERFORM ami.audit_stale_evidence_entity(
+                    'memory_provenance', NEW.memory_provenance_id,
+                    NEW.workspace_id, NEW.project_id, NEW.namespace_id
+                );
+            WHEN 'code_documents' THEN
+                SELECT project.workspace_id INTO workspace_value
+                FROM ami.projects project WHERE project.project_id = NEW.project_id;
+                PERFORM ami.audit_stale_evidence_entity(
+                    'code_document', NEW.document_id,
+                    workspace_value, NEW.project_id, NEW.namespace_id
+                );
+                FOR dependent_row IN
+                    SELECT symbol.symbol_id
+                    FROM ami.code_symbols symbol
+                    WHERE symbol.document_id = NEW.document_id
+                      AND symbol.project_id = NEW.project_id
+                      AND symbol.namespace_id = NEW.namespace_id
+                LOOP
+                    PERFORM ami.audit_stale_evidence_entity(
+                        'code_symbol', dependent_row.symbol_id,
+                        workspace_value, NEW.project_id, NEW.namespace_id
+                    );
+                END LOOP;
+            WHEN 'code_symbols' THEN
+                PERFORM ami.audit_stale_evidence_entity(
+                    'code_symbol', NEW.symbol_id,
+                    (SELECT project.workspace_id FROM ami.projects project WHERE project.project_id = NEW.project_id),
+                    NEW.project_id, NEW.namespace_id
+                );
+        END CASE;
+    END IF;
+
+    CASE TG_TABLE_NAME
+        WHEN 'memory_items' THEN
+            PERFORM ami.capture_evidence_entity(
+                'memory_item', NEW.memory_item_id, NEW.workspace_id,
+                NEW.project_id, NEW.namespace_id
+            );
+            FOR dependent_row IN
+                SELECT provenance.memory_provenance_id
+                FROM ami.memory_provenance provenance
+                WHERE provenance.memory_item_id = NEW.memory_item_id
+                  AND provenance.workspace_id = NEW.workspace_id
+                  AND provenance.project_id = NEW.project_id
+                  AND provenance.namespace_id = NEW.namespace_id
+            LOOP
+                PERFORM ami.capture_evidence_entity(
+                    'memory_provenance', dependent_row.memory_provenance_id,
+                    NEW.workspace_id, NEW.project_id, NEW.namespace_id
+                );
+            END LOOP;
+        WHEN 'memory_provenance' THEN
+            PERFORM ami.capture_evidence_entity(
+                'memory_provenance', NEW.memory_provenance_id, NEW.workspace_id,
+                NEW.project_id, NEW.namespace_id
+            );
+        WHEN 'code_documents' THEN
+            SELECT project.workspace_id INTO workspace_value
+            FROM ami.projects project WHERE project.project_id = NEW.project_id;
+            PERFORM ami.capture_evidence_entity(
+                'code_document', NEW.document_id, workspace_value,
+                NEW.project_id, NEW.namespace_id
+            );
+        WHEN 'code_symbols' THEN
+            SELECT project.workspace_id INTO workspace_value
+            FROM ami.projects project WHERE project.project_id = NEW.project_id;
+            PERFORM ami.capture_evidence_entity(
+                'code_symbol', NEW.symbol_id, workspace_value,
+                NEW.project_id, NEW.namespace_id
+            );
+    END CASE;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION ami.auto_audit_deleted_evidence_source()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    entity_kind_value TEXT;
+    entity_id_value UUID;
+    workspace_value UUID;
+    project_value UUID;
+    namespace_value UUID;
+    dependent_row RECORD;
+BEGIN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
+       AND (
+           NOT EXISTS (SELECT 1 FROM ami.projects WHERE project_id = OLD.project_id)
+           OR NOT EXISTS (SELECT 1 FROM ami.namespaces WHERE namespace_id = OLD.namespace_id)
+       ) THEN
+        -- A project/namespace scope is being torn down; its own evidence rows are cascading
+        -- away, so preserve append-only direct-write rules without creating orphan audit events.
+        RETURN OLD;
+    END IF;
+    CASE TG_TABLE_NAME
+        WHEN 'memory_items' THEN
+            entity_kind_value := 'memory_item';
+            entity_id_value := OLD.memory_item_id;
+            workspace_value := OLD.workspace_id;
+            project_value := OLD.project_id;
+            namespace_value := OLD.namespace_id;
+        WHEN 'memory_provenance' THEN
+            entity_kind_value := 'memory_provenance';
+            entity_id_value := OLD.memory_provenance_id;
+            workspace_value := OLD.workspace_id;
+            project_value := OLD.project_id;
+            namespace_value := OLD.namespace_id;
+        WHEN 'code_documents' THEN
+            entity_kind_value := 'code_document';
+            entity_id_value := OLD.document_id;
+            project_value := OLD.project_id;
+            namespace_value := OLD.namespace_id;
+            SELECT project.workspace_id INTO workspace_value
+            FROM ami.projects project WHERE project.project_id = OLD.project_id;
+        WHEN 'code_symbols' THEN
+            entity_kind_value := 'code_symbol';
+            entity_id_value := OLD.symbol_id;
+            project_value := OLD.project_id;
+            namespace_value := OLD.namespace_id;
+            SELECT project.workspace_id INTO workspace_value
+            FROM ami.projects project WHERE project.project_id = OLD.project_id;
+    END CASE;
+    IF namespace_value IS NOT NULL AND workspace_value IS NOT NULL THEN
+        IF TG_TABLE_NAME = 'memory_items' THEN
+            FOR dependent_row IN
+                SELECT provenance.memory_provenance_id
+                FROM ami.memory_provenance provenance
+                WHERE provenance.memory_item_id = OLD.memory_item_id
+                  AND provenance.workspace_id = workspace_value
+                  AND provenance.project_id = project_value
+                  AND provenance.namespace_id = namespace_value
+            LOOP
+                PERFORM ami.audit_stale_evidence_entity(
+                    'memory_provenance', dependent_row.memory_provenance_id,
+                    workspace_value, project_value, namespace_value
+                );
+            END LOOP;
+        ELSIF TG_TABLE_NAME = 'code_documents' THEN
+            FOR dependent_row IN
+                SELECT symbol.symbol_id
+                FROM ami.code_symbols symbol
+                WHERE symbol.document_id = OLD.document_id
+                  AND symbol.project_id = project_value
+                  AND symbol.namespace_id = namespace_value
+            LOOP
+                PERFORM ami.audit_stale_evidence_entity(
+                    'code_symbol', dependent_row.symbol_id,
+                    workspace_value, project_value, namespace_value
+                );
+            END LOOP;
+        END IF;
+        PERFORM ami.audit_stale_evidence_entity(
+            entity_kind_value, entity_id_value, workspace_value, project_value, namespace_value
+        );
+    END IF;
+    RETURN OLD;
+END
+$$;
+
+DROP TRIGGER IF EXISTS trg_ami_memory_items_auto_capture_evidence ON ami.memory_items;
+CREATE TRIGGER trg_ami_memory_items_auto_capture_evidence
+AFTER INSERT OR UPDATE ON ami.memory_items
+FOR EACH ROW EXECUTE FUNCTION ami.auto_capture_canonical_evidence();
+
+DROP TRIGGER IF EXISTS trg_ami_memory_provenance_auto_capture_evidence ON ami.memory_provenance;
+CREATE TRIGGER trg_ami_memory_provenance_auto_capture_evidence
+AFTER INSERT OR UPDATE ON ami.memory_provenance
+FOR EACH ROW EXECUTE FUNCTION ami.auto_capture_canonical_evidence();
+
+DROP TRIGGER IF EXISTS trg_ami_code_documents_auto_capture_evidence ON ami.code_documents;
+CREATE CONSTRAINT TRIGGER trg_ami_code_documents_auto_capture_evidence
+AFTER INSERT OR UPDATE ON ami.code_documents
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION ami.auto_capture_canonical_evidence();
+
+DROP TRIGGER IF EXISTS trg_ami_code_symbols_auto_capture_evidence ON ami.code_symbols;
+CREATE TRIGGER trg_ami_code_symbols_auto_capture_evidence
+AFTER INSERT OR UPDATE ON ami.code_symbols
+FOR EACH ROW EXECUTE FUNCTION ami.auto_capture_canonical_evidence();
+
+DROP TRIGGER IF EXISTS trg_ami_memory_items_audit_evidence_delete ON ami.memory_items;
+CREATE TRIGGER trg_ami_memory_items_audit_evidence_delete
+AFTER DELETE ON ami.memory_items
+FOR EACH ROW EXECUTE FUNCTION ami.auto_audit_deleted_evidence_source();
+
+DROP TRIGGER IF EXISTS trg_ami_memory_provenance_audit_evidence_delete ON ami.memory_provenance;
+CREATE TRIGGER trg_ami_memory_provenance_audit_evidence_delete
+AFTER DELETE ON ami.memory_provenance
+FOR EACH ROW EXECUTE FUNCTION ami.auto_audit_deleted_evidence_source();
+
+DROP TRIGGER IF EXISTS trg_ami_code_documents_audit_evidence_delete ON ami.code_documents;
+CREATE TRIGGER trg_ami_code_documents_audit_evidence_delete
+AFTER DELETE ON ami.code_documents
+FOR EACH ROW EXECUTE FUNCTION ami.auto_audit_deleted_evidence_source();
+
+DROP TRIGGER IF EXISTS trg_ami_code_symbols_audit_evidence_delete ON ami.code_symbols;
+CREATE TRIGGER trg_ami_code_symbols_audit_evidence_delete
+AFTER DELETE ON ami.code_symbols
+FOR EACH ROW EXECUTE FUNCTION ami.auto_audit_deleted_evidence_source();
 
 ALTER TABLE ami.memory_provenance
     ADD COLUMN IF NOT EXISTS message_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
@@ -3566,10 +5245,21 @@ DECLARE
     computed_payload_sha256 TEXT;
     captured_text TEXT;
 BEGIN
-    computed_payload_sha256 := COALESCE(
-        NULLIF(NEW.payload_sha256, ''),
-        encode(digest(NEW.payload::text, 'sha256'), 'hex')
-    );
+    -- A direct UPDATE that changes payload without explicitly setting payload_sha256
+    -- inherits the old non-empty hash in NEW. Recompute in that case so metadata-only
+    -- cache fingerprints cannot miss a payload mutation. App writers that provide the
+    -- hash together with payload keep their established canonical hash contract.
+    IF TG_OP = 'UPDATE'
+       AND NEW.payload IS DISTINCT FROM OLD.payload
+       AND NEW.payload_sha256 IS NOT DISTINCT FROM OLD.payload_sha256
+    THEN
+        computed_payload_sha256 := encode(digest(NEW.payload::text, 'sha256'), 'hex');
+    ELSE
+        computed_payload_sha256 := COALESCE(
+            NULLIF(NEW.payload_sha256, ''),
+            encode(digest(NEW.payload::text, 'sha256'), 'hex')
+        );
+    END IF;
 
     NEW.source_event_id := COALESCE(
         NULLIF(NEW.source_event_id, ''),
@@ -4432,6 +6122,9 @@ CREATE INDEX IF NOT EXISTS idx_ami_symbols_document ON ami.code_symbols(document
 CREATE INDEX IF NOT EXISTS idx_ami_symbols_name ON ami.code_symbols(name);
 CREATE INDEX IF NOT EXISTS idx_ami_symbols_search ON ami.code_symbols USING GIN (search_vector);
 CREATE INDEX IF NOT EXISTS idx_ami_chunks_document ON ami.code_chunks(document_id);
+CREATE INDEX IF NOT EXISTS idx_ami_chunks_qdrant_hydration_scope
+    ON ami.code_chunks (qdrant_point_id, project_id, namespace_id, document_id, qdrant_collection_alias)
+    WHERE qdrant_point_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_ami_chunks_search ON ami.code_chunks USING GIN (search_vector);
 CREATE INDEX IF NOT EXISTS idx_ami_memory_search ON ami.memory_cards USING GIN (search_vector);
 CREATE INDEX IF NOT EXISTS idx_ami_memory_truth_state ON ami.memory_cards (truth_state);
@@ -4460,6 +6153,9 @@ CREATE INDEX IF NOT EXISTS idx_ami_memory_conflicts_scope_state
     ON ami.memory_conflicts(project_id, namespace_id, conflict_state, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ami_memory_provenance_item
     ON ami.memory_provenance(memory_item_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ami_memory_provenance_scope_item
+    ON ami.memory_provenance(workspace_id, project_id, namespace_id, memory_item_id)
+    WHERE memory_item_id IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_ami_memory_raw_events_scope_order
     ON ami.memory_raw_events(project_id, namespace_id, server_order_seq DESC);
@@ -4495,12 +6191,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ami_restore_packs_same_source_snapshot
     WHERE source_snapshot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_ami_observability_snapshots_kind_created
     ON ami.observability_snapshots(snapshot_kind, created_at DESC);
+-- Cover the streamed cache-content fingerprint scan. This keeps the exact ordered
+-- (kind, snapshot_id, created_at, payload hash) metadata read out of the JSONB heap where
+-- PostgreSQL's visibility map permits an index-only scan; the Rust caller hashes rows incrementally.
+CREATE INDEX IF NOT EXISTS idx_ami_observability_snapshots_kind_fingerprint
+    ON ami.observability_snapshots(snapshot_kind, snapshot_id)
+    INCLUDE (created_at, payload_sha256);
 CREATE INDEX IF NOT EXISTS idx_ami_policy_rules_scope_status
     ON ami.policy_rules(workspace_id, project_id, namespace_id, rule_kind, rule_status, precedence ASC);
 CREATE INDEX IF NOT EXISTS idx_ami_quarantine_items_entity
     ON ami.quarantine_items(entity_kind, entity_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ami_task_nodes_scope_state
     ON ami.task_nodes(project_id, namespace_id, execution_state, lifecycle_state, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ami_task_nodes_scope_memory_item
+    ON ami.task_nodes(workspace_id, project_id, namespace_id, memory_item_id)
+    WHERE memory_item_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ami_task_nodes_source_event_ids_gin
+    ON ami.task_nodes USING GIN (source_event_ids jsonb_ops);
+CREATE INDEX IF NOT EXISTS idx_ami_task_nodes_artifact_refs_gin
+    ON ami.task_nodes USING GIN (artifact_refs jsonb_ops);
+CREATE INDEX IF NOT EXISTS idx_ami_evidence_nodes_source_event_ids_gin
+    ON ami.evidence_nodes USING GIN (source_event_ids jsonb_ops);
+CREATE INDEX IF NOT EXISTS idx_ami_evidence_nodes_artifact_refs_gin
+    ON ami.evidence_nodes USING GIN (artifact_refs jsonb_ops);
 CREATE INDEX IF NOT EXISTS idx_ami_task_nodes_parent
     ON ami.task_nodes(parent_task_node_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ami_task_events_task_recorded
@@ -4629,6 +6342,21 @@ CREATE TABLE IF NOT EXISTS ami.forgetting_audit_log (
     namespace_code TEXT NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE ami.forgetting_audit_log
+    DROP CONSTRAINT IF EXISTS forgetting_audit_log_action_check;
+
+ALTER TABLE ami.forgetting_audit_log
+    ADD CONSTRAINT forgetting_audit_log_action_check CHECK (
+        action IN (
+            'prune_ttl_expired',
+            'prune_low_utility',
+            'archive_cold_tier',
+            'revalidate_stale',
+            'dedup_compacted',
+            'freshness_decay'
+        )
+    );
 
 CREATE INDEX IF NOT EXISTS idx_forgetting_audit_log_memory_item_id
     ON ami.forgetting_audit_log(memory_item_id);
@@ -4820,3 +6548,378 @@ GROUP BY
 
 CREATE INDEX IF NOT EXISTS idx_lifecycle_transition_stats_v1_scope
     ON ami.lifecycle_transition_stats_v1(project_code, namespace_code);
+
+-- Batch-link current evidence nodes to matching task nodes after source revisions are
+-- materialized. The prior per-evidence trigger scanned every task for every inserted node,
+-- which made a first bootstrap quadratic in evidence-node and task-node counts.
+CREATE OR REPLACE FUNCTION ami.backfill_automatic_task_evidence_edges()
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    inserted_count BIGINT := 0;
+BEGIN
+    -- Materialize current evidence once, find candidates through scoped bindings and JSONB
+    -- indexes, then insert all edges/events set-wise. No per-evidence task scans or per-edge
+    -- currentness re-hashes are needed during this transactionally locked bootstrap pass.
+    WITH current_evidence AS MATERIALIZED (
+        SELECT
+            evidence.evidence_node_id,
+            evidence.workspace_id,
+            evidence.project_id,
+            evidence.namespace_id,
+            evidence.entity_kind,
+            evidence.entity_id,
+            evidence.entity_revision,
+            evidence.source_event_ids,
+            evidence.artifact_refs,
+            evidence.message_refs,
+            evidence.evidence_span
+        FROM ami.evidence_nodes_currentness evidence
+        WHERE evidence.freshness_state = 'current'
+    ), artifact_ref_values AS MATERIALIZED (
+        SELECT DISTINCT
+            evidence.workspace_id,
+            evidence.project_id,
+            evidence.namespace_id,
+            artifact_ref.value
+        FROM current_evidence evidence
+        CROSS JOIN LATERAL jsonb_array_elements_text(evidence.artifact_refs) artifact_ref(value)
+        WHERE artifact_ref.value IS NOT NULL
+    ), selective_artifact_refs AS MATERIALIZED (
+        SELECT refs.workspace_id, refs.project_id, refs.namespace_id, refs.value
+        FROM artifact_ref_values refs
+        WHERE ami.automatic_artifact_ref_is_selective(
+            refs.workspace_id, refs.project_id, refs.namespace_id, refs.value
+        )
+    ), candidate_matches AS (
+        SELECT
+            task.task_node_id,
+            evidence.evidence_node_id,
+            'memory_item_binding'::TEXT AS match_basis,
+            1 AS match_priority
+        FROM current_evidence evidence
+        JOIN ami.task_nodes task
+          ON task.workspace_id = evidence.workspace_id
+         AND task.project_id = evidence.project_id
+         AND task.namespace_id = evidence.namespace_id
+         AND task.memory_item_id = evidence.entity_id
+        WHERE evidence.entity_kind = 'memory_item'
+
+        UNION ALL
+
+        SELECT
+            task.task_node_id,
+            evidence.evidence_node_id,
+            'memory_provenance_binding'::TEXT AS match_basis,
+            2 AS match_priority
+        FROM current_evidence evidence
+        JOIN ami.memory_provenance provenance
+          ON evidence.entity_kind = 'memory_provenance'
+         AND provenance.memory_provenance_id = evidence.entity_id
+         AND provenance.workspace_id = evidence.workspace_id
+         AND provenance.project_id = evidence.project_id
+         AND provenance.namespace_id = evidence.namespace_id
+        JOIN ami.task_nodes task
+          ON task.workspace_id = evidence.workspace_id
+         AND task.project_id = evidence.project_id
+         AND task.namespace_id = evidence.namespace_id
+         AND task.memory_item_id = provenance.memory_item_id
+        WHERE provenance.memory_item_id IS NOT NULL
+
+        UNION ALL
+
+        SELECT
+            task.task_node_id,
+            evidence.evidence_node_id,
+            'shared_source_event'::TEXT AS match_basis,
+            3 AS match_priority
+        FROM current_evidence evidence
+        CROSS JOIN LATERAL jsonb_array_elements_text(evidence.source_event_ids) source_ref(value)
+        JOIN ami.task_nodes task
+          ON task.workspace_id = evidence.workspace_id
+         AND task.project_id = evidence.project_id
+         AND task.namespace_id = evidence.namespace_id
+         AND task.source_event_ids ? source_ref.value
+
+        UNION ALL
+
+        SELECT
+            task.task_node_id,
+            evidence.evidence_node_id,
+            'shared_artifact_reference'::TEXT AS match_basis,
+            4 AS match_priority
+        FROM current_evidence evidence
+        CROSS JOIN LATERAL jsonb_array_elements_text(evidence.artifact_refs) artifact_ref(value)
+        JOIN selective_artifact_refs selective
+          ON selective.workspace_id = evidence.workspace_id
+         AND selective.project_id = evidence.project_id
+         AND selective.namespace_id = evidence.namespace_id
+         AND selective.value = artifact_ref.value
+        JOIN ami.task_nodes task
+          ON task.workspace_id = evidence.workspace_id
+         AND task.project_id = evidence.project_id
+         AND task.namespace_id = evidence.namespace_id
+         AND task.artifact_refs ? artifact_ref.value
+    ), ranked_matches AS MATERIALIZED (
+        SELECT DISTINCT ON (task_node_id, evidence_node_id)
+            task_node_id, evidence_node_id, match_basis
+        FROM candidate_matches
+        ORDER BY task_node_id, evidence_node_id, match_priority
+    ), inserted_edges AS (
+        INSERT INTO ami.task_evidence_edges (
+            workspace_id, project_id, namespace_id, task_node_id, evidence_node_id,
+            relation_kind, edge_state, trust_state, expected_entity_revision,
+            source_kind, source_event_id, evidence, source_event_ids, artifact_refs,
+            message_refs, evidence_span, derivation_kind, schema_version
+        )
+        SELECT
+            task.workspace_id,
+            task.project_id,
+            task.namespace_id,
+            task.task_node_id,
+            evidence.evidence_node_id,
+            CASE WHEN match.match_basis = 'shared_artifact_reference'
+                 THEN 'context_for' ELSE 'supports' END,
+            'proposed',
+            'proposed',
+            evidence.entity_revision,
+            'automatic_evidence_graph',
+            concat('auto-link:', task.task_node_id::TEXT, ':', evidence.evidence_node_id::TEXT),
+            jsonb_build_object('materialization', 'automatic', 'match_basis', match.match_basis),
+            evidence.source_event_ids,
+            evidence.artifact_refs,
+            evidence.message_refs,
+            evidence.evidence_span,
+            'extract',
+            'task-evidence-edge-envelope-v1'
+        FROM ranked_matches match
+        JOIN ami.task_nodes task ON task.task_node_id = match.task_node_id
+        JOIN current_evidence evidence
+          ON evidence.evidence_node_id = match.evidence_node_id
+         AND evidence.workspace_id = task.workspace_id
+         AND evidence.project_id = task.project_id
+         AND evidence.namespace_id = task.namespace_id
+        ON CONFLICT (task_node_id, evidence_node_id, relation_kind) DO NOTHING
+        RETURNING
+            task_evidence_edge_id,
+            workspace_id,
+            project_id,
+            namespace_id,
+            edge_state,
+            trust_state,
+            expected_entity_revision,
+            evidence
+    ), inserted_events AS (
+        INSERT INTO ami.task_evidence_edge_events (
+            workspace_id, project_id, namespace_id, task_evidence_edge_id,
+            event_kind, prior_edge_state, next_edge_state,
+            prior_trust_state, next_trust_state, expected_entity_revision,
+            current_entity_revision, freshness_state, source_kind, source_event_id,
+            evidence, derivation_kind, schema_version
+        )
+        SELECT
+            edge.workspace_id,
+            edge.project_id,
+            edge.namespace_id,
+            edge.task_evidence_edge_id,
+            'created',
+            NULL,
+            edge.edge_state,
+            NULL,
+            edge.trust_state,
+            edge.expected_entity_revision,
+            edge.expected_entity_revision,
+            'current',
+            'automatic_evidence_graph',
+            concat('auto-created:', edge.task_evidence_edge_id::TEXT),
+            jsonb_build_object(
+                'match_basis', edge.evidence->>'match_basis',
+                'materialization', 'automatic'
+            ),
+            'extract',
+            'task-evidence-edge-event-v1'
+        FROM inserted_edges edge
+        ON CONFLICT (task_evidence_edge_id, event_kind, source_event_id) DO NOTHING
+        RETURNING 1
+    )
+    SELECT count(*) INTO inserted_count
+    FROM inserted_edges;
+
+    RETURN inserted_count;
+END
+$$;
+
+-- Automatic evidence backfill and version markers run after all canonical source columns and
+-- indexer tables are present. This avoids a first-start migration observing a partial schema.
+-- One-time migration backfill: materialize references for already-indexed canonical records.
+-- Future inserts/updates are captured by the triggers above; no operator command is required.
+DO $$
+DECLARE
+    inserted_rows INTEGER;
+    source_row RECORD;
+BEGIN
+    INSERT INTO ami.evidence_graph_migrations(migration_key)
+    VALUES ('automatic-evidence-backfill-v1')
+    ON CONFLICT (migration_key) DO NOTHING;
+    GET DIAGNOSTICS inserted_rows = ROW_COUNT;
+    IF inserted_rows = 0 THEN
+        RETURN;
+    END IF;
+
+    PERFORM set_config('amai.bulk_evidence_backfill', 'on', true);
+
+    FOR source_row IN
+        SELECT item.memory_item_id, item.workspace_id, item.project_id, item.namespace_id
+        FROM ami.memory_items item
+        WHERE item.namespace_id IS NOT NULL
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'memory_item', source_row.memory_item_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+    FOR source_row IN
+        SELECT provenance.memory_provenance_id, provenance.workspace_id,
+               provenance.project_id, provenance.namespace_id
+        FROM ami.memory_provenance provenance
+        WHERE provenance.namespace_id IS NOT NULL
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'memory_provenance', source_row.memory_provenance_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+    FOR source_row IN
+        SELECT document.document_id, project.workspace_id, document.project_id, document.namespace_id
+        FROM ami.code_documents document
+        JOIN ami.projects project ON project.project_id = document.project_id
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'code_document', source_row.document_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+    FOR source_row IN
+        SELECT symbol.symbol_id, project.workspace_id, symbol.project_id, symbol.namespace_id
+        FROM ami.code_symbols symbol
+        JOIN ami.projects project ON project.project_id = symbol.project_id
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'code_symbol', source_row.symbol_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+
+    -- This pass already uses the current evidence_entity_revision implementation. Mark the
+    -- following revision pass as satisfied so a fresh install does not hash every source twice.
+    INSERT INTO ami.evidence_graph_migrations(migration_key)
+    VALUES ('automatic-evidence-source-revision-v2')
+    ON CONFLICT (migration_key) DO NOTHING;
+END
+$$;
+
+INSERT INTO ami.evidence_graph_migrations(migration_key)
+VALUES ('automatic-evidence-runtime-v2')
+ON CONFLICT (migration_key) DO NOTHING;
+
+INSERT INTO ami.evidence_graph_migrations(migration_key)
+VALUES ('automatic-evidence-runtime-v3')
+ON CONFLICT (migration_key) DO NOTHING;
+
+INSERT INTO ami.evidence_graph_migrations(migration_key)
+VALUES ('automatic-evidence-runtime-v4')
+ON CONFLICT (migration_key) DO NOTHING;
+
+INSERT INTO ami.evidence_graph_migrations(migration_key)
+VALUES ('automatic-evidence-runtime-v5')
+ON CONFLICT (migration_key) DO NOTHING;
+
+INSERT INTO ami.evidence_graph_migrations(migration_key)
+VALUES ('automatic-evidence-runtime-v6')
+ON CONFLICT (migration_key) DO NOTHING;
+
+-- Revision semantics now include policy fields and parent-source revisions. Refresh every
+-- canonical source once so upgrades immediately have current memory, provenance, document, and
+-- symbol evidence instead of waiting for the next periodic index pass.
+DO $$
+DECLARE
+    inserted_rows INTEGER;
+    source_row RECORD;
+BEGIN
+    INSERT INTO ami.evidence_graph_migrations(migration_key)
+    VALUES ('automatic-evidence-source-revision-v2')
+    ON CONFLICT (migration_key) DO NOTHING;
+    GET DIAGNOSTICS inserted_rows = ROW_COUNT;
+    IF inserted_rows = 0 THEN
+        RETURN;
+    END IF;
+
+    PERFORM set_config('amai.bulk_evidence_backfill', 'on', true);
+
+    FOR source_row IN
+        SELECT item.memory_item_id, item.workspace_id, item.project_id, item.namespace_id
+        FROM ami.memory_items item
+        WHERE item.namespace_id IS NOT NULL
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'memory_item', source_row.memory_item_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+    FOR source_row IN
+        SELECT provenance.memory_provenance_id, provenance.workspace_id,
+               provenance.project_id, provenance.namespace_id
+        FROM ami.memory_provenance provenance
+        WHERE provenance.namespace_id IS NOT NULL
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'memory_provenance', source_row.memory_provenance_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+    FOR source_row IN
+        SELECT document.document_id, project.workspace_id, document.project_id, document.namespace_id
+        FROM ami.code_documents document
+        JOIN ami.projects project ON project.project_id = document.project_id
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'code_document', source_row.document_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+    FOR source_row IN
+        SELECT symbol.symbol_id, project.workspace_id, symbol.project_id, symbol.namespace_id
+        FROM ami.code_symbols symbol
+        JOIN ami.projects project ON project.project_id = symbol.project_id
+    LOOP
+        PERFORM ami.capture_evidence_entity(
+            'code_symbol', source_row.symbol_id, source_row.workspace_id,
+            source_row.project_id, source_row.namespace_id
+        );
+    END LOOP;
+END
+$$;
+
+-- Link the fully materialized current evidence graph in one set-oriented pass. The marker
+-- and graph links commit atomically with the rest of bootstrap, so a failed attempt retries.
+DO $$
+DECLARE
+    inserted_rows INTEGER;
+    processed_rows BIGINT;
+BEGIN
+    INSERT INTO ami.evidence_graph_migrations(migration_key)
+    VALUES ('automatic-evidence-batch-link-v1')
+    ON CONFLICT (migration_key) DO NOTHING;
+    GET DIAGNOSTICS inserted_rows = ROW_COUNT;
+    IF inserted_rows > 0 THEN
+        PERFORM set_config('amai.bulk_evidence_backfill', 'on', true);
+        processed_rows := ami.backfill_automatic_task_evidence_edges();
+        RAISE NOTICE 'Amai batched evidence/task linking processed % candidate pairs', processed_rows;
+    END IF;
+
+    INSERT INTO ami.evidence_graph_migrations(migration_key)
+    VALUES ('automatic-evidence-indexed-link-v1')
+    ON CONFLICT (migration_key) DO NOTHING;
+END
+$$;
