@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -785,11 +785,13 @@ pub struct ObservabilitySnapshotRecord {
     pub created_at_epoch_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservabilitySnapshotKindSummary {
     pub snapshot_kind: String,
     pub snapshots_count: i64,
     pub latest_created_at_epoch_ms: Option<i64>,
+    #[serde(default)]
+    pub content_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -72,16 +72,16 @@ pub async fn run(args: CompactBootstrapArgs) -> Result<()> {
             ssh_destination,
             remote_repo_root,
         } => {
-            install(
-                &client,
-                &stack_profile,
+            install(CompactInstallOptions {
+                client: &client,
+                stack_profile: &stack_profile,
                 yes,
-                output.as_ref(),
-                cwd.as_deref(),
+                output: output.as_ref(),
+                cwd: cwd.as_deref(),
                 skip_stack,
-                ssh_destination.as_deref(),
-                remote_repo_root.as_deref(),
-            )
+                ssh_destination: ssh_destination.as_deref(),
+                remote_repo_root: remote_repo_root.as_deref(),
+            })
             .await?;
         }
         CompactBootstrapCommand::Remove {
@@ -96,16 +96,28 @@ pub async fn run(args: CompactBootstrapArgs) -> Result<()> {
     Ok(())
 }
 
-async fn install(
-    client: &str,
-    stack_profile: &str,
+struct CompactInstallOptions<'a> {
+    client: &'a str,
+    stack_profile: &'a str,
     yes: bool,
-    output: Option<&PathBuf>,
-    cwd: Option<&Path>,
+    output: Option<&'a PathBuf>,
+    cwd: Option<&'a Path>,
     skip_stack: bool,
-    ssh_destination: Option<&str>,
-    remote_repo_root: Option<&Path>,
-) -> Result<()> {
+    ssh_destination: Option<&'a str>,
+    remote_repo_root: Option<&'a Path>,
+}
+
+async fn install(options: CompactInstallOptions<'_>) -> Result<()> {
+    let CompactInstallOptions {
+        client,
+        stack_profile,
+        yes,
+        output,
+        cwd,
+        skip_stack,
+        ssh_destination,
+        remote_repo_root,
+    } = options;
     if ssh_destination.is_some() || remote_repo_root.is_some() {
         bail!("compact bootstrap install currently supports only local hosts");
     }
@@ -125,9 +137,8 @@ async fn install(
     dotenvy::from_path_override(repo_root.join(".env"))
         .context("failed to load generated .env for compact bootstrap install")?;
 
-    check_dependency("docker", &["--version"]).await?;
-
     if !skip_stack {
+        check_dependency("docker", &["--version"]).await?;
         let mut bootstrap_stack = script_command(
             &repo_root,
             "scripts/bootstrap_stack.sh",
@@ -135,13 +146,12 @@ async fn install(
         );
         bootstrap_stack.env("AMAI_SKIP_STACK_PREFLIGHT", "1");
         run_command("bootstrap stack", bootstrap_stack).await?;
+        run_command(
+            "install managed stack autostart",
+            script_command(&repo_root, "scripts/install_stack_autostart.sh", []),
+        )
+        .await?;
     }
-
-    run_command(
-        "install managed stack autostart",
-        script_command(&repo_root, "scripts/install_stack_autostart.sh", []),
-    )
-    .await?;
 
     let client_config_path = resolve_vscode_output_path(&repo_root, output);
     write_vscode_mcp_config(&repo_root, &client_config_path)?;
@@ -158,7 +168,13 @@ async fn install(
     };
     save_install_state(&repo_root, &install_state)?;
 
-    println!("Amai готов");
+    if skip_stack {
+        println!(
+            "Amai client configuration ready; local stack and background services explicitly skipped"
+        );
+    } else {
+        println!("Amai готов");
+    }
     println!("Версия Amai: {}", install_state.package_version);
     println!("Ревизия сборки: {}", install_state.repo_revision);
     println!("Режим подключения: локальный");

@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Error;
+use futures_util::TryStreamExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObservabilityInsertErrorPhase {
@@ -7,7 +8,6 @@ pub(crate) enum ObservabilityInsertErrorPhase {
     OutcomeUnknownAfterWrite,
 }
 
-#[derive(Debug)]
 pub(crate) struct ObservabilityInsertError {
     pub(crate) phase: ObservabilityInsertErrorPhase,
     pub(crate) snapshot_kind: String,
@@ -16,17 +16,32 @@ pub(crate) struct ObservabilityInsertError {
     pub(crate) error: Error,
 }
 
+impl std::fmt::Debug for ObservabilityInsertError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObservabilityInsertError")
+            .field("phase", &self.phase)
+            .field("snapshot_kind", &self.snapshot_kind)
+            .field("event_key", &self.event_key)
+            .field("sqlstate_code", &self.sqlstate_code)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 impl ObservabilityInsertError {
     fn before_write(snapshot_kind: &str, event_key: &str, error: Error) -> Self {
+        let sqlstate_code = extract_sqlstate_code(&error);
         Self {
             phase: ObservabilityInsertErrorPhase::BeforeWrite,
             snapshot_kind: snapshot_kind.to_string(),
             event_key: event_key.to_string(),
-            sqlstate_code: extract_sqlstate_code(&error),
+            sqlstate_code,
             error,
         }
     }
 
+    #[cfg(test)]
     fn before_write_with_sqlstate(
         snapshot_kind: &str,
         event_key: &str,
@@ -42,6 +57,7 @@ impl ObservabilityInsertError {
         }
     }
 
+    #[cfg(test)]
     fn outcome_unknown_after_write(
         snapshot_kind: &str,
         event_key: &str,
@@ -677,47 +693,6 @@ pub async fn latest_observability_snapshot(
     Ok(row.map(|row| row.get(0)))
 }
 
-pub async fn latest_observability_snapshot_for_project(
-    client: &Client,
-    snapshot_kind: &str,
-    payload_root: &str,
-    project_code: &str,
-) -> Result<Option<Value>> {
-    let scoped_row = client
-        .query_opt(
-            r#"
-            SELECT payload
-            FROM ami.observability_snapshots
-            WHERE snapshot_kind = $1
-              AND scope_project_code = $2
-            ORDER BY created_at DESC
-            LIMIT 1
-            "#,
-            &[&snapshot_kind, &project_code],
-        )
-        .await?;
-    if let Some(row) = scoped_row {
-        return Ok(Some(row.get(0)));
-    }
-
-    let legacy_row = client
-        .query_opt(
-            &format!(
-                r#"
-                SELECT payload
-                FROM ami.observability_snapshots
-                WHERE snapshot_kind = $1
-                  AND payload->'{payload_root}'->'project'->>'code' = $2
-                ORDER BY created_at DESC
-                LIMIT 1
-                "#
-            ),
-            &[&snapshot_kind, &project_code],
-        )
-        .await?;
-    Ok(legacy_row.map(|row| row.get(0)))
-}
-
 pub(crate) const LATEST_WORKING_STATE_RESTORE_SCOPED_SQL: &str = r#"
     SELECT payload
     FROM ami.observability_snapshots
@@ -765,12 +740,34 @@ pub async fn list_observability_snapshots_by_kinds(
     kinds: &[&str],
     limit: Option<i64>,
 ) -> Result<Vec<ObservabilitySnapshotRecord>> {
+    let mut records = Vec::new();
+    visit_observability_snapshots_by_kinds(client, kinds, limit, |record| {
+        records.push(record);
+        Ok(())
+    })
+    .await
+    .context("failed to list observability snapshots by kinds")?;
+    Ok(records)
+}
+
+/// Visit snapshot records as the PostgreSQL row stream arrives, without first retaining a
+/// history-sized Vec of payload-bearing ObservabilitySnapshotRecord values.
+pub async fn visit_observability_snapshots_by_kinds<F>(
+    client: &Client,
+    kinds: &[&str],
+    limit: Option<i64>,
+    mut visitor: F,
+) -> Result<usize>
+where
+    F: FnMut(ObservabilitySnapshotRecord) -> Result<()>,
+{
     if kinds.is_empty() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     let limit = limit.unwrap_or(i64::MAX);
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&kinds, &limit];
     let rows = client
-        .query(
+        .query_raw(
             r#"
             SELECT
                 snapshot_id,
@@ -782,19 +779,327 @@ pub async fn list_observability_snapshots_by_kinds(
             ORDER BY created_at DESC
             LIMIT $2
             "#,
-            &[&kinds, &limit],
+            params,
         )
         .await
-        .context("failed to list observability snapshots by kinds")?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ObservabilitySnapshotRecord {
-            snapshot_id: row.get(0),
-            snapshot_kind: row.get(1),
-            payload: row.get(2),
-            created_at_epoch_ms: row.get(3),
-        })
-        .collect())
+        .context("failed to start streaming observability snapshots by kinds")?;
+    futures_util::pin_mut!(rows);
+    let mut row_count = 0_usize;
+    let mut visitor_error = None;
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .context("failed while streaming observability snapshots by kinds")?
+    {
+        row_count += 1;
+        // Drain the response even if parsing/caller logic fails, so the connection does not
+        // get abandoned with an unread result stream.
+        if visitor_error.is_none() {
+            visitor_error = visitor(ObservabilitySnapshotRecord {
+                snapshot_id: row.get(0),
+                snapshot_kind: row.get(1),
+                payload: row.get(2),
+                created_at_epoch_ms: row.get(3),
+            })
+            .err();
+        }
+    }
+    if let Some(error) = visitor_error {
+        return Err(error).context("failed to process a streamed observability snapshot");
+    }
+    Ok(row_count)
+}
+
+/// Stream all token-event rows and compute the corresponding summary/fingerprint from the
+/// very same PostgreSQL statement snapshot. This is used on cache misses so the payload vector
+/// cannot be stored under a content signature observed by a different statement snapshot.
+pub async fn visit_token_event_snapshots_with_summary<F>(
+    client: &Client,
+    kinds: &[&str],
+    mut visitor: F,
+) -> Result<(usize, Vec<ObservabilitySnapshotKindSummary>)>
+where
+    F: FnMut(ObservabilitySnapshotRecord) -> Result<()>,
+{
+    if kinds.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    if kinds
+        .iter()
+        .any(|kind| !is_token_event_fingerprint_kind(kind))
+    {
+        anyhow::bail!("snapshot fingerprint stream only supports token event kinds");
+    }
+
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&kinds];
+    // Keep the fingerprint's canonical UUID order. The report path sorts parsed events by
+    // created_at before use, so this ordering does not alter report semantics.
+    let rows = client
+        .query_raw(
+            r#"
+            SELECT
+                snapshot_id,
+                snapshot_kind,
+                payload,
+                (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_epoch_ms,
+                payload_sha256
+            FROM ami.observability_snapshots
+            WHERE snapshot_kind = ANY($1::text[])
+            ORDER BY snapshot_kind ASC, snapshot_id ASC
+            "#,
+            params,
+        )
+        .await
+        .context("failed to start consistent token event snapshot stream")?;
+    futures_util::pin_mut!(rows);
+
+    let mut row_count = 0_usize;
+    let mut visitor_error = None;
+    let mut summaries = Vec::new();
+    let mut current_kind: Option<String> = None;
+    let mut current_count = 0_i64;
+    let mut current_latest: Option<i64> = None;
+    let mut current_hasher = Sha256::new();
+    let mut current_fingerprint_row_seen = false;
+
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .context("failed while streaming consistent token event snapshot")?
+    {
+        row_count += 1;
+        let snapshot_id: Uuid = row.get(0);
+        let snapshot_id_text = snapshot_id.to_string();
+        let snapshot_kind: String = row.get(1);
+        let created_at_epoch_ms: i64 = row.get(3);
+        let payload_sha256: String = row.get(4);
+
+        if current_kind
+            .as_deref()
+            .is_some_and(|kind| kind != snapshot_kind)
+        {
+            finish_observability_snapshot_summary(
+                &mut summaries,
+                current_kind.take().expect("checked current kind"),
+                current_count,
+                current_latest,
+                &current_hasher,
+                current_fingerprint_row_seen,
+            );
+            current_count = 0;
+            current_latest = None;
+            current_hasher = Sha256::new();
+            current_fingerprint_row_seen = false;
+        }
+        if current_kind.is_none() {
+            current_kind = Some(snapshot_kind.clone());
+        }
+        current_count = current_count.saturating_add(1);
+        current_latest = Some(
+            current_latest
+                .map(|latest| latest.max(created_at_epoch_ms))
+                .unwrap_or(created_at_epoch_ms),
+        );
+        update_observability_content_fingerprint(
+            &mut current_hasher,
+            &mut current_fingerprint_row_seen,
+            &snapshot_id_text,
+            created_at_epoch_ms,
+            &payload_sha256,
+        );
+
+        // Drain the result stream even after a visitor error to keep the PostgreSQL connection
+        // usable. Do not accumulate payload-bearing records when parsing has already failed.
+        if visitor_error.is_none() {
+            visitor_error = visitor(ObservabilitySnapshotRecord {
+                snapshot_id,
+                snapshot_kind,
+                payload: row.get(2),
+                created_at_epoch_ms,
+            })
+            .err();
+        }
+    }
+
+    if let Some(error) = visitor_error {
+        return Err(error).context("failed to parse a consistent token event snapshot");
+    }
+    if let Some(kind) = current_kind {
+        finish_observability_snapshot_summary(
+            &mut summaries,
+            kind,
+            current_count,
+            current_latest,
+            &current_hasher,
+            current_fingerprint_row_seen,
+        );
+    }
+    summaries.sort_by(|left, right| left.snapshot_kind.cmp(&right.snapshot_kind));
+    Ok((row_count, summaries))
+}
+
+/// Stream all token-event metadata in one statement snapshot, attaching payloads only for the
+/// newest recent_limit rows. The full metadata stream supplies an exact content fingerprint;
+/// the bounded payload subset can be used for the current-session fast path without mixing a
+/// separately queried fingerprint with event rows from another snapshot.
+pub async fn visit_token_event_metadata_with_recent_payloads<F>(
+    client: &Client,
+    kinds: &[&str],
+    recent_limit: i64,
+    mut visitor: F,
+) -> Result<(usize, usize, Vec<ObservabilitySnapshotKindSummary>)>
+where
+    F: FnMut(ObservabilitySnapshotRecord, i64) -> Result<()>,
+{
+    if kinds.is_empty() {
+        return Ok((0, 0, Vec::new()));
+    }
+    if kinds
+        .iter()
+        .any(|kind| !is_token_event_fingerprint_kind(kind))
+    {
+        anyhow::bail!("recent-payload metadata stream only supports token event kinds");
+    }
+
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&kinds, &recent_limit.max(0)];
+    let rows = client
+        .query_raw(
+            r#"
+            WITH recent_unranked AS MATERIALIZED (
+                SELECT snapshot_id, snapshot_kind, payload, created_at
+                FROM ami.observability_snapshots
+                WHERE snapshot_kind = ANY($1::text[])
+                ORDER BY created_at DESC, snapshot_kind ASC, snapshot_id ASC
+                LIMIT $2
+            ),
+            recent AS MATERIALIZED (
+                SELECT
+                    snapshot_id,
+                    snapshot_kind,
+                    payload,
+                    ROW_NUMBER() OVER (
+                        ORDER BY created_at DESC, snapshot_kind ASC, snapshot_id ASC
+                    )::bigint AS recent_rank
+                FROM recent_unranked
+            ),
+            metadata AS MATERIALIZED (
+                SELECT
+                    snapshot_id,
+                    snapshot_kind,
+                    (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_epoch_ms,
+                    payload_sha256
+                FROM ami.observability_snapshots
+                WHERE snapshot_kind = ANY($1::text[])
+            )
+            SELECT
+                metadata.snapshot_id,
+                metadata.snapshot_kind,
+                metadata.created_at_epoch_ms,
+                metadata.payload_sha256,
+                recent.payload,
+                recent.recent_rank
+            FROM metadata
+            LEFT JOIN recent USING (snapshot_id)
+            ORDER BY metadata.snapshot_kind ASC, metadata.snapshot_id ASC
+            "#,
+            params,
+        )
+        .await
+        .context("failed to start consistent recent-session token event stream")?;
+    futures_util::pin_mut!(rows);
+
+    let mut row_count = 0_usize;
+    let mut recent_row_count = 0_usize;
+    let mut visitor_error = None;
+    let mut summaries = Vec::new();
+    let mut current_kind: Option<String> = None;
+    let mut current_count = 0_i64;
+    let mut current_latest: Option<i64> = None;
+    let mut current_hasher = Sha256::new();
+    let mut current_fingerprint_row_seen = false;
+
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .context("failed while streaming consistent recent-session token metadata")?
+    {
+        row_count += 1;
+        let snapshot_id: Uuid = row.get(0);
+        let snapshot_id_text = snapshot_id.to_string();
+        let snapshot_kind: String = row.get(1);
+        let created_at_epoch_ms: i64 = row.get(2);
+        let payload_sha256: String = row.get(3);
+
+        if current_kind
+            .as_deref()
+            .is_some_and(|kind| kind != snapshot_kind)
+        {
+            finish_observability_snapshot_summary(
+                &mut summaries,
+                current_kind.take().expect("checked current kind"),
+                current_count,
+                current_latest,
+                &current_hasher,
+                current_fingerprint_row_seen,
+            );
+            current_count = 0;
+            current_latest = None;
+            current_hasher = Sha256::new();
+            current_fingerprint_row_seen = false;
+        }
+        if current_kind.is_none() {
+            current_kind = Some(snapshot_kind.clone());
+        }
+        current_count = current_count.saturating_add(1);
+        current_latest = Some(
+            current_latest
+                .map(|latest| latest.max(created_at_epoch_ms))
+                .unwrap_or(created_at_epoch_ms),
+        );
+        update_observability_content_fingerprint(
+            &mut current_hasher,
+            &mut current_fingerprint_row_seen,
+            &snapshot_id_text,
+            created_at_epoch_ms,
+            &payload_sha256,
+        );
+
+        let recent_rank: Option<i64> = row.get(5);
+        if let Some(recent_rank) = recent_rank {
+            recent_row_count += 1;
+            if visitor_error.is_none() {
+                let payload: Value = row
+                    .get::<_, Option<Value>>(4)
+                    .ok_or_else(|| anyhow!("recent rank row missing its payload"))?;
+                visitor_error = visitor(
+                    ObservabilitySnapshotRecord {
+                        snapshot_id,
+                        snapshot_kind,
+                        payload,
+                        created_at_epoch_ms,
+                    },
+                    recent_rank,
+                )
+                .err();
+            }
+        }
+    }
+
+    if let Some(error) = visitor_error {
+        return Err(error).context("failed to parse recent token event payload");
+    }
+    if let Some(kind) = current_kind {
+        finish_observability_snapshot_summary(
+            &mut summaries,
+            kind,
+            current_count,
+            current_latest,
+            &current_hasher,
+            current_fingerprint_row_seen,
+        );
+    }
+    summaries.sort_by(|left, right| left.snapshot_kind.cmp(&right.snapshot_kind));
+    Ok((row_count, recent_row_count, summaries))
 }
 
 pub async fn list_observability_snapshots_by_kind_for_scope(
@@ -1097,30 +1402,268 @@ pub async fn summarize_observability_snapshots_by_kinds(
     if kinds.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = client
-        .query(
-            r#"
-            SELECT
-                snapshot_kind,
-                COUNT(*)::bigint AS snapshots_count,
-                MAX((EXTRACT(EPOCH FROM created_at) * 1000)::bigint) AS latest_created_at_epoch_ms
-            FROM ami.observability_snapshots
-            WHERE snapshot_kind = ANY($1::text[])
-            GROUP BY snapshot_kind
-            ORDER BY snapshot_kind ASC
-            "#,
-            &[&kinds],
-        )
+
+    let fingerprint_kinds = kinds
+        .iter()
+        .copied()
+        .filter(|kind| is_token_event_fingerprint_kind(kind))
+        .collect::<Vec<_>>();
+    let aggregate_kinds = kinds
+        .iter()
+        .copied()
+        .filter(|kind| !is_token_event_fingerprint_kind(kind))
+        .collect::<Vec<_>>();
+
+    // Large non-token kinds (for example working_state_event) stay a single server-side
+    // aggregate. They are not streamed row by row into the client.
+    if fingerprint_kinds.is_empty() {
+        let rows = client
+            .query(
+                r#"
+                SELECT
+                    snapshot_kind,
+                    COUNT(*)::bigint AS snapshots_count,
+                    MAX((EXTRACT(EPOCH FROM created_at) * 1000)::bigint) AS latest_created_at_epoch_ms
+                FROM ami.observability_snapshots
+                WHERE snapshot_kind = ANY($1::text[])
+                GROUP BY snapshot_kind
+                ORDER BY snapshot_kind ASC
+                "#,
+                &[&aggregate_kinds],
+            )
+            .await
+            .context("failed to aggregate non-token observability snapshot summary")?;
+        return Ok(rows
+            .into_iter()
+            .map(|row| ObservabilitySnapshotKindSummary {
+                snapshot_kind: row.get(0),
+                snapshots_count: row.get(1),
+                latest_created_at_epoch_ms: row.get(2),
+                content_fingerprint: None,
+            })
+            .collect());
+    }
+
+    // The common dashboard path has token kinds only; keep rows in the covering index's native
+    // (snapshot_kind, UUID) order and avoid a UNION sort. For mixed callers, the UNION branch
+    // keeps both kinds in one PostgreSQL statement snapshot.
+    let rows = if aggregate_kinds.is_empty() {
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&(&fingerprint_kinds[..])];
+        client
+            .query_raw(
+                r#"
+                SELECT
+                    snapshot_kind,
+                    snapshot_id::text AS snapshot_id_text,
+                    (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_epoch_ms,
+                    payload_sha256,
+                    NULL::bigint AS snapshots_count,
+                    NULL::bigint AS latest_created_at_epoch_ms,
+                    snapshot_id AS snapshot_id_order
+                FROM ami.observability_snapshots
+                WHERE snapshot_kind = ANY($1::text[])
+                ORDER BY snapshot_kind ASC, snapshot_id ASC
+                "#,
+                params,
+            )
+            .await
+            .context("failed to start streamed token-event metadata summary")?
+    } else {
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] =
+            [&(&fingerprint_kinds[..]), &(&aggregate_kinds[..])];
+        client
+            .query_raw(
+                r#"
+                WITH token_metadata AS (
+                    SELECT
+                        snapshot_kind,
+                        snapshot_id::text AS snapshot_id_text,
+                        snapshot_id AS snapshot_id_order,
+                        (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_epoch_ms,
+                        payload_sha256,
+                        NULL::bigint AS snapshots_count,
+                        NULL::bigint AS latest_created_at_epoch_ms
+                    FROM ami.observability_snapshots
+                    WHERE snapshot_kind = ANY($1::text[])
+                ),
+                other_summaries AS (
+                    SELECT
+                        snapshot_kind,
+                        NULL::text AS snapshot_id_text,
+                        NULL::uuid AS snapshot_id_order,
+                        NULL::bigint AS created_at_epoch_ms,
+                        NULL::text AS payload_sha256,
+                        COUNT(*)::bigint AS snapshots_count,
+                        MAX((EXTRACT(EPOCH FROM created_at) * 1000)::bigint) AS latest_created_at_epoch_ms
+                    FROM ami.observability_snapshots
+                    WHERE snapshot_kind = ANY($2::text[])
+                    GROUP BY snapshot_kind
+                )
+                SELECT
+                    snapshot_kind,
+                    snapshot_id_text,
+                    created_at_epoch_ms,
+                    payload_sha256,
+                    snapshots_count,
+                    latest_created_at_epoch_ms,
+                    snapshot_id_order
+                FROM token_metadata
+                UNION ALL
+                SELECT
+                    snapshot_kind,
+                    snapshot_id_text,
+                    created_at_epoch_ms,
+                    payload_sha256,
+                    snapshots_count,
+                    latest_created_at_epoch_ms,
+                    snapshot_id_order
+                FROM other_summaries
+                ORDER BY snapshot_kind ASC, snapshot_id_order ASC NULLS LAST
+                "#,
+                params,
+            )
+            .await
+            .context("failed to start streamed observability snapshot metadata summary")?
+    };
+    futures_util::pin_mut!(rows);
+
+    let mut summaries = Vec::new();
+    let mut current_kind: Option<String> = None;
+    let mut current_count = 0_i64;
+    let mut current_latest: Option<i64> = None;
+    let mut current_hasher = Sha256::new();
+    let mut current_fingerprint_row_seen = false;
+
+    while let Some(row) = rows
+        .try_next()
         .await
-        .context("failed to summarize observability snapshots by kinds")?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ObservabilitySnapshotKindSummary {
-            snapshot_kind: row.get(0),
-            snapshots_count: row.get(1),
-            latest_created_at_epoch_ms: row.get(2),
-        })
-        .collect())
+        .context("failed while streaming observability snapshot metadata summary")?
+    {
+        let snapshot_kind: String = row.get(0);
+        let snapshot_id: Option<String> = row.get(1);
+        if let Some(snapshot_id) = snapshot_id {
+            if current_kind
+                .as_deref()
+                .is_some_and(|kind| kind != snapshot_kind)
+            {
+                finish_observability_snapshot_summary(
+                    &mut summaries,
+                    current_kind.take().expect("checked current kind"),
+                    current_count,
+                    current_latest,
+                    &current_hasher,
+                    current_fingerprint_row_seen,
+                );
+                current_count = 0;
+                current_latest = None;
+                current_hasher = Sha256::new();
+                current_fingerprint_row_seen = false;
+            }
+            if current_kind.is_none() {
+                current_kind = Some(snapshot_kind);
+            }
+
+            let created_at_epoch_ms: i64 = row
+                .get::<_, Option<i64>>(2)
+                .expect("token metadata row must include created_at");
+            let payload_sha256: String = row
+                .get::<_, Option<String>>(3)
+                .expect("token metadata row must include payload_sha256");
+            current_count = current_count.saturating_add(1);
+            current_latest = Some(
+                current_latest
+                    .map(|latest| latest.max(created_at_epoch_ms))
+                    .unwrap_or(created_at_epoch_ms),
+            );
+            update_observability_content_fingerprint(
+                &mut current_hasher,
+                &mut current_fingerprint_row_seen,
+                &snapshot_id,
+                created_at_epoch_ms,
+                &payload_sha256,
+            );
+        } else {
+            if let Some(kind) = current_kind.take() {
+                finish_observability_snapshot_summary(
+                    &mut summaries,
+                    kind,
+                    current_count,
+                    current_latest,
+                    &current_hasher,
+                    current_fingerprint_row_seen,
+                );
+                current_count = 0;
+                current_latest = None;
+                current_hasher = Sha256::new();
+                current_fingerprint_row_seen = false;
+            }
+            summaries.push(ObservabilitySnapshotKindSummary {
+                snapshot_kind,
+                snapshots_count: row
+                    .get::<_, Option<i64>>(4)
+                    .expect("aggregate row must include snapshots_count"),
+                latest_created_at_epoch_ms: row.get(5),
+                content_fingerprint: None,
+            });
+        }
+    }
+
+    if let Some(kind) = current_kind {
+        finish_observability_snapshot_summary(
+            &mut summaries,
+            kind,
+            current_count,
+            current_latest,
+            &current_hasher,
+            current_fingerprint_row_seen,
+        );
+    }
+    summaries.sort_by(|left, right| left.snapshot_kind.cmp(&right.snapshot_kind));
+    Ok(summaries)
+}
+
+fn is_token_event_fingerprint_kind(snapshot_kind: &str) -> bool {
+    matches!(snapshot_kind, "token_budget_event" | "token_benchmark")
+}
+
+fn update_observability_content_fingerprint(
+    hasher: &mut Sha256,
+    has_rows: &mut bool,
+    snapshot_id: &str,
+    created_at_epoch_ms: i64,
+    payload_sha256: &str,
+) {
+    if *has_rows {
+        hasher.update(b",");
+    }
+    hasher.update(snapshot_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(created_at_epoch_ms.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(payload_sha256.as_bytes());
+    *has_rows = true;
+}
+
+fn finish_observability_snapshot_summary(
+    summaries: &mut Vec<ObservabilitySnapshotKindSummary>,
+    snapshot_kind: String,
+    snapshots_count: i64,
+    latest_created_at_epoch_ms: Option<i64>,
+    hasher: &Sha256,
+    fingerprint_row_seen: bool,
+) {
+    summaries.push(ObservabilitySnapshotKindSummary {
+        snapshot_kind: snapshot_kind.clone(),
+        snapshots_count,
+        latest_created_at_epoch_ms,
+        content_fingerprint: if is_token_event_fingerprint_kind(&snapshot_kind)
+            && fingerprint_row_seen
+        {
+            Some(format!("{:x}", hasher.clone().finalize()))
+        } else {
+            None
+        },
+    });
 }
 
 pub async fn list_observability_snapshots_older_than(
@@ -1145,6 +1688,12 @@ pub async fn list_observability_snapshots_older_than(
                     captured_at_epoch_ms,
                     (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
                   ) <= $1
+              -- Снимки, на которые ссылаются restore_packs/task_events/memory_provenance, удалять
+              -- нельзя; без этого фильтра самые старые такие снимки навсегда забивают окно LIMIT
+              -- и просроченные неиспользуемые снимки никогда не доходят до удаления.
+              AND NOT EXISTS (SELECT 1 FROM ami.restore_packs rp WHERE rp.source_snapshot_id = ami.observability_snapshots.snapshot_id)
+              AND NOT EXISTS (SELECT 1 FROM ami.task_events te WHERE te.source_snapshot_id = ami.observability_snapshots.snapshot_id)
+              AND NOT EXISTS (SELECT 1 FROM ami.memory_provenance mp WHERE mp.source_snapshot_id = ami.observability_snapshots.snapshot_id)
             ORDER BY COALESCE(
                     captured_at_epoch_ms,
                     (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
@@ -1227,14 +1776,13 @@ pub async fn update_observability_snapshot_payload(
     let snapshot_kind: String = row.get(0);
     let existing_payload: Value = row.get(1);
     let (stored_payload, meta) = prepare_observability_payload(&snapshot_kind, payload)?;
-    match validate_observability_update(
+    if !validate_observability_update(
         &snapshot_kind,
         snapshot_id,
         &existing_payload,
         &stored_payload,
     )? {
-        false => return Ok(()),
-        true => {}
+        return Ok(());
     }
     client
         .execute(
@@ -1648,4 +2196,258 @@ fn hex_sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod observability_snapshot_fingerprint_stream_tests {
+    use super::{finish_observability_snapshot_summary, update_observability_content_fingerprint};
+    use crate::postgres::ObservabilitySnapshotKindSummary;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn streaming_fingerprint_matches_legacy_ordered_string_agg_bytes() {
+        let rows = [
+            (
+                "00000000-0000-0000-0000-000000000001",
+                1_800_000_000_001_i64,
+                "aaa",
+            ),
+            (
+                "00000000-0000-0000-0000-000000000002",
+                1_800_000_000_099_i64,
+                "bbb",
+            ),
+            (
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                1_800_000_000_099_i64,
+                "ccc",
+            ),
+        ];
+        let legacy_input = rows
+            .iter()
+            .map(|(snapshot_id, created_at, payload_hash)| {
+                format!("{snapshot_id}:{created_at}:{payload_hash}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let expected = format!("{:x}", Sha256::digest(legacy_input.as_bytes()));
+
+        let mut hasher = Sha256::new();
+        let mut has_rows = false;
+        for (snapshot_id, created_at, payload_hash) in rows {
+            update_observability_content_fingerprint(
+                &mut hasher,
+                &mut has_rows,
+                snapshot_id,
+                created_at,
+                payload_hash,
+            );
+        }
+        let mut summaries: Vec<ObservabilitySnapshotKindSummary> = Vec::new();
+        finish_observability_snapshot_summary(
+            &mut summaries,
+            "token_budget_event".to_string(),
+            3,
+            Some(1_800_000_000_099),
+            &hasher,
+            has_rows,
+        );
+        assert_eq!(
+            summaries[0].content_fingerprint.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn non_token_kinds_do_not_get_a_token_payload_fingerprint() {
+        let mut summaries = Vec::new();
+        let mut hasher = Sha256::new();
+        hasher.update(b"ignored for non-token kind");
+        finish_observability_snapshot_summary(
+            &mut summaries,
+            "working_state_event".to_string(),
+            1,
+            Some(42),
+            &hasher,
+            true,
+        );
+        assert_eq!(summaries[0].content_fingerprint, None);
+    }
+}
+
+#[cfg(test)]
+mod token_event_snapshot_reader_integration_tests {
+    use super::{
+        summarize_observability_snapshots_by_kinds,
+        visit_token_event_metadata_with_recent_payloads, visit_token_event_snapshots_with_summary,
+    };
+    use anyhow::{Context, Result};
+    use serde_json::{Value, json};
+    use tokio_postgres::NoTls;
+    use uuid::Uuid;
+
+    /// Run only against a disposable PostgreSQL test database. The test is ignored by default;
+    /// the caller must provide AMAI_ISOLATED_POSTGRES_TEST_DSN. It refuses to proceed unless the
+    /// database is named `amai_test` and the `ami` schema is absent, so it cannot wipe an existing
+    /// application schema by accident.
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL; set AMAI_ISOLATED_POSTGRES_TEST_DSN"]
+    async fn snapshot_and_recent_streams_share_fingerprint_and_canonical_tie_order() -> Result<()> {
+        let dsn = std::env::var("AMAI_ISOLATED_POSTGRES_TEST_DSN")
+            .context("set AMAI_ISOLATED_POSTGRES_TEST_DSN to a disposable PostgreSQL database")?;
+        let (client, connection) = tokio_postgres::connect(&dsn, NoTls)
+            .await
+            .context("connect to disposable PostgreSQL test database")?;
+        let connection_task = tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                panic!("isolated PostgreSQL test connection failed: {error}");
+            }
+        });
+
+        let guard_row = client
+            .query_one(
+                "SELECT current_database(), to_regnamespace('ami') IS NOT NULL",
+                &[],
+            )
+            .await?;
+        let database_name: String = guard_row.get(0);
+        let schema_exists: bool = guard_row.get(1);
+        if database_name != "amai_test" || schema_exists {
+            connection_task.abort();
+            anyhow::bail!(
+                "refusing to mutate non-disposable test database: database={database_name:?}, ami_schema_exists={schema_exists}"
+            );
+        }
+
+        client
+            .batch_execute(
+                "CREATE SCHEMA ami;
+                 CREATE TABLE ami.observability_snapshots (
+                   snapshot_id uuid PRIMARY KEY,
+                   snapshot_kind text NOT NULL,
+                   payload jsonb NOT NULL,
+                   created_at timestamptz NOT NULL,
+                   payload_sha256 text NOT NULL
+                 );",
+            )
+            .await?;
+
+        let fixture = [
+            (
+                Uuid::from_u128(3),
+                "token_budget_event",
+                json!({"value": 3}),
+                "hash3",
+            ),
+            (
+                Uuid::from_u128(1),
+                "token_budget_event",
+                json!({"value": 1}),
+                "hash1",
+            ),
+            (
+                Uuid::from_u128(4),
+                "token_benchmark",
+                json!({"value": 4}),
+                "hash4",
+            ),
+            (
+                Uuid::from_u128(2),
+                "token_budget_event",
+                json!({"value": 2}),
+                "hash2",
+            ),
+        ];
+        for (snapshot_id, snapshot_kind, payload, payload_sha256) in fixture {
+            client
+                .execute(
+                    "INSERT INTO ami.observability_snapshots
+                       (snapshot_id,snapshot_kind,payload,created_at,payload_sha256)
+                     VALUES ($1,$2,$3,'2026-01-01 00:00:00+00'::timestamptz,$4)",
+                    &[&snapshot_id, &snapshot_kind, &payload, &payload_sha256],
+                )
+                .await?;
+        }
+
+        let kinds = ["token_budget_event", "token_benchmark"];
+        let mut full_ids = Vec::<(String, Uuid)>::new();
+        let (full_row_count, full_summary) =
+            visit_token_event_snapshots_with_summary(&client, &kinds, |row| {
+                full_ids.push((row.snapshot_kind, row.snapshot_id));
+                Ok(())
+            })
+            .await?;
+        assert_eq!(full_row_count, 4);
+        let aggregate_summary = summarize_observability_snapshots_by_kinds(&client, &kinds).await?;
+        assert_eq!(
+            serde_json::to_value(&full_summary)?,
+            serde_json::to_value(&aggregate_summary)?,
+            "full payload stream and standalone metadata summary must agree"
+        );
+
+        let mut ranked_recent = Vec::<(i64, String, Uuid, Value)>::new();
+        let (source_rows, recent_rows, recent_summary) =
+            visit_token_event_metadata_with_recent_payloads(&client, &kinds, 3, |row, rank| {
+                ranked_recent.push((rank, row.snapshot_kind, row.snapshot_id, row.payload));
+                Ok(())
+            })
+            .await?;
+        assert_eq!(source_rows, 4);
+        assert_eq!(recent_rows, 3);
+        assert_eq!(
+            serde_json::to_value(&recent_summary)?,
+            serde_json::to_value(&aggregate_summary)?,
+            "recent payload stream must fingerprint the same complete source snapshot"
+        );
+        ranked_recent.sort_by_key(|(rank, _, _, _)| *rank);
+        let recent_ids = ranked_recent
+            .iter()
+            .map(|(_, kind, snapshot_id, _)| (kind.clone(), *snapshot_id))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recent_ids,
+            full_ids.iter().take(3).cloned().collect::<Vec<_>>(),
+            "same-timestamp recent rank must match the full loader's stable kind/UUID tie order"
+        );
+        assert_eq!(ranked_recent[1].3, json!({"value": 1}));
+
+        // A payload-only upsert must alter the fingerprint while keeping count and latest time.
+        let old_event_summary = full_summary
+            .iter()
+            .find(|item| item.snapshot_kind == "token_budget_event")
+            .expect("token event summary");
+        let updated_payload = json!({"value": 99});
+        let updated_hash = "hash1-updated".to_string();
+        let updated_id = Uuid::from_u128(1);
+        client
+            .execute(
+                "UPDATE ami.observability_snapshots
+                 SET payload=$1, payload_sha256=$2
+                 WHERE snapshot_id=$3",
+                &[&updated_payload, &updated_hash, &updated_id],
+            )
+            .await?;
+        let updated_summary = summarize_observability_snapshots_by_kinds(&client, &kinds).await?;
+        let new_event_summary = updated_summary
+            .iter()
+            .find(|item| item.snapshot_kind == "token_budget_event")
+            .expect("updated token event summary");
+        assert_eq!(
+            new_event_summary.snapshots_count,
+            old_event_summary.snapshots_count
+        );
+        assert_eq!(
+            new_event_summary.latest_created_at_epoch_ms,
+            old_event_summary.latest_created_at_epoch_ms
+        );
+        assert_ne!(
+            new_event_summary.content_fingerprint,
+            old_event_summary.content_fingerprint
+        );
+
+        client.batch_execute("DROP SCHEMA ami CASCADE").await?;
+        drop(client);
+        connection_task.abort();
+        Ok(())
+    }
 }

@@ -81,7 +81,7 @@ fn adjustment_status_matches(status: Option<&str>, expected: &[&str]) -> bool {
     let Some(status) = status else {
         return false;
     };
-    expected.iter().any(|candidate| *candidate == status)
+    expected.contains(&status)
 }
 
 fn sum_adjustment_tokens(entries: &[Value], statuses: &[&str]) -> i64 {

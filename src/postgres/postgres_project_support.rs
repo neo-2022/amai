@@ -104,16 +104,16 @@ async fn ensure_project_repo_root_binding(
     repo_root: &str,
     root_kind: &str,
 ) -> Result<()> {
-    if let Some(existing) = get_bound_project_for_repo_root(client, repo_root).await? {
-        if existing.project_id != project.project_id {
-            return Err(anyhow!(
-                "canonical repo_root {} is already bound to project {} (display_name: {}); project {} cannot claim it",
-                repo_root,
-                existing.code,
-                existing.display_name,
-                project.code
-            ));
-        }
+    if let Some(existing) = get_bound_project_for_repo_root(client, repo_root).await?
+        && existing.project_id != project.project_id
+    {
+        return Err(anyhow!(
+            "canonical repo_root {} is already bound to project {} (display_name: {}); project {} cannot claim it",
+            repo_root,
+            existing.code,
+            existing.display_name,
+            project.code
+        ));
     }
 
     client
@@ -152,8 +152,23 @@ pub(super) async fn sync_project_repo_roots(
         .await
         .context("failed to demote previous primary repo_root aliases")?;
     ensure_project_repo_root_binding(client, project, &project.repo_root, "primary").await?;
-    if let Some(previous_repo_root) = previous_repo_root {
-        if previous_repo_root != project.repo_root {
+    if let Some(previous_repo_root) = previous_repo_root
+        && previous_repo_root != project.repo_root
+    {
+        if Path::new(&project.repo_root).starts_with(previous_repo_root) {
+            // The old root is an ancestor of the restored canonical root, not a usable relocated
+            // repo alias. Keeping it would make every sibling directory below that parent (for
+            // example backup/recovery trees) resolve to this project through ancestor matching.
+            // The exact old root remains recoverable from the pre-migration DB backup and the
+            // project history; active root resolution must stay bounded to the actual repository.
+            client
+                .execute(
+                    "DELETE FROM ami.project_repo_roots WHERE project_id = $1 AND repo_root = $2",
+                    &[&project.project_id, &previous_repo_root],
+                )
+                .await
+                .context("failed to remove an overly broad ancestor repo_root alias")?;
+        } else {
             ensure_project_repo_root_binding(client, project, previous_repo_root, "relocated_from")
                 .await?;
         }
@@ -197,16 +212,29 @@ pub(super) async fn ensure_app_role(client: &Client, cfg: &AppConfig) -> Result<
     Ok(())
 }
 
-pub(super) async fn record_scope_override_event(
-    client: &Client,
-    workspace_id: Uuid,
-    entity_kind: &str,
-    entity_id: Uuid,
-    actor_agent_id: Option<Uuid>,
-    event_kind: &str,
-    reason: &str,
-    details: &Value,
-) -> Result<()> {
+pub struct ScopeOverrideEventInput<'a> {
+    pub client: &'a Client,
+    pub workspace_id: Uuid,
+    pub entity_kind: &'a str,
+    pub entity_id: Uuid,
+    pub actor_agent_id: Option<Uuid>,
+    pub event_kind: &'a str,
+    pub reason: &'a str,
+    pub details: &'a Value,
+}
+
+pub(super) async fn record_scope_override_event(input: ScopeOverrideEventInput<'_>) -> Result<()> {
+    let ScopeOverrideEventInput {
+        client,
+        workspace_id,
+        entity_kind,
+        entity_id,
+        actor_agent_id,
+        event_kind,
+        reason,
+        details,
+    } = input;
+
     client
         .execute(
             r#"
@@ -2229,19 +2257,35 @@ pub async fn list_namespaces_for_project(
         .collect())
 }
 
-pub async fn add_relation(
-    client: &Client,
-    source_code: &str,
-    target_code: &str,
-    relation_type: &str,
-    project_link_type: Option<&str>,
-    shared_contour: &str,
-    visibility_scope: &str,
-    relation_status: &str,
-    requires_approval: bool,
-    transfer_policy_code: Option<&str>,
-    access_mode: &str,
-) -> Result<()> {
+pub struct AddRelationInput<'a> {
+    pub client: &'a Client,
+    pub source_code: &'a str,
+    pub target_code: &'a str,
+    pub relation_type: &'a str,
+    pub project_link_type: Option<&'a str>,
+    pub shared_contour: &'a str,
+    pub visibility_scope: &'a str,
+    pub relation_status: &'a str,
+    pub requires_approval: bool,
+    pub transfer_policy_code: Option<&'a str>,
+    pub access_mode: &'a str,
+}
+
+pub async fn add_relation(input: AddRelationInput<'_>) -> Result<()> {
+    let AddRelationInput {
+        client,
+        source_code,
+        target_code,
+        relation_type,
+        project_link_type,
+        shared_contour,
+        visibility_scope,
+        relation_status,
+        requires_approval,
+        transfer_policy_code,
+        access_mode,
+    } = input;
+
     let source = get_project_by_code(client, source_code).await?;
     let target = get_project_by_code(client, target_code).await?;
     let transfer_policy = match transfer_policy_code {
@@ -2386,16 +2430,16 @@ pub async fn update_relation(client: &Client, update: RelationUpdate<'_>) -> Res
             "transfer_policy_code": update.transfer_policy_code,
             "access_mode": update.access_mode,
         });
-        record_scope_override_event(
+        record_scope_override_event(ScopeOverrideEventInput {
             client,
             workspace_id,
-            "project_relation",
-            relation_id,
+            entity_kind: "project_relation",
+            entity_id: relation_id,
             actor_agent_id,
             event_kind,
             reason,
-            &details,
-        )
+            details: &details,
+        })
         .await?;
     }
     if let Some(relation_status) = update.relation_status {

@@ -1,5 +1,15 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScopedQdrantPointCandidate {
+    pub point_id: Uuid,
+    pub project_id: Uuid,
+    pub namespace_id: Uuid,
+    pub document_id: Uuid,
+    pub collection_alias: String,
+    pub file_sha256: Option<String>,
+}
+
 pub async fn search_documents_for_namespace(
     client: &Client,
     project_id: Uuid,
@@ -488,6 +498,7 @@ pub async fn search_chunks_exact_for_scopes(
         .collect())
 }
 
+#[cfg(test)]
 pub async fn search_memory_cards_for_namespace(
     client: &Client,
     project_id: Uuid,
@@ -496,14 +507,62 @@ pub async fn search_memory_cards_for_namespace(
     limit: i64,
     at_epoch_ms: Option<i64>,
 ) -> Result<Vec<MemoryCardRecord>> {
+    search_memory_cards_for_namespace_inner(
+        client,
+        project_id,
+        namespace_id,
+        query,
+        limit,
+        at_epoch_ms,
+        None,
+    )
+    .await
+}
+
+pub async fn search_memory_cards_for_namespace_as_agent(
+    client: &Client,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    query: &str,
+    limit: i64,
+    at_epoch_ms: Option<i64>,
+    principal_code: &str,
+) -> Result<Vec<MemoryCardRecord>> {
+    let principal_code = principal_code.trim();
+    if principal_code.is_empty() {
+        anyhow::bail!("memory access denied: trusted principal code is empty");
+    }
+    search_memory_cards_for_namespace_inner(
+        client,
+        project_id,
+        namespace_id,
+        query,
+        limit,
+        at_epoch_ms,
+        Some(principal_code),
+    )
+    .await
+}
+
+async fn search_memory_cards_for_namespace_inner(
+    client: &Client,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    query: &str,
+    limit: i64,
+    at_epoch_ms: Option<i64>,
+    principal_code: Option<&str>,
+) -> Result<Vec<MemoryCardRecord>> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
     let normalized_query = normalized_memory_fts_query(query);
     let expanded_query = expanded_memory_fts_query(query);
-    let rows = client
-        .query(
-            r#"
+    let sql = format!(
+        r#"
+            WITH request AS (
+                SELECT $1::uuid AS project_id, $2::uuid AS namespace_id, $8::text AS principal_code, $6::bigint AS at_epoch_ms
+            )
             SELECT
                 mc.memory_card_id,
                 p.code,
@@ -534,8 +593,11 @@ pub async fn search_memory_cards_for_namespace(
             FROM ami.memory_cards mc
             JOIN ami.projects p ON p.project_id = mc.project_id
             JOIN ami.namespaces n ON n.namespace_id = mc.namespace_id
+            CROSS JOIN request
+            {policy_lateral}
             WHERE mc.project_id = $1
               AND mc.namespace_id = $2
+              AND (request.principal_code IS NULL OR {admission})
               AND (
                     $6::bigint IS NOT NULL
                  OR (
@@ -666,9 +728,16 @@ pub async fn search_memory_cards_for_namespace(
                         )
                     END
                 ) DESC,
+                mc.strength DESC,
                 mc.created_at DESC
             LIMIT $7
             "#,
+        policy_lateral = MEMORY_CARD_POLICY_LATERAL_SQL,
+        admission = MEMORY_CARD_READ_ADMISSION_PREDICATE,
+    );
+    let rows = client
+        .query(
+            &sql,
             &[
                 &project_id,
                 &namespace_id,
@@ -677,6 +746,7 @@ pub async fn search_memory_cards_for_namespace(
                 &normalized_query,
                 &at_epoch_ms,
                 &limit,
+                &principal_code,
             ],
         )
         .await?;
@@ -686,27 +756,56 @@ pub async fn search_memory_cards_for_namespace(
         .collect())
 }
 
-pub async fn memory_card_search_temporal_stats_for_namespace(
+pub async fn memory_card_search_temporal_stats_for_namespace_as_agent(
     client: &Client,
     project_id: Uuid,
     namespace_id: Uuid,
     query: &str,
     at_epoch_ms: Option<i64>,
+    principal_code: &str,
+) -> Result<MemoryCardSearchTemporalStats> {
+    if principal_code.trim().is_empty() {
+        anyhow::bail!("memory access denied: trusted principal code is empty");
+    }
+    memory_card_search_temporal_stats_for_namespace_inner(
+        client,
+        project_id,
+        namespace_id,
+        query,
+        at_epoch_ms,
+        Some(principal_code.trim()),
+    )
+    .await
+}
+
+async fn memory_card_search_temporal_stats_for_namespace_inner(
+    client: &Client,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    query: &str,
+    at_epoch_ms: Option<i64>,
+    principal_code: Option<&str>,
 ) -> Result<MemoryCardSearchTemporalStats> {
     let normalized_query = normalized_memory_fts_query(query);
     let expanded_query = expanded_memory_fts_query(query);
-    let row = client
-        .query_one(
-            r#"
-            WITH matched AS (
+    let sql = format!(
+        r#"
+            WITH request AS (
+                SELECT $1::uuid AS project_id, $2::uuid AS namespace_id, $6::bigint AS at_epoch_ms, $7::text AS principal_code
+            ), matched AS (
                 SELECT
                     mc.truth_state,
                     mc.status,
                     mc.valid_from_epoch_ms,
                     mc.valid_to_epoch_ms
                 FROM ami.memory_cards mc
+                JOIN ami.projects p ON p.project_id = mc.project_id
+                JOIN ami.namespaces n ON n.namespace_id = mc.namespace_id
+                CROSS JOIN request
+                {policy_lateral}
                 WHERE mc.project_id = $1
                   AND mc.namespace_id = $2
+                  AND (request.principal_code IS NULL OR {admission})
                   AND (
                         (
                             mc.search_vector
@@ -786,6 +885,12 @@ pub async fn memory_card_search_temporal_stats_for_namespace(
                 )::bigint AS excluded_by_current_truth_state
             FROM matched
             "#,
+        policy_lateral = MEMORY_CARD_POLICY_LATERAL_SQL,
+        admission = MEMORY_CARD_READ_ADMISSION_PREDICATE,
+    );
+    let row = client
+        .query_one(
+            &sql,
             &[
                 &project_id,
                 &namespace_id,
@@ -793,6 +898,7 @@ pub async fn memory_card_search_temporal_stats_for_namespace(
                 &expanded_query,
                 &normalized_query,
                 &at_epoch_ms,
+                &principal_code,
             ],
         )
         .await?;
@@ -805,23 +911,49 @@ pub async fn memory_card_search_temporal_stats_for_namespace(
     })
 }
 
-pub async fn memory_card_temporal_exclusion_diagnostics_for_namespace(
+pub async fn memory_card_temporal_exclusion_diagnostics_for_namespace_as_agent(
     client: &Client,
     project_id: Uuid,
     namespace_id: Uuid,
     query: &str,
     at_epoch_ms: Option<i64>,
     limit: i64,
+    principal_code: &str,
+) -> Result<Vec<MemoryCardTemporalExclusionDiagnostic>> {
+    if principal_code.trim().is_empty() {
+        anyhow::bail!("memory access denied: trusted principal code is empty");
+    }
+    memory_card_temporal_exclusion_diagnostics_for_namespace_inner(
+        client,
+        project_id,
+        namespace_id,
+        query,
+        at_epoch_ms,
+        limit,
+        Some(principal_code.trim()),
+    )
+    .await
+}
+
+async fn memory_card_temporal_exclusion_diagnostics_for_namespace_inner(
+    client: &Client,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    query: &str,
+    at_epoch_ms: Option<i64>,
+    limit: i64,
+    principal_code: Option<&str>,
 ) -> Result<Vec<MemoryCardTemporalExclusionDiagnostic>> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
     let normalized_query = normalized_memory_fts_query(query);
     let expanded_query = expanded_memory_fts_query(query);
-    let rows = client
-        .query(
-            r#"
-            WITH matched AS (
+    let sql = format!(
+        r#"
+            WITH request AS (
+                SELECT $1::uuid AS project_id, $2::uuid AS namespace_id, $6::bigint AS at_epoch_ms, $8::text AS principal_code
+            ), matched AS (
                 SELECT
                     mc.memory_card_id,
                     mc.title,
@@ -845,8 +977,13 @@ pub async fn memory_card_temporal_exclusion_diagnostics_for_namespace(
                         ELSE NULL
                     END AS exclusion_reason
                 FROM ami.memory_cards mc
+                JOIN ami.projects p ON p.project_id = mc.project_id
+                JOIN ami.namespaces n ON n.namespace_id = mc.namespace_id
+                CROSS JOIN request
+                {policy_lateral}
                 WHERE mc.project_id = $1
                   AND mc.namespace_id = $2
+                  AND (request.principal_code IS NULL OR {admission})
                   AND (
                         (
                             mc.search_vector
@@ -912,6 +1049,12 @@ pub async fn memory_card_temporal_exclusion_diagnostics_for_namespace(
                 title ASC
             LIMIT $7
             "#,
+        policy_lateral = MEMORY_CARD_POLICY_LATERAL_SQL,
+        admission = MEMORY_CARD_READ_ADMISSION_PREDICATE,
+    );
+    let rows = client
+        .query(
+            &sql,
             &[
                 &project_id,
                 &namespace_id,
@@ -920,6 +1063,7 @@ pub async fn memory_card_temporal_exclusion_diagnostics_for_namespace(
                 &normalized_query,
                 &at_epoch_ms,
                 &limit,
+                &principal_code,
             ],
         )
         .await?;
@@ -945,14 +1089,19 @@ pub async fn search_raw_evidence_for_namespace(
     query: &str,
     limit: i64,
     at_epoch_ms: Option<i64>,
+    principal_code: &str,
 ) -> Result<Vec<RawEvidenceRecord>> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
     let expanded_query = expanded_fts_query(query);
-    let rows = client
-        .query(
-            r#"
+    if principal_code.trim().is_empty() {
+        anyhow::bail!("memory access denied: trusted principal code is empty");
+    }
+    let sql = r#"
+            WITH request AS (
+                SELECT $1::uuid AS project_id, $2::uuid AS namespace_id, $5::bigint AS at_epoch_ms, $7::text AS principal_code
+            )
             SELECT
                 mi.memory_item_id,
                 mp.memory_provenance_id,
@@ -986,6 +1135,8 @@ pub async fn search_raw_evidence_for_namespace(
             FROM ami.memory_items mi
             JOIN ami.projects p ON p.project_id = mi.project_id
             JOIN ami.namespaces n ON n.namespace_id = mi.namespace_id
+            CROSS JOIN request
+            __ITEM_POLICY_LATERAL__
             LEFT JOIN LATERAL (
                 SELECT
                     mp.memory_provenance_id,
@@ -1002,10 +1153,13 @@ pub async fn search_raw_evidence_for_namespace(
             ) mp ON TRUE
             WHERE mi.project_id = $1
               AND mi.namespace_id = $2
+              AND __ITEM_ADMISSION__
               AND (
                     $5::bigint IS NOT NULL
                  OR mi.truth_state NOT IN ('superseded', 'retracted')
               )
+              -- забывание/консолидация должны влиять на выдачу: схлопнутые и вычищенные записи не показываются
+              AND ($5::bigint IS NOT NULL OR mi.consolidation_status NOT IN ('pruned', 'compacted'))
               AND (
                     mp.memory_provenance_id IS NOT NULL
                  OR mi.derivation_kind IN ('raw_capture', 'import', 'verified_write_back', 'operator_write')
@@ -1100,8 +1254,22 @@ pub async fn search_raw_evidence_for_namespace(
                 ) DESC,
                 mi.created_at DESC
             LIMIT $6
-            "#,
-            &[&project_id, &namespace_id, &query, &expanded_query, &at_epoch_ms, &limit],
+            "#;
+    let sql = sql
+        .replace("__ITEM_POLICY_LATERAL__", MEMORY_ITEM_POLICY_LATERAL_SQL)
+        .replace("__ITEM_ADMISSION__", MEMORY_ITEM_READ_ADMISSION_PREDICATE);
+    let rows = client
+        .query(
+            &sql,
+            &[
+                &project_id,
+                &namespace_id,
+                &query,
+                &expanded_query,
+                &at_epoch_ms,
+                &limit,
+                &principal_code,
+            ],
         )
         .await?;
     Ok(rows
@@ -1116,17 +1284,25 @@ pub async fn raw_evidence_search_temporal_stats_for_namespace(
     namespace_id: Uuid,
     query: &str,
     at_epoch_ms: Option<i64>,
+    principal_code: &str,
 ) -> Result<RawEvidenceSearchTemporalStats> {
+    if principal_code.trim().is_empty() {
+        anyhow::bail!("memory access denied: trusted principal code is empty");
+    }
     let expanded_query = expanded_fts_query(query);
-    let row = client
-        .query_one(
-            r#"
-            WITH matched AS (
+    let sql = r#"
+            WITH request AS (
+                SELECT $1::uuid AS project_id, $2::uuid AS namespace_id, $5::bigint AS at_epoch_ms, $6::text AS principal_code
+            ), matched AS (
                 SELECT
                     mi.truth_state,
                     mi.valid_from_epoch_ms,
                     mi.valid_to_epoch_ms
                 FROM ami.memory_items mi
+                JOIN ami.projects p ON p.project_id = mi.project_id
+                JOIN ami.namespaces n ON n.namespace_id = mi.namespace_id
+                CROSS JOIN request
+                __ITEM_POLICY_LATERAL__
                 LEFT JOIN LATERAL (
                     SELECT
                         mp.memory_provenance_id,
@@ -1143,6 +1319,7 @@ pub async fn raw_evidence_search_temporal_stats_for_namespace(
                 ) mp ON TRUE
                 WHERE mi.project_id = $1
                   AND mi.namespace_id = $2
+                  AND __ITEM_ADMISSION__
                   AND (
                         mp.memory_provenance_id IS NOT NULL
                      OR mi.derivation_kind IN ('raw_capture', 'import', 'verified_write_back', 'operator_write')
@@ -1212,8 +1389,21 @@ pub async fn raw_evidence_search_temporal_stats_for_namespace(
                       AND truth_state IN ('superseded', 'retracted')
                 )::bigint AS excluded_by_current_truth_state
             FROM matched
-            "#,
-            &[&project_id, &namespace_id, &query, &expanded_query, &at_epoch_ms],
+            "#;
+    let sql = sql
+        .replace("__ITEM_POLICY_LATERAL__", MEMORY_ITEM_POLICY_LATERAL_SQL)
+        .replace("__ITEM_ADMISSION__", MEMORY_ITEM_READ_ADMISSION_PREDICATE);
+    let row = client
+        .query_one(
+            &sql,
+            &[
+                &project_id,
+                &namespace_id,
+                &query,
+                &expanded_query,
+                &at_epoch_ms,
+                &principal_code,
+            ],
         )
         .await?;
 
@@ -1232,15 +1422,19 @@ pub async fn raw_evidence_temporal_exclusion_diagnostics_for_namespace(
     query: &str,
     at_epoch_ms: Option<i64>,
     limit: i64,
+    principal_code: &str,
 ) -> Result<Vec<RawEvidenceTemporalExclusionDiagnostic>> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
+    if principal_code.trim().is_empty() {
+        anyhow::bail!("memory access denied: trusted principal code is empty");
+    }
     let expanded_query = expanded_fts_query(query);
-    let rows = client
-        .query(
-            r#"
-            WITH matched AS (
+    let sql = r#"
+            WITH request AS (
+                SELECT $1::uuid AS project_id, $2::uuid AS namespace_id, $5::bigint AS at_epoch_ms, $7::text AS principal_code
+            ), matched AS (
                 SELECT
                     mi.memory_item_id,
                     mi.title,
@@ -1261,6 +1455,10 @@ pub async fn raw_evidence_temporal_exclusion_diagnostics_for_namespace(
                         ELSE NULL
                     END AS exclusion_reason
                 FROM ami.memory_items mi
+                JOIN ami.projects p ON p.project_id = mi.project_id
+                JOIN ami.namespaces n ON n.namespace_id = mi.namespace_id
+                CROSS JOIN request
+                __ITEM_POLICY_LATERAL__
                 LEFT JOIN LATERAL (
                     SELECT
                         mp.memory_provenance_id,
@@ -1277,6 +1475,7 @@ pub async fn raw_evidence_temporal_exclusion_diagnostics_for_namespace(
                 ) mp ON TRUE
                 WHERE mi.project_id = $1
                   AND mi.namespace_id = $2
+                  AND __ITEM_ADMISSION__
                   AND (
                         mp.memory_provenance_id IS NOT NULL
                      OR mi.derivation_kind IN ('raw_capture', 'import', 'verified_write_back', 'operator_write')
@@ -1338,7 +1537,13 @@ pub async fn raw_evidence_temporal_exclusion_diagnostics_for_namespace(
                 valid_to_epoch_ms DESC NULLS LAST,
                 title ASC
             LIMIT $6
-            "#,
+            "#;
+    let sql = sql
+        .replace("__ITEM_POLICY_LATERAL__", MEMORY_ITEM_POLICY_LATERAL_SQL)
+        .replace("__ITEM_ADMISSION__", MEMORY_ITEM_READ_ADMISSION_PREDICATE);
+    let rows = client
+        .query(
+            &sql,
             &[
                 &project_id,
                 &namespace_id,
@@ -1346,6 +1551,7 @@ pub async fn raw_evidence_temporal_exclusion_diagnostics_for_namespace(
                 &expanded_query,
                 &at_epoch_ms,
                 &limit,
+                &principal_code,
             ],
         )
         .await?;
@@ -1465,19 +1671,60 @@ fn expanded_memory_fts_query(query: &str) -> Option<String> {
     }
 }
 
-pub async fn list_chunks_by_qdrant_point_ids(
+pub async fn list_chunks_by_scoped_qdrant_candidates(
     client: &Client,
-    point_ids: &[Uuid],
-) -> Result<Vec<(Uuid, ChunkHit)>> {
-    if point_ids.is_empty() {
+    candidates: &[ScopedQdrantPointCandidate],
+) -> Result<Vec<(ScopedQdrantPointCandidate, ChunkHit)>> {
+    if candidates.is_empty() {
         return Ok(Vec::new());
     }
+
+    let unique_candidates = candidates
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let point_ids = unique_candidates
+        .iter()
+        .map(|candidate| candidate.point_id)
+        .collect::<Vec<_>>();
+    let project_ids = unique_candidates
+        .iter()
+        .map(|candidate| candidate.project_id)
+        .collect::<Vec<_>>();
+    let namespace_ids = unique_candidates
+        .iter()
+        .map(|candidate| candidate.namespace_id)
+        .collect::<Vec<_>>();
+    let document_ids = unique_candidates
+        .iter()
+        .map(|candidate| candidate.document_id)
+        .collect::<Vec<_>>();
+    let collection_aliases = unique_candidates
+        .iter()
+        .map(|candidate| candidate.collection_alias.clone())
+        .collect::<Vec<_>>();
+    let file_hashes = unique_candidates
+        .iter()
+        .map(|candidate| candidate.file_sha256.clone().unwrap_or_default())
+        .collect::<Vec<_>>();
 
     let rows = client
         .query(
             r#"
+            WITH candidates AS (
+                SELECT *
+                FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[])
+                    AS candidate(point_id, project_id, namespace_id, document_id, collection_alias, file_sha256)
+            )
             SELECT
-                c.qdrant_point_id,
+                candidate.point_id,
+                candidate.project_id,
+                candidate.namespace_id,
+                candidate.document_id,
+                candidate.collection_alias,
+                candidate.file_sha256,
                 p.code,
                 n.code,
                 d.repo_root,
@@ -1487,39 +1734,80 @@ pub async fn list_chunks_by_qdrant_point_ids(
                 c.start_line,
                 c.end_line,
                 LEFT(c.content, 2000),
-                c.metadata
-            FROM ami.code_chunks c
-            JOIN ami.code_documents d ON d.document_id = c.document_id
+                c.metadata,
+                COUNT(*) OVER (
+                    PARTITION BY candidate.point_id, candidate.project_id, candidate.namespace_id,
+                                 candidate.document_id, candidate.collection_alias, candidate.file_sha256
+                ) AS matching_rows
+            FROM candidates candidate
+            JOIN ami.code_chunks c
+              ON c.qdrant_point_id = candidate.point_id
+             AND c.project_id = candidate.project_id
+             AND c.namespace_id = candidate.namespace_id
+             AND c.document_id = candidate.document_id
+             AND c.qdrant_collection_alias = candidate.collection_alias
+            JOIN ami.code_documents d
+              ON d.document_id = c.document_id
+             AND d.project_id = c.project_id
+             AND d.namespace_id = c.namespace_id
+             AND (candidate.file_sha256 = '' OR d.file_sha256 = candidate.file_sha256)
             JOIN ami.projects p ON p.project_id = c.project_id
             JOIN ami.namespaces n ON n.namespace_id = c.namespace_id
-            WHERE c.qdrant_point_id = ANY($1)
             "#,
-            &[&point_ids],
+            &[
+                &point_ids,
+                &project_ids,
+                &namespace_ids,
+                &document_ids,
+                &collection_aliases,
+                &file_hashes,
+            ],
         )
-        .await?;
+        .await
+        .context("failed to hydrate scoped Qdrant candidates from the exact current PostgreSQL document generation")?;
 
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let point_id = row.get::<_, Option<Uuid>>(0)?;
-            Some((
-                point_id,
-                ChunkHit {
-                    project_code: row.get(1),
-                    namespace_code: row.get(2),
-                    repo_root: row.get(3),
-                    relative_path: row.get(4),
-                    chunk_id: row.get(5),
-                    chunk_index: row.get(6),
-                    start_line: row.get(7),
-                    end_line: row.get(8),
-                    score: 0.0,
-                    content: row.get(9),
-                    metadata: row.get(10),
-                },
-            ))
-        })
-        .collect())
+    let mut hydrated = Vec::with_capacity(rows.len());
+    for row in rows {
+        let matching_rows: i64 = row.get(16);
+        let candidate = ScopedQdrantPointCandidate {
+            point_id: row.get(0),
+            project_id: row.get(1),
+            namespace_id: row.get(2),
+            document_id: row.get(3),
+            collection_alias: row.get(4),
+            file_sha256: {
+                let value: String = row.get(5);
+                (!value.is_empty()).then_some(value)
+            },
+        };
+        if matching_rows != 1 {
+            return Err(anyhow!(
+                "ambiguous PostgreSQL hydration for Qdrant point {} in project={} namespace={} document={} source_sha256={:?}: matching_rows={matching_rows}",
+                candidate.point_id,
+                candidate.project_id,
+                candidate.namespace_id,
+                candidate.document_id,
+                candidate.file_sha256
+            ));
+        }
+        hydrated.push((
+            candidate,
+            ChunkHit {
+                project_code: row.get(6),
+                namespace_code: row.get(7),
+                repo_root: row.get(8),
+                relative_path: row.get(9),
+                chunk_id: row.get(10),
+                chunk_index: row.get(11),
+                start_line: row.get(12),
+                end_line: row.get(13),
+                score: 0.0,
+                content: row.get(14),
+                metadata: row.get(15),
+            },
+        ));
+    }
+    Ok(hydrated)
 }
 
 pub async fn list_document_structures_for_namespace_paths(

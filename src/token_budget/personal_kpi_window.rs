@@ -35,6 +35,7 @@ fn event_matches_personal_kpi_selector(
     event.agent_scope == selector.agent_scope
 }
 
+#[cfg(test)]
 pub(super) fn filter_events_for_personal_kpi_selector(
     events: &[TokenBudgetEvent],
     selector: &PersonalKpiSelector,
@@ -52,14 +53,56 @@ pub(super) fn personal_kpi_window_events_for_hours(
     now_epoch_ms: i64,
     hours: u64,
 ) -> Vec<TokenBudgetEvent> {
-    selector
-        .map(|selector| {
-            let scoped = filter_events_for_personal_kpi_selector(events, selector);
-            rolling_window_events_for_duration(&scoped, now_epoch_ms, hours as i64)
+    let Some(selector) = selector else {
+        return Vec::new();
+    };
+    let lower_bound = now_epoch_ms.saturating_sub((hours as i64).saturating_mul(3_600_000));
+    // Combine scope and time predicates in one pass; only the returned window events are cloned.
+    events
+        .iter()
+        .filter(|event| {
+            event.created_at_epoch_ms >= lower_bound
+                && event_matches_personal_kpi_selector(event, selector)
         })
-        .unwrap_or_default()
+        .cloned()
+        .collect()
 }
 
+/// Select the same ordered personal-KPI window without copying large TokenBudgetEvent payloads.
+/// The indices remain stable because this function preserves the original event-slice order.
+pub(super) fn personal_kpi_window_event_indices_for_hours(
+    events: &[TokenBudgetEvent],
+    selector: Option<&PersonalKpiSelector>,
+    now_epoch_ms: i64,
+    hours: u64,
+) -> Vec<usize> {
+    let Some(selector) = selector else {
+        return Vec::new();
+    };
+    let lower_bound = now_epoch_ms.saturating_sub((hours as i64).saturating_mul(3_600_000));
+    events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event.created_at_epoch_ms >= lower_bound
+                && event_matches_personal_kpi_selector(event, selector)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Return the start index of the rolling-window suffix in events already sorted by
+/// created_at_epoch_ms. Unlike rolling_window_events_for_duration, this never clones events.
+pub(super) fn rolling_window_start_index_for_sorted_events(
+    events: &[TokenBudgetEvent],
+    now_epoch_ms: i64,
+    hours: i64,
+) -> usize {
+    let lower_bound = now_epoch_ms.saturating_sub(hours.saturating_mul(3_600_000));
+    events.partition_point(|event| event.created_at_epoch_ms < lower_bound)
+}
+
+#[cfg(test)]
 pub(super) fn rolling_window_events_for_duration(
     events: &[TokenBudgetEvent],
     now_epoch_ms: i64,

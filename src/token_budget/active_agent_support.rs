@@ -76,36 +76,61 @@ fn personal_agent_savings_reply_prefix_from_pair(
     }
 }
 
+/// Compatibility adapter for tests that compare owned event payloads against the index-based
+/// production path. High-volume dashboard consumers should use indices to avoid full event clones.
+#[cfg(test)]
 pub(super) fn active_agent_personal_kpi_window(
     events: &[TokenBudgetEvent],
     selector: &PersonalKpiSelector,
     now_epoch_ms: i64,
     public_savings_window: &PublicSavingsWindowContract,
 ) -> (Vec<TokenBudgetEvent>, PersonalKpiSelector, bool) {
-    let strict_events = personal_kpi_window_events_for_hours(
+    let (indices, resolved_selector, used_fallback) = active_agent_personal_kpi_window_indices(
+        events,
+        selector,
+        now_epoch_ms,
+        public_savings_window,
+    );
+    (
+        indices
+            .into_iter()
+            .map(|index| events[index].clone())
+            .collect(),
+        resolved_selector,
+        used_fallback,
+    )
+}
+
+pub(super) fn active_agent_personal_kpi_window_indices(
+    events: &[TokenBudgetEvent],
+    selector: &PersonalKpiSelector,
+    now_epoch_ms: i64,
+    public_savings_window: &PublicSavingsWindowContract,
+) -> (Vec<usize>, PersonalKpiSelector, bool) {
+    let strict_indices = personal_kpi_window_event_indices_for_hours(
         events,
         Some(selector),
         now_epoch_ms,
         public_savings_window.hours,
     );
-    if selector.thread_id.is_none() || !strict_events.is_empty() {
-        return (strict_events, selector.clone(), false);
+    if selector.thread_id.is_none() || !strict_indices.is_empty() {
+        return (strict_indices, selector.clone(), false);
     }
 
     let fallback_selector = PersonalKpiSelector {
         thread_id: None,
         ..selector.clone()
     };
-    let fallback_events = personal_kpi_window_events_for_hours(
+    let fallback_indices = personal_kpi_window_event_indices_for_hours(
         events,
         Some(&fallback_selector),
         now_epoch_ms,
         public_savings_window.hours,
     );
-    if fallback_events.is_empty() {
-        (strict_events, selector.clone(), false)
+    if fallback_indices.is_empty() {
+        (strict_indices, selector.clone(), false)
     } else {
-        (fallback_events, fallback_selector, true)
+        (fallback_indices, fallback_selector, true)
     }
 }
 
@@ -511,8 +536,13 @@ mod tests {
             ),
         ];
 
-        let (window, resolved_selector, used_fallback) =
-            active_agent_personal_kpi_window(&events, &selector, 2_000, &public_savings_window());
+        let (window_indices, resolved_selector, used_fallback) =
+            active_agent_personal_kpi_window_indices(
+                &events,
+                &selector,
+                2_000,
+                &public_savings_window(),
+            );
 
         assert!(used_fallback);
         assert_eq!(resolved_selector.thread_id, None);
@@ -520,7 +550,25 @@ mod tests {
             resolved_selector.agent_scope,
             "bug_bounty::continuity::default"
         );
-        assert_eq!(window.len(), 1);
-        assert_eq!(window[0].event_id, "bug-scope");
+        assert_eq!(window_indices, vec![0]);
+        assert_eq!(events[window_indices[0]].event_id, "bug-scope");
+
+        let (owned_events, owned_selector, owned_fallback) =
+            active_agent_personal_kpi_window(&events, &selector, 2_000, &public_savings_window());
+        let indexed_events = window_indices
+            .iter()
+            .map(|index| events[*index].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(owned_events.len(), indexed_events.len());
+        for (owned, indexed) in owned_events.iter().zip(indexed_events.iter()) {
+            assert_eq!(owned.event_id, indexed.event_id);
+            assert_eq!(owned.created_at_epoch_ms, indexed.created_at_epoch_ms);
+            assert_eq!(owned.project, indexed.project);
+            assert_eq!(owned.namespace, indexed.namespace);
+            assert_eq!(owned.thread_id, indexed.thread_id);
+            assert_eq!(owned.query, indexed.query);
+        }
+        assert_eq!(owned_selector, resolved_selector);
+        assert_eq!(owned_fallback, used_fallback);
     }
 }

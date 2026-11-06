@@ -21,6 +21,8 @@ mod working_state_restore_pack;
 mod working_state_restore_pack_persist;
 mod working_state_shell_commands;
 
+#[cfg(test)]
+pub(crate) use self::working_state_host_control::build_host_current_thread_control_surface_for_thread;
 use self::working_state_host_control::{
     build_host_current_thread_control_feedback_snapshot_for_thread,
     build_host_current_thread_control_observe_launch_command,
@@ -30,7 +32,6 @@ use self::working_state_host_control::{
 pub(crate) use self::working_state_host_control::{
     build_host_current_thread_control_surface, build_host_current_thread_control_surface_for_stage,
     build_host_current_thread_control_surface_for_stage_and_primary_command,
-    build_host_current_thread_control_surface_for_thread,
     build_host_current_thread_control_surface_for_thread_and_command,
     build_host_current_thread_control_surface_for_thread_and_stage,
     build_host_current_thread_control_surface_for_thread_and_stage_with_primary_command,
@@ -62,6 +63,7 @@ const MAX_RECENT_DECISION_TRACES: usize = 3;
 const MAX_PENDING_RETURN_QUEUE: usize = 6;
 const MAX_EXECCTL_LEDGER_ENTRIES: i64 = 256;
 const MAX_TASK_GRAPH_RESTORE_PROJECTION_NODES: i64 = 256;
+const MAX_TASK_GRAPH_EVIDENCE_EDGE_PREVIEW: i64 = 128;
 const MAX_TASK_GRAPH_RESTORE_OPEN_PREVIEW: usize = 6;
 const MAX_TASK_GRAPH_RESTORE_PAUSED_PREVIEW: usize = 6;
 const MAX_TASK_GRAPH_RESTORE_RECENTLY_CLOSED_PREVIEW: usize = 6;
@@ -146,6 +148,7 @@ impl WorkingStateWriteStatus {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_degraded(&self) -> bool {
         self.status == "degraded_after_primary_write"
     }
@@ -427,7 +430,7 @@ async fn insert_restore_snapshot_and_materialize_pack(
 }
 
 async fn mirror_handoff_into_commitment_graph(
-    db: &Client,
+    db: &mut Client,
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
     event_id: &str,
@@ -759,7 +762,9 @@ pub(crate) fn default_client_budget_target_percent() -> u64 {
 }
 
 pub(crate) fn normalize_client_budget_target_percent(value: u64) -> Option<u64> {
-    if value <= MAX_CLIENT_BUDGET_TARGET_PERCENT && value % CLIENT_BUDGET_TARGET_STEP_PERCENT == 0 {
+    if value <= MAX_CLIENT_BUDGET_TARGET_PERCENT
+        && value.is_multiple_of(CLIENT_BUDGET_TARGET_STEP_PERCENT)
+    {
         Some(value)
     } else {
         None
@@ -831,9 +836,8 @@ pub(crate) fn build_client_reply_budget_contract_with_target(
                     || preserve_stage_strict_active
                 {
                     Some(0)
-                } else if inactive_target_pressure_active {
-                    Some(1)
-                } else if host_context_compaction_preserve_active {
+                } else if inactive_target_pressure_active || host_context_compaction_preserve_active
+                {
                     Some(1)
                 } else {
                     Some(2)
@@ -843,9 +847,8 @@ pub(crate) fn build_client_reply_budget_contract_with_target(
                     || preserve_stage_strict_active
                 {
                     Some(1)
-                } else if inactive_target_pressure_active {
-                    Some(2)
-                } else if host_context_compaction_preserve_active {
+                } else if inactive_target_pressure_active || host_context_compaction_preserve_active
+                {
                     Some(2)
                 } else {
                     Some(3)
@@ -1035,7 +1038,7 @@ pub(crate) fn client_budget_guard_blocks_expensive_tool_turn(guard: &Value) -> b
 
 #[cfg(test)]
 pub async fn record_handoff_event(
-    db: &Client,
+    db: &mut Client,
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
     headline: &str,
@@ -1066,7 +1069,7 @@ pub async fn record_handoff_event(
 }
 
 pub async fn record_handoff_event_with_previous_restore_contract(
-    db: &Client,
+    db: &mut Client,
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
     headline: &str,
@@ -1097,8 +1100,9 @@ pub async fn record_handoff_event_with_previous_restore_contract(
     .await
 }
 
+#[cfg(test)]
 async fn record_handoff_event_with_refresh(
-    db: &Client,
+    db: &mut Client,
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
     headline: &str,
@@ -1131,7 +1135,7 @@ async fn record_handoff_event_with_refresh(
 }
 
 async fn record_handoff_event_with_refresh_contract(
-    db: &Client,
+    db: &mut Client,
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
     headline: &str,
@@ -1313,87 +1317,81 @@ async fn record_handoff_event_with_refresh_contract(
         resolve_current_goal,
         resolved_headlines,
         resolved_task_ids,
-    ) {
-        if let Some((source_event_id, source_snapshot_id)) =
-            semantic_handoff_replay_previous_binding(previous_restore.as_ref(), local_path)
-        {
-            let lease_expires_at_epoch_ms =
-                recorded_at_epoch_ms.saturating_add(EXECCTL_LEASE_TTL_MS) as i64;
-            let lease_started = Instant::now();
-            postgres::upsert_execctl_task_lease(
-                db,
-                &postgres::ExecCtlTaskLeaseInsert {
-                    project_id: project.project_id,
-                    namespace_id: namespace.namespace_id,
-                    agent_scope: &agent_scope,
-                    owner_session_id: Some(session_id.as_str()),
-                    owner_thread_id: thread_id.as_deref(),
-                    source_snapshot_id,
-                    source_event_id: source_event_id.as_str(),
-                    source_kind: "continuity_handoff",
-                    lease_state: "active",
-                    headline,
-                    next_step: &next_step,
-                    local_path: Some(local_path),
-                    acquired_at_epoch_ms: recorded_at_epoch_ms as i64,
-                    heartbeat_at_epoch_ms: recorded_at_epoch_ms as i64,
-                    expires_at_epoch_ms: lease_expires_at_epoch_ms,
-                },
-            )
-            .await?;
-            continuity_profile_log(
-                "record_handoff.semantic_replay_upsert_lease",
-                lease_started.elapsed().as_millis(),
-                &format!("project={} namespace={}", project.code, namespace.code),
-            );
-            if refresh_restore_snapshot_after_write {
-                let refresh_started = Instant::now();
-                if let (
-                    Some(previous_restore_value),
-                    Some(restore_node),
-                    Some(source_snapshot_id),
-                ) = (
-                    previous_restore.as_ref(),
-                    previous_restore
-                        .as_ref()
-                        .and_then(|value| value.get("working_state_restore")),
-                    source_snapshot_id,
-                ) {
-                    let authoritative_event = semantic_handoff_replay_authoritative_event(
-                        restore_node,
-                        source_event_id.as_str(),
-                        local_path,
-                        recorded_at_epoch_ms,
-                    );
-                    let _ = force_refresh_restore_snapshot_from_previous_handoff(
-                        db,
-                        project,
-                        namespace,
-                        previous_restore_value,
-                        &authoritative_event,
-                        Some(source_snapshot_id),
-                        None,
-                    )
-                    .await?;
-                } else {
-                    let _ = force_refresh_restore_snapshot(db, project, namespace).await?;
-                }
-                continuity_profile_log(
-                    "record_handoff.semantic_replay_refresh_restore_snapshot",
-                    refresh_started.elapsed().as_millis(),
-                    &format!("project={} namespace={}", project.code, namespace.code),
+    ) && let Some((source_event_id, source_snapshot_id)) =
+        semantic_handoff_replay_previous_binding(previous_restore.as_ref(), local_path)
+    {
+        let lease_expires_at_epoch_ms =
+            recorded_at_epoch_ms.saturating_add(EXECCTL_LEASE_TTL_MS) as i64;
+        let lease_started = Instant::now();
+        postgres::upsert_execctl_task_lease(
+            db,
+            &postgres::ExecCtlTaskLeaseInsert {
+                project_id: project.project_id,
+                namespace_id: namespace.namespace_id,
+                agent_scope: &agent_scope,
+                owner_session_id: Some(session_id.as_str()),
+                owner_thread_id: thread_id.as_deref(),
+                source_snapshot_id,
+                source_event_id: source_event_id.as_str(),
+                source_kind: "continuity_handoff",
+                lease_state: "active",
+                headline,
+                next_step: &next_step,
+                local_path: Some(local_path),
+                acquired_at_epoch_ms: recorded_at_epoch_ms as i64,
+                heartbeat_at_epoch_ms: recorded_at_epoch_ms as i64,
+                expires_at_epoch_ms: lease_expires_at_epoch_ms,
+            },
+        )
+        .await?;
+        continuity_profile_log(
+            "record_handoff.semantic_replay_upsert_lease",
+            lease_started.elapsed().as_millis(),
+            &format!("project={} namespace={}", project.code, namespace.code),
+        );
+        if refresh_restore_snapshot_after_write {
+            let refresh_started = Instant::now();
+            if let (Some(previous_restore_value), Some(restore_node), Some(source_snapshot_id)) = (
+                previous_restore.as_ref(),
+                previous_restore
+                    .as_ref()
+                    .and_then(|value| value.get("working_state_restore")),
+                source_snapshot_id,
+            ) {
+                let authoritative_event = semantic_handoff_replay_authoritative_event(
+                    restore_node,
+                    source_event_id.as_str(),
+                    local_path,
+                    recorded_at_epoch_ms,
                 );
+                let _ = force_refresh_restore_snapshot_from_previous_handoff(
+                    db,
+                    project,
+                    namespace,
+                    previous_restore_value,
+                    &authoritative_event,
+                    Some(source_snapshot_id),
+                    None,
+                )
+                .await?;
+            } else {
+                let _ = force_refresh_restore_snapshot(db, project, namespace).await?;
             }
             continuity_profile_log(
-                "record_handoff.total",
-                total_started.elapsed().as_millis(),
-                &format!(
-                    "project={} namespace={} semantic_replay_noop=true",
-                    project.code, namespace.code
-                ),
+                "record_handoff.semantic_replay_refresh_restore_snapshot",
+                refresh_started.elapsed().as_millis(),
+                &format!("project={} namespace={}", project.code, namespace.code),
             );
-            return Ok(source_event_id);
         }
+        continuity_profile_log(
+            "record_handoff.total",
+            total_started.elapsed().as_millis(),
+            &format!(
+                "project={} namespace={} semantic_replay_noop=true",
+                project.code, namespace.code
+            ),
+        );
+        return Ok(source_event_id);
     }
     let event_id = Uuid::new_v4().to_string();
     let active_files = extract_paths_from_text(details);
@@ -1977,13 +1975,14 @@ pub async fn record_context_pack_event(
     )
     .await?;
     postgres::insert_observability_snapshot(db, WORKING_STATE_EVENT_KIND, &payload).await?;
-    if traffic_class == "live" && !project.repo_root.is_empty() {
-        if let Ok(recorded_at_epoch_ms) = i64::try_from(recorded_at_epoch_ms) {
-            let _ = token_budget::bump_dashboard_live_turn_retrieval_invalidation(
-                Path::new(&project.repo_root),
-                recorded_at_epoch_ms,
-            );
-        }
+    if traffic_class == "live"
+        && !project.repo_root.is_empty()
+        && let Ok(recorded_at_epoch_ms) = i64::try_from(recorded_at_epoch_ms)
+    {
+        let _ = token_budget::bump_dashboard_live_turn_retrieval_invalidation(
+            Path::new(&project.repo_root),
+            recorded_at_epoch_ms,
+        );
     }
     Ok(refresh_restore_snapshot_after_context_pack_write(
         db,
@@ -2943,21 +2942,6 @@ fn same_scope_competing_handoff_active_headline(
     Some(previous_headline.to_string())
 }
 
-pub(crate) fn handoff_promote_active_workline_effective(
-    previous_restore: Option<&Value>,
-    new_headline: &str,
-    new_next_step: &str,
-    requested_promote_active_workline: bool,
-) -> bool {
-    requested_promote_active_workline
-        && same_scope_competing_handoff_active_headline(
-            previous_restore,
-            new_headline,
-            new_next_step,
-        )
-        .is_some()
-}
-
 fn handoff_promotion_contract(details: &str) -> Option<String> {
     details.lines().find_map(|line| {
         let trimmed = line.trim();
@@ -3387,6 +3371,63 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
     let pending_return_summary = summarize_pending_return_queue(&pending_return_queue);
     let required_task_set = extract_required_task_set_from_event(authoritative_event);
     let required_task_set_summary = summarize_required_task_set(&required_task_set);
+    let prior_authoritative_event_id = restore["state_lineage"]["authoritative_event_id"]
+        .as_str()
+        .unwrap_or_default();
+    let refreshed_authoritative_event_id = authoritative_event["event_id"]
+        .as_str()
+        .unwrap_or_default();
+    let same_authoritative_event = !prior_authoritative_event_id.is_empty()
+        && prior_authoritative_event_id == refreshed_authoritative_event_id;
+    let (required_task_refs, required_task_refs_integrity) = if same_authoritative_event {
+        (
+            restore
+                .get("required_task_refs")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            restore
+                .get("required_task_refs_integrity")
+                .cloned()
+                .unwrap_or_else(|| {
+                    required_task_refs_result(
+                        "blocked",
+                        "required_task_refs_missing_from_previous_restore",
+                        Vec::new(),
+                        json!({"authoritative_event_id": refreshed_authoritative_event_id}),
+                    )
+                }),
+        )
+    } else if required_task_set.is_empty()
+        && pending_return_queue.as_array().is_some_and(|items| !items.is_empty())
+    {
+        (
+            json!([]),
+            required_task_refs_result(
+                "blocked",
+                "required_task_refs_not_recomputed_for_new_authoritative_event",
+                Vec::new(),
+                json!({
+                    "previous_authoritative_event_id": prior_authoritative_event_id,
+                    "refreshed_authoritative_event_id": refreshed_authoritative_event_id,
+                }),
+            ),
+        )
+    } else {
+        (
+            json!([]),
+            required_task_refs_result(
+                "not_required",
+                "explicit_required_task_set_or_no_pending_return_queue",
+                Vec::new(),
+                json!({"authoritative_event_id": refreshed_authoritative_event_id}),
+            ),
+        )
+    };
+    restore.insert("required_task_refs".to_string(), required_task_refs.clone());
+    restore.insert(
+        "required_task_refs_integrity".to_string(),
+        required_task_refs_integrity.clone(),
+    );
 
     let mut active_files = Vec::new();
     if let Some(supporting_event) = supporting_event {
@@ -3626,11 +3667,14 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
     );
     let project_task_ledger_summary = summarize_project_task_ledger(&project_task_ledger);
     let client_budget_guard = default_client_budget_guard();
-    let execctl_resume_contract = build_execctl_resume_contract(
+    let mut execctl_resume_contract = build_execctl_resume_contract(
         &project_task_tree,
         &pending_return_queue,
         &required_task_set,
     );
+    execctl_resume_contract["required_task_refs"] = required_task_refs.clone();
+    execctl_resume_contract["required_task_refs_integrity"] =
+        required_task_refs_integrity.clone();
     let execctl_resume_contract_summary =
         summarize_execctl_resume_contract(&execctl_resume_contract);
     let startup_next_action = build_startup_next_action(
@@ -4136,7 +4180,7 @@ async fn maintain_same_thread_execctl_active_lease_for_guard_unlocked(
         db,
         project.project_id,
         namespace.namespace_id,
-        &agent_scope,
+        agent_scope,
         now_epoch_ms as i64,
     )
     .await?;
@@ -4172,7 +4216,7 @@ async fn maintain_same_thread_execctl_active_lease_for_guard_unlocked(
         db,
         &project.code,
         &namespace.code,
-        &agent_scope,
+        agent_scope,
         now_epoch_ms,
     )
     .await?;
@@ -4182,7 +4226,7 @@ async fn maintain_same_thread_execctl_active_lease_for_guard_unlocked(
         &postgres::ExecCtlTaskLeaseInsert {
             project_id: project.project_id,
             namespace_id: namespace.namespace_id,
-            agent_scope: &agent_scope,
+            agent_scope,
             owner_session_id: Some(session_id.as_str()),
             owner_thread_id: current_thread_id.as_deref(),
             source_snapshot_id: None,
@@ -4198,7 +4242,7 @@ async fn maintain_same_thread_execctl_active_lease_for_guard_unlocked(
         },
     )
     .await?;
-    let _ = force_refresh_restore_snapshot(db, &project, &namespace).await?;
+    let _ = force_refresh_restore_snapshot(db, project, namespace).await?;
     Ok(())
 }
 
@@ -4531,6 +4575,15 @@ fn compose_restore_bundle(
         &current_goal,
         &next_step,
     );
+    let required_task_refs_integrity = derive_required_task_refs_from_pending_queue(
+        authoritative_event,
+        &pending_return_queue,
+        &required_task_set,
+        events,
+        project["code"].as_str().unwrap_or_default(),
+        namespace["code"].as_str().unwrap_or_default(),
+    );
+    let required_task_refs = required_task_refs_integrity["refs"].clone();
     let client_budget_target_percent = events
         .iter()
         .find_map(|snapshot| {
@@ -4581,11 +4634,14 @@ fn compose_restore_bundle(
         &pending_return_queue,
     );
     let project_task_ledger_summary = summarize_project_task_ledger(&project_task_ledger);
-    let execctl_resume_contract = build_execctl_resume_contract(
+    let mut execctl_resume_contract = build_execctl_resume_contract(
         &project_task_tree,
         &pending_return_queue,
         &required_task_set,
     );
+    execctl_resume_contract["required_task_refs"] = required_task_refs.clone();
+    execctl_resume_contract["required_task_refs_integrity"] =
+        required_task_refs_integrity.clone();
     let execctl_resume_state = task_graph_resume_state_from_contract(&execctl_resume_contract);
     let execctl_resume_contract_summary =
         summarize_execctl_resume_contract(&execctl_resume_contract);
@@ -4621,6 +4677,8 @@ fn compose_restore_bundle(
             "materialized_notes": materialized_notes,
             "required_task_set": required_task_set,
             "required_task_set_summary": required_task_set_summary,
+            "required_task_refs": required_task_refs,
+            "required_task_refs_integrity": required_task_refs_integrity,
             "active_files": active_files,
             "visible_projects": visible_projects,
             "recent_queries": recent_queries,
@@ -5314,6 +5372,7 @@ async fn resolve_session_id(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn current_agent_scope_for(project_code: &str, namespace_code: &str) -> String {
     current_agent_scope_for_result(project_code, namespace_code)
         .unwrap_or_else(|_| format!("{project_code}::{namespace_code}::default"))
@@ -5343,11 +5402,26 @@ pub(crate) fn current_agent_scope_for_result(
             }
         }
     }
-    Ok(selected
-        .map(|(_, value)| value)
-        .unwrap_or_else(|| format!("{project_code}::{namespace_code}::default")))
+    if let Some((_, value)) = selected {
+        return Ok(value);
+    }
+    if let Some(&key) = ENV_AGENT_SCOPE_KEYS.last() {
+        if let Ok(value) = env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    Ok(format!("{project_code}::{namespace_code}::default"))
 }
 
+const ENV_AGENT_SCOPE_KEYS: &[&str] = &[
+    "AMAI_AGENT_SCOPE",
+    "CODEX_AGENT_SCOPE",
+    "AMAI_CLIENT_SCOPE",
+    "AMAI_AGENT_CODE",
+];
 const AGENT_SCOPE_ALIAS_ENV_KEYS: &[&str] =
     &["AMAI_AGENT_SCOPE", "CODEX_AGENT_SCOPE", "AMAI_CLIENT_SCOPE"];
 
@@ -5774,12 +5848,12 @@ fn extract_pending_return_queue(
         if item["queued_at_epoch_ms"].is_null() {
             item["queued_at_epoch_ms"] = json!(fallback_epoch_ms);
         }
-        if item["task_id"].is_null() {
-            if let Some(task_id) = task_id_for_authoritative_event(
+        if item["task_id"].is_null()
+            && let Some(task_id) = task_id_for_authoritative_event(
                 item["authoritative_event_id"].as_str().unwrap_or_default(),
-            ) {
-                item["task_id"] = json!(task_id);
-            }
+            )
+        {
+            item["task_id"] = json!(task_id);
         }
         if item["resume_state"].is_null() {
             item["resume_state"] = json!("pending_return");
@@ -5790,6 +5864,292 @@ fn extract_pending_return_queue(
     }
     queue.truncate(MAX_PENDING_RETURN_QUEUE);
     Value::Array(queue)
+}
+
+fn required_task_refs_result(status: &str, reason: &str, refs: Vec<Value>, source: Value) -> Value {
+    json!({
+        "version": "required-task-refs-v1",
+        "status": status,
+        "reason": reason,
+        "count": refs.len(),
+        "source": source,
+        "refs": refs,
+        "graph_validation": {
+            "status": "not_checked",
+            "reason": "task_graph_projection_not_run",
+            "truth_claim": false,
+        },
+        "truth_claim": status == "resolved",
+    })
+}
+
+fn set_required_task_refs_graph_validation(
+    restore: &mut serde_json::Map<String, Value>,
+    status: &str,
+    reason: &str,
+) {
+    let mut integrity = restore
+        .get("required_task_refs_integrity")
+        .cloned()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| {
+            required_task_refs_result(
+                "blocked",
+                "required_task_refs_integrity_missing",
+                Vec::new(),
+                Value::Null,
+            )
+        });
+    integrity["graph_validation"] = json!({
+        "status": status,
+        "reason": reason,
+        "validated_required_task_refs_count": restore["required_task_refs"]
+            .as_array()
+            .map_or(0, Vec::len),
+        "source_truth_tables": ["ami.task_nodes", "ami.task_events"],
+        "truth_claim": false,
+    });
+    restore.insert("required_task_refs_integrity".to_string(), integrity.clone());
+    if let Some(contract) = restore
+        .get_mut("execctl_resume_contract")
+        .and_then(Value::as_object_mut)
+    {
+        contract.insert("required_task_refs_integrity".to_string(), integrity);
+    }
+}
+
+fn derive_required_task_refs_from_pending_queue(
+    authoritative_event: &Value,
+    pending_return_queue: &Value,
+    explicit_required_task_set: &[String],
+    events: &[ObservabilitySnapshotRecord],
+    project_code: &str,
+    namespace_code: &str,
+) -> Value {
+    let Some(queue) = pending_return_queue.as_array().filter(|items| !items.is_empty()) else {
+        return required_task_refs_result(
+            "not_required",
+            "pending_return_queue_empty",
+            Vec::new(),
+            Value::Null,
+        );
+    };
+
+    let parent_ref = &queue[0];
+    let parent_task_id = parent_ref["task_id"]
+        .as_str()
+        .and_then(normalize_resolved_task_id);
+    let parent_event_id = parent_ref["authoritative_event_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(parent_task_id) = parent_task_id else {
+        return required_task_refs_result(
+            "blocked",
+            "required_return_parent_task_id_missing_or_invalid",
+            Vec::new(),
+            json!({"queue_head": parent_ref}),
+        );
+    };
+    let Some(parent_event_id) = parent_event_id else {
+        return required_task_refs_result(
+            "blocked",
+            "required_return_parent_event_id_missing",
+            Vec::new(),
+            json!({"parent_task_id": parent_task_id, "queue_head": parent_ref}),
+        );
+    };
+    if parent_task_id != format!("task::{parent_event_id}") {
+        return required_task_refs_result(
+            "blocked",
+            "required_return_parent_task_event_identity_mismatch",
+            Vec::new(),
+            json!({
+                "parent_task_id": parent_task_id,
+                "parent_event_id": parent_event_id,
+                "queue_head": parent_ref,
+            }),
+        );
+    }
+
+    let linked_parent_events = events
+        .iter()
+        .map(|snapshot| &snapshot.payload["working_state_event"])
+        .filter(|event| event["event_id"].as_str() == Some(parent_event_id))
+        .collect::<Vec<_>>();
+    if linked_parent_events.len() != 1 {
+        return required_task_refs_result(
+            "blocked",
+            if linked_parent_events.is_empty() {
+                "required_return_parent_authoritative_event_missing"
+            } else {
+                "required_return_parent_authoritative_event_ambiguous"
+            },
+            Vec::new(),
+            json!({
+                "parent_task_id": parent_task_id,
+                "parent_event_id": parent_event_id,
+                "matches": linked_parent_events.len(),
+            }),
+        );
+    }
+
+    let parent_event = linked_parent_events[0];
+    let parent_event_kind = parent_event["event_kind"].as_str().unwrap_or_default();
+    let current_scope = authoritative_event["agent_scope"].as_str().unwrap_or_default();
+    let parent_scope = parent_event["agent_scope"].as_str().unwrap_or_default();
+    let parent_headline = parent_event["headline"].as_str().unwrap_or_default().trim();
+    let queued_headline = parent_ref["headline"].as_str().unwrap_or_default().trim();
+    let parent_next_step = normalize_next_step_hint(
+        parent_event["next_step_hint"].as_str().unwrap_or_default(),
+    );
+    let queued_next_step =
+        normalize_next_step_hint(parent_ref["next_step"].as_str().unwrap_or_default());
+    if parent_event_kind != "continuity_handoff"
+        || parent_ref["authoritative_event_kind"].as_str() != Some(parent_event_kind)
+        || parent_event["project"]["code"].as_str() != Some(project_code)
+        || parent_event["namespace"]["code"].as_str() != Some(namespace_code)
+        || current_scope.is_empty()
+        || parent_scope != current_scope
+        || parent_headline.is_empty()
+        || parent_headline != queued_headline
+        || parent_next_step.is_empty()
+        || parent_next_step != queued_next_step
+    {
+        return required_task_refs_result(
+            "blocked",
+            "required_return_parent_event_identity_or_payload_mismatch",
+            Vec::new(),
+            json!({
+                "parent_task_id": parent_task_id,
+                "parent_event_id": parent_event_id,
+                "expected_project": project_code,
+                "observed_project": parent_event["project"]["code"],
+                "expected_namespace": namespace_code,
+                "observed_namespace": parent_event["namespace"]["code"],
+                "expected_scope": current_scope,
+                "observed_scope": parent_scope,
+                "expected_headline": queued_headline,
+                "observed_headline": parent_headline,
+            }),
+        );
+    }
+
+    let Some(child_items) = parent_event["pending_return_queue"].as_array() else {
+        if !explicit_required_task_set.is_empty() {
+            return required_task_refs_result(
+                "not_required",
+                "linked_parent_has_no_structured_child_queue_but_explicit_task_set_exists",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id}),
+            );
+        }
+        return required_task_refs_result(
+            "blocked",
+            "required_return_parent_child_queue_missing",
+            Vec::new(),
+            json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id}),
+        );
+    };
+    if child_items.is_empty() {
+        if !explicit_required_task_set.is_empty() {
+            return required_task_refs_result(
+                "not_required",
+                "linked_parent_child_queue_empty_but_explicit_task_set_exists",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id}),
+            );
+        }
+        return required_task_refs_result(
+            "blocked",
+            "required_return_parent_child_queue_empty",
+            Vec::new(),
+            json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id}),
+        );
+    }
+
+    let mut refs = Vec::with_capacity(child_items.len());
+    let mut seen_task_ids = BTreeSet::new();
+    let mut seen_event_ids = BTreeSet::new();
+    for (index, item) in child_items.iter().enumerate() {
+        let task_id = item["task_id"]
+            .as_str()
+            .and_then(normalize_resolved_task_id);
+        let event_id = item["authoritative_event_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(task_id) = task_id else {
+            return required_task_refs_result(
+                "blocked",
+                "required_task_child_id_missing_or_invalid",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id, "queue_index": index}),
+            );
+        };
+        let Some(event_id) = event_id else {
+            return required_task_refs_result(
+                "blocked",
+                "required_task_child_authoritative_event_id_missing",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id, "child_task_id": task_id, "queue_index": index}),
+            );
+        };
+        if task_id != format!("task::{event_id}") {
+            return required_task_refs_result(
+                "blocked",
+                "required_task_child_task_event_identity_mismatch",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id, "child_task_id": task_id, "child_event_id": event_id, "queue_index": index}),
+            );
+        }
+        let headline = item["headline"].as_str().unwrap_or_default().trim();
+        let next_step = item["next_step"].as_str().unwrap_or_default().trim();
+        if !is_meaningful_pending_return_headline(headline) || next_step.is_empty() {
+            return required_task_refs_result(
+                "blocked",
+                "required_task_child_payload_incomplete",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id, "child_task_id": task_id, "child_event_id": event_id, "queue_index": index}),
+            );
+        }
+        if !seen_task_ids.insert(task_id.clone()) || !seen_event_ids.insert(event_id.to_string()) {
+            return required_task_refs_result(
+                "blocked",
+                "required_task_child_identity_duplicate",
+                Vec::new(),
+                json!({"parent_task_id": parent_task_id, "parent_event_id": parent_event_id, "child_task_id": task_id, "child_event_id": event_id, "queue_index": index}),
+            );
+        }
+        refs.push(json!({
+            "task_id": task_id,
+            "authoritative_event_id": event_id,
+            "headline": headline,
+            "next_step": next_step,
+            "sequence": index + 1,
+            "queued_at_epoch_ms": item["queued_at_epoch_ms"],
+            "resume_state": item["resume_state"].as_str().unwrap_or("pending_return"),
+            "queued_reason": item["queued_reason"].as_str().unwrap_or("interrupted_by_new_handoff"),
+            "source_parent_task_id": parent_task_id,
+            "source_parent_event_id": parent_event_id,
+            "source_parent_kind": parent_event_kind,
+            "source_kind": "linked_authoritative_handoff_pending_return_queue",
+            "truth_claim": false,
+        }));
+    }
+
+    required_task_refs_result(
+        "resolved",
+        "exact_linked_parent_handoff_pending_return_queue",
+        refs,
+        json!({
+            "parent_task_id": parent_task_id,
+            "parent_event_id": parent_event_id,
+            "parent_headline": parent_headline,
+            "parent_next_step": parent_next_step,
+            "parent_scope": parent_scope,
+        }),
+    )
 }
 
 fn prepend_pending_return_item(queue: &mut Vec<Value>, candidate: Value) {
@@ -6416,6 +6776,7 @@ fn task_graph_projection_bounds_json() -> Value {
         "max_paused_preview": MAX_TASK_GRAPH_RESTORE_PAUSED_PREVIEW,
         "max_recently_closed_preview": MAX_TASK_GRAPH_RESTORE_RECENTLY_CLOSED_PREVIEW,
         "max_archive_preview": MAX_TASK_GRAPH_RESTORE_ARCHIVE_PREVIEW,
+        "max_task_node_edge_preview": postgres::MAX_TASK_NODE_EDGE_PREVIEW,
     })
 }
 
@@ -6560,6 +6921,288 @@ fn task_graph_projection_active_node_event_id(projected_tree: &Value) -> Option<
         })
 }
 
+fn task_graph_projection_root_node(
+    root_task_id: &str,
+    project: &ProjectRecord,
+    namespace: &NamespaceRecord,
+) -> Value {
+    json!({
+        "task_id": root_task_id,
+        "node_type": "projection_root",
+        "task_role": "projection_root",
+        "task_state": "projection",
+        "execution_state": "summary",
+        "lifecycle_state": "hot",
+        "resume_state": "projection_only",
+        "headline": "Restore projection root",
+        "summary": "Synthetic container for this bounded restore projection; not a persisted task or source of truth.",
+        "parent_task_id": Value::Null,
+        "project_code": project.code,
+        "namespace_code": namespace.code,
+        "projection_source": "synthetic_projection_root",
+        "projection_only": true,
+        "truth_claim": false,
+    })
+}
+
+fn attach_task_evidence_refs_to_restore_projection(
+    tree: &mut Value,
+    evidence_edges: &[postgres::TaskEvidenceEdgeRecord],
+) {
+    let mut total_current = 0usize;
+    let mut total_stale = 0usize;
+    let mut total_excluded = 0usize;
+    let mut total_eligible = 0usize;
+    let total_truncated = evidence_edges.len() >= MAX_TASK_GRAPH_EVIDENCE_EDGE_PREVIEW as usize;
+
+    if let Some(nodes) = tree.get_mut("nodes").and_then(Value::as_array_mut) {
+        for node in nodes {
+            let Some(task_id) = node
+                .get("sql_task_node_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            let related = evidence_edges
+                .iter()
+                .filter(|edge| edge.task_node_id.to_string() == task_id)
+                .collect::<Vec<_>>();
+            let current_refs = related
+                .iter()
+                .filter(|edge| {
+                    edge.freshness_state == "current"
+                        && !matches!(
+                            edge.edge_state.as_str(),
+                            "inactive" | "superseded" | "archived" | "quarantined"
+                        )
+                        && !matches!(edge.trust_state.as_str(), "disputed" | "quarantined")
+                })
+                .map(|edge| {
+                    let eligible = edge.edge_state == "active" && edge.trust_state == "verified";
+                    if eligible {
+                        total_eligible += 1;
+                    }
+                    total_current += 1;
+                    json!({
+                        "task_evidence_edge_id": edge.task_evidence_edge_id,
+                        "evidence_node_id": edge.evidence_node_id,
+                        "entity_kind": edge.entity_kind,
+                        "entity_id": edge.entity_id,
+                        "entity_revision": edge.expected_entity_revision,
+                        "current_entity_revision": edge.current_entity_revision,
+                        "freshness_state": edge.freshness_state,
+                        "relation_kind": edge.relation_kind,
+                        "edge_state": edge.edge_state,
+                        "trust_state": edge.trust_state,
+                        "source_kind": edge.source_kind,
+                        "source_event_id": edge.source_event_id,
+                        "source_event_ids": edge.source_event_ids,
+                        "artifact_refs": edge.artifact_refs,
+                        "message_refs": edge.message_refs,
+                        "evidence_span": edge.evidence_span,
+                        "evidence": edge.evidence,
+                        "derivation_kind": edge.derivation_kind,
+                        "schema_version": edge.schema_version,
+                        "recorded_at_epoch_ms": edge.recorded_at_epoch_ms,
+                        "usable_for_restore": true,
+                        "eligible_for_authoritative_use": eligible,
+                        "truth_claim": false,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let excluded_refs = related
+                .iter()
+                .filter(|edge| {
+                    edge.freshness_state == "current"
+                        && (matches!(
+                            edge.edge_state.as_str(),
+                            "inactive" | "superseded" | "archived" | "quarantined"
+                        ) || matches!(edge.trust_state.as_str(), "disputed" | "quarantined"))
+                })
+                .map(|edge| {
+                    total_excluded += 1;
+                    json!({
+                        "task_evidence_edge_id": edge.task_evidence_edge_id,
+                        "evidence_node_id": edge.evidence_node_id,
+                        "entity_kind": edge.entity_kind,
+                        "entity_id": edge.entity_id,
+                        "freshness_state": edge.freshness_state,
+                        "edge_state": edge.edge_state,
+                        "trust_state": edge.trust_state,
+                        "usable_for_restore": false,
+                        "truth_claim": false,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let stale_refs = related
+                .iter()
+                .filter(|edge| edge.freshness_state != "current")
+                .map(|edge| {
+                    total_stale += 1;
+                    json!({
+                        "task_evidence_edge_id": edge.task_evidence_edge_id,
+                        "evidence_node_id": edge.evidence_node_id,
+                        "entity_kind": edge.entity_kind,
+                        "entity_id": edge.entity_id,
+                        "expected_entity_revision": edge.expected_entity_revision,
+                        "current_entity_revision": edge.current_entity_revision,
+                        "freshness_state": edge.freshness_state,
+                        "relation_kind": edge.relation_kind,
+                        "edge_state": edge.edge_state,
+                        "trust_state": edge.trust_state,
+                        "usable_for_restore": false,
+                        "truth_claim": false,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let current_count = current_refs.len();
+            let stale_count = stale_refs.len();
+            let excluded_count = excluded_refs.len();
+            node["evidence_refs"] = json!(current_refs);
+            node["stale_evidence_refs"] = json!(stale_refs);
+            node["excluded_evidence_refs"] = json!(excluded_refs);
+            node["evidence_summary"] = json!({
+                "current_count": current_count,
+                "stale_count": stale_count,
+                "excluded_count": excluded_count,
+                "eligible_for_authoritative_use_count": current_refs.iter()
+                    .filter(|edge| edge["eligible_for_authoritative_use"] == true)
+                    .count(),
+                "automatic_materialization": true,
+                "truth_claim": false,
+            });
+        }
+    }
+
+    if let Some(object) = tree.as_object_mut() {
+        object.insert(
+            "evidence_graph".to_string(),
+            json!({
+                "source_truth_tables": [
+                    "ami.evidence_nodes",
+                    "ami.task_evidence_edges",
+                    "ami.task_evidence_edge_events"
+                ],
+                "current_refs_count": total_current,
+                "stale_refs_count": total_stale,
+                "excluded_refs_count": total_excluded,
+                "eligible_for_authoritative_use_count": total_eligible,
+                "edge_preview_limit": MAX_TASK_GRAPH_EVIDENCE_EDGE_PREVIEW,
+                "preview_truncated": total_truncated,
+                "automatic_materialization": true,
+                "truth_claim": false,
+            }),
+        );
+    }
+}
+
+fn task_graph_projection_edges(
+    root_task_id: &str,
+    nodes: &[Value],
+    persisted_edges: &[postgres::TaskNodeEdgeRecord],
+) -> Vec<Value> {
+    let visible_ids = nodes
+        .iter()
+        .filter_map(|node| node["task_id"].as_str())
+        .collect::<BTreeSet<_>>();
+    let mut edges = nodes
+        .iter()
+        .filter_map(|node| {
+            let task_id = node["task_id"].as_str()?;
+            if task_id == root_task_id {
+                return None;
+            }
+            let parent_task_id = node["parent_task_id"].as_str();
+            if let Some(parent_task_id) = parent_task_id
+                && parent_task_id != root_task_id
+                && visible_ids.contains(parent_task_id)
+            {
+                let pending_return_projection = node["projection_source"].as_str()
+                    == Some("ami.task_nodes.status_payload.pending_return_queue");
+                return Some(json!({
+                    "from_task_id": parent_task_id,
+                    "to_task_id": task_id,
+                    "relation": if pending_return_projection { "pending_return" } else { "parent_of" },
+                    "edge_source": if pending_return_projection {
+                        "ami.task_nodes.status_payload.pending_return_queue"
+                    } else {
+                        "ami.task_nodes.parent_task_node_id"
+                    },
+                    "projection_only": pending_return_projection,
+                    "truth_claim": false,
+                }));
+            }
+            Some(json!({
+                "from_task_id": root_task_id,
+                "to_task_id": task_id,
+                "relation": if node["task_role"].as_str() == Some("archive_candidate") {
+                    "tracks_archive_candidate"
+                } else {
+                    "tracks_restore_projection"
+                },
+                "edge_source": "synthetic_projection_anchor",
+                "projection_only": true,
+                "omitted_parent_task_id": node["parent_task_id"].clone(),
+                "truth_claim": false,
+            }))
+        })
+        .collect::<Vec<_>>();
+    let mut edge_keys = edges
+        .iter()
+        .filter_map(|edge| {
+            Some((
+                edge["from_task_id"].as_str()?.to_string(),
+                edge["to_task_id"].as_str()?.to_string(),
+                edge["relation"].as_str()?.to_string(),
+            ))
+        })
+        .collect::<BTreeSet<_>>();
+    for edge in persisted_edges {
+        let from_task_id = edge.source_task_node_id.to_string();
+        let to_task_id = edge.target_task_node_id.to_string();
+        if !visible_ids.contains(from_task_id.as_str())
+            || !visible_ids.contains(to_task_id.as_str())
+        {
+            continue;
+        }
+        let key = (
+            from_task_id.clone(),
+            to_task_id.clone(),
+            edge.edge_kind.clone(),
+        );
+        if !edge_keys.insert(key) {
+            continue;
+        }
+        edges.push(json!({
+            "from_task_id": from_task_id,
+            "to_task_id": to_task_id,
+            "relation": edge.edge_kind,
+            "edge_source": "ami.task_node_edges",
+            "edge_id": edge.task_node_edge_id,
+            "edge_state": edge.edge_state,
+            "trust_state": edge.trust_state,
+            "validity_basis": edge.validity_basis,
+            "score": edge.score,
+            "evidence": edge.evidence,
+            "source_kind": edge.source_kind,
+            "source_event_ids": edge.source_event_ids,
+            "artifact_refs": edge.artifact_refs,
+            "message_refs": edge.message_refs,
+            "evidence_span": edge.evidence_span,
+            "derivation_kind": edge.derivation_kind,
+            "schema_version": edge.schema_version,
+            "recorded_at_epoch_ms": edge.recorded_at_epoch_ms,
+            "valid_from_epoch_ms": edge.valid_from_epoch_ms,
+            "valid_to_epoch_ms": edge.valid_to_epoch_ms,
+            "projection_only": false,
+            "eligible_for_authoritative_traversal": edge.edge_state == "active" && edge.trust_state == "verified",
+            "truth_claim": false,
+        }));
+    }
+    edges
+}
+
 fn task_graph_projection_pending_queue_node_json(
     item: &Value,
     index: usize,
@@ -6574,6 +7217,7 @@ fn task_graph_projection_pending_queue_node_json(
             .map(|value| format!("task::{value}"))
             .unwrap_or_else(|| format!("{parent_task_id}::pending-return-{}", index + 1)),
         "parent_task_id": parent_task_id,
+        "projection_source": "ami.task_nodes.status_payload.pending_return_queue",
         "task_role": "pending_return",
         "sql_task_role": Value::Null,
         "task_state": "suspended",
@@ -6712,6 +7356,9 @@ fn task_graph_projection_blocking_reason(
     records: &[postgres::TaskGraphRestoreProjectionNodeRecord],
     counts: &Value,
 ) -> Option<String> {
+    if let Some(reason) = task_graph_required_task_refs_blocking_reason(restore, records) {
+        return Some(reason);
+    }
     if records.is_empty() {
         return Some("no_sql_task_nodes".to_string());
     }
@@ -6744,6 +7391,102 @@ fn task_graph_projection_blocking_reason(
     }
     if task_graph_projection_sql_nodes_total(records, counts) > records.len() as u64 {
         return Some("projection_preview_limited".to_string());
+    }
+    None
+}
+
+fn task_graph_required_task_refs_blocking_reason(
+    restore: &Value,
+    records: &[postgres::TaskGraphRestoreProjectionNodeRecord],
+) -> Option<String> {
+    let refs_integrity = &restore["required_task_refs_integrity"];
+    if refs_integrity["status"].as_str() == Some("blocked") {
+        let detail = refs_integrity["reason"].as_str().unwrap_or("unknown");
+        return Some(format!("required_task_refs_integrity_blocked:{detail}"));
+    }
+    let refs = restore["required_task_refs"].as_array().cloned().unwrap_or_default();
+    let task_set = restore["required_task_set"].as_array().cloned().unwrap_or_default();
+    let return_required = restore["execctl_resume_contract"]["resume_state"].as_str()
+        == Some("return_required")
+        || restore["required_return_task"].is_object();
+    if return_required && task_set.is_empty() && refs.is_empty() {
+        return Some("required_task_refs_missing_for_required_return".to_string());
+    }
+    if refs.is_empty() {
+        return None;
+    }
+    if refs_integrity["status"].as_str() != Some("resolved") {
+        return Some("required_task_refs_not_authoritatively_resolved".to_string());
+    }
+
+    let mut seen_task_ids = BTreeSet::new();
+    let mut seen_event_ids = BTreeSet::new();
+    let mut prior_sequence = 0u64;
+    for item in refs {
+        let task_id = item["task_id"].as_str().map(str::trim).unwrap_or_default();
+        let task_key = task_id.strip_prefix("task::").unwrap_or(task_id);
+        let event_id = item["authoritative_event_id"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        let sequence = item["sequence"].as_u64().unwrap_or(0);
+        if task_key.is_empty()
+            || event_id.is_empty()
+            || task_id != format!("task::{event_id}")
+            || sequence == 0
+            || sequence <= prior_sequence
+            || !seen_task_ids.insert(task_id.to_string())
+            || !seen_event_ids.insert(event_id.to_string())
+        {
+            return Some("required_task_refs_identity_or_order_invalid".to_string());
+        }
+        prior_sequence = sequence;
+
+        let matches = records
+            .iter()
+            .filter(|record| {
+                record.task_node.task_key.as_deref() == Some(task_key)
+                    || task_graph_record_matches_event_id(record, event_id)
+            })
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
+            return Some(format!(
+                "required_task_ref_node_missing_or_lifecycle_excluded:{task_id}"
+            ));
+        }
+        if matches.len() != 1 {
+            return Some(format!("required_task_ref_node_ambiguous:{task_id}"));
+        }
+        let record = matches[0];
+        let matches_task_key = record.task_node.task_key.as_deref() == Some(task_key);
+        let source_event_matches = record
+            .task_node
+            .source_event_ids
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|candidate| candidate.trim() == event_id);
+        if !matches_task_key && !source_event_matches {
+            return Some(format!("required_task_ref_source_event_mismatch:{task_id}"));
+        }
+        if record.event_count <= 0 {
+            return Some(format!("required_task_ref_has_no_physical_task_event:{task_id}"));
+        }
+        if !task_graph_record_is_graph_native(record) {
+            return Some(format!("required_task_ref_not_graph_native:{task_id}"));
+        }
+        if record.task_node.lifecycle_state != "hot"
+            || matches!(
+                record.task_node.execution_state.as_str(),
+                "superseded" | "succeeded" | "completed" | "cancelled" | "abandoned" | "failed"
+            )
+        {
+            return Some(format!(
+                "required_task_ref_not_executable:{}:{}:{}",
+                task_id, record.task_node.execution_state, record.task_node.lifecycle_state
+            ));
+        }
     }
     None
 }
@@ -6853,11 +7596,32 @@ fn task_graph_projection_control_invariant_report(
     })
 }
 
+#[cfg(test)]
 fn build_task_graph_restore_projection(
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
     restore: &Value,
     records: &[postgres::TaskGraphRestoreProjectionNodeRecord],
+    counts: &Value,
+    generated_at_epoch_ms: u64,
+) -> Option<(Value, Value, Value)> {
+    build_task_graph_restore_projection_with_edges(
+        project,
+        namespace,
+        restore,
+        records,
+        &[],
+        counts,
+        generated_at_epoch_ms,
+    )
+}
+
+fn build_task_graph_restore_projection_with_edges(
+    project: &ProjectRecord,
+    namespace: &NamespaceRecord,
+    restore: &Value,
+    records: &[postgres::TaskGraphRestoreProjectionNodeRecord],
+    persisted_edges: &[postgres::TaskNodeEdgeRecord],
     counts: &Value,
     generated_at_epoch_ms: u64,
 ) -> Option<(Value, Value, Value)> {
@@ -6886,7 +7650,11 @@ fn build_task_graph_restore_projection(
         .unwrap_or(root_task_id.as_str())
         .to_string();
     let mut seen = BTreeSet::new();
-    let mut nodes = vec![active_node.clone()];
+    seen.insert(root_task_id.clone());
+    let mut nodes = vec![
+        task_graph_projection_root_node(&root_task_id, project, namespace),
+        active_node.clone(),
+    ];
     let mut open_nodes = Vec::new();
     let mut paused_nodes = Vec::new();
     let mut recently_closed_nodes = Vec::new();
@@ -6982,22 +7750,21 @@ fn build_task_graph_restore_projection(
     nodes.extend(paused_nodes.iter().cloned());
     nodes.extend(recently_closed_nodes.iter().cloned());
     nodes.extend(archive_nodes.iter().cloned());
-    let edges = nodes
+    let edges = task_graph_projection_edges(&root_task_id, &nodes, persisted_edges);
+    let sql_edges_total = counts["sql_edges_total"].as_u64().unwrap_or_default();
+    let edge_preview_limited = sql_edges_total > persisted_edges.len() as u64;
+    let persisted_task_node_edges_preview_count = edges
         .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            json!({
-                "from_task_id": root_task_id,
-                "to_task_id": node["task_id"],
-                "relation": if node["task_role"].as_str() == Some("archive_candidate") {
-                    "tracks_archive_candidate"
-                } else {
-                    "tracks_restore_projection"
-                },
-                "priority_rank": index,
-            })
-        })
-        .collect::<Vec<_>>();
+        .filter(|edge| edge["edge_source"].as_str() == Some("ami.task_node_edges"))
+        .count() as u64;
+    let sql_parent_edges_preview_count = edges
+        .iter()
+        .filter(|edge| edge["edge_source"].as_str() == Some("ami.task_nodes.parent_task_node_id"))
+        .count() as u64;
+    let projection_only_edges_count = edges
+        .iter()
+        .filter(|edge| edge["projection_only"].as_bool() == Some(true))
+        .count() as u64;
 
     let open_siblings_count = counts["hot_open_sql_nodes_count"]
         .as_i64()
@@ -7042,7 +7809,7 @@ fn build_task_graph_restore_projection(
         "status": "valid",
         "validation_state": "valid",
         "projection_source": "graph_first_sql_validated",
-        "source_truth_tables": ["ami.task_nodes", "ami.task_events"],
+        "source_truth_tables": ["ami.task_nodes", "ami.task_events", "ami.task_node_edges"],
         "truth_claim": false,
         "generated_at_epoch_ms": generated_at_epoch_ms,
         "bounds": task_graph_projection_bounds_json(),
@@ -7050,6 +7817,8 @@ fn build_task_graph_restore_projection(
         "active_sql_task_node_id": active_record.task_node.task_node_id.to_string(),
         "sql_nodes_total": sql_nodes_total,
         "sql_events_total": sql_events_total,
+        "sql_edges_total": sql_edges_total,
+        "all_sql_edges_total": counts["all_sql_edges_total"].clone(),
         "all_sql_nodes_total": counts["all_sql_nodes_total"].clone(),
         "all_sql_events_total": counts["all_sql_events_total"].clone(),
         "projection_excluded_sql_nodes_count": counts["projection_excluded_sql_nodes_count"].clone(),
@@ -7067,6 +7836,7 @@ fn build_task_graph_restore_projection(
         "warnings": {
             "legacy_hot_historical_sql_nodes_count": counts["hot_historical_sql_nodes_count"].clone(),
             "projection_preview_limited": projection_preview_limited,
+            "edge_preview_limited": edge_preview_limited,
             "open_preview_limited": open_preview_limited,
             "paused_preview_limited": paused_preview_limited,
             "recently_closed_preview_limited": recently_closed_preview_limited,
@@ -7077,10 +7847,11 @@ fn build_task_graph_restore_projection(
         "tree_version": PROJECT_TASK_TREE_VERSION,
         "projection_kind": TASK_GRAPH_STARTUP_PROJECTION_VERSION,
         "projection_source": "graph_first_sql_validated",
-        "source_truth_tables": ["ami.task_nodes", "ami.task_events"],
+        "source_truth_tables": ["ami.task_nodes", "ami.task_events", "ami.task_node_edges"],
         "truth_claim": false,
         "validation_state": "valid",
         "storage_lane": "ami.task_nodes",
+        "edge_storage_lane": "ami.task_node_edges",
         "project_code": project.code,
         "namespace_code": namespace.code,
         "root_task_id": root_task_id,
@@ -7097,18 +7868,37 @@ fn build_task_graph_restore_projection(
         "nodes_total_source": "sql_total",
         "edges_total": edges.len(),
         "nodes_preview_count": nodes.len(),
+        "sql_nodes_preview_count": nodes.len().saturating_sub(1),
+        "synthetic_nodes_count": 1,
         "edges_preview_count": edges.len(),
-        "preview_limited": projection_preview_limited,
+        "edges_total_source": "bounded_projection_edges",
+        "sql_edges_total": sql_edges_total,
+        "all_sql_edges_total": counts["all_sql_edges_total"].clone(),
+        "persisted_task_node_edges_preview_count": persisted_task_node_edges_preview_count,
+        "sql_parent_edges_preview_count": sql_parent_edges_preview_count,
+        "projection_only_edges_count": projection_only_edges_count,
+        "edge_preview_limited": edge_preview_limited,
+        "node_preview_limited": projection_preview_limited,
+        "preview_limited": projection_preview_limited || edge_preview_limited,
         "nodes": nodes,
         "edges": edges,
         "validation": validation,
     });
-    let ledger_entries = tree["nodes"].as_array().cloned().unwrap_or_default();
+    let ledger_entries = tree["nodes"]
+        .as_array()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|node| node["node_type"].as_str() != Some("projection_root"))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let ledger = json!({
         "ledger_version": PROJECT_TASK_LEDGER_VERSION,
         "projection_kind": TASK_GRAPH_STARTUP_PROJECTION_VERSION,
         "projection_source": "graph_first_sql_validated",
-        "source_truth_tables": ["ami.task_nodes", "ami.task_events"],
+        "source_truth_tables": ["ami.task_nodes", "ami.task_events", "ami.task_node_edges"],
         "truth_claim": false,
         "validation_state": "valid",
         "project_code": project.code,
@@ -7116,7 +7906,12 @@ fn build_task_graph_restore_projection(
         "entries_count": sql_nodes_total,
         "entries_count_source": "sql_total",
         "entries_preview_count": ledger_entries.len(),
-        "preview_limited": projection_preview_limited,
+        "preview_limited": projection_preview_limited || edge_preview_limited,
+        "node_preview_limited": projection_preview_limited,
+        "edge_preview_limited": edge_preview_limited,
+        "sql_edges_total": sql_edges_total,
+        "all_sql_edges_total": counts["all_sql_edges_total"].clone(),
+        "persisted_task_node_edges_preview_count": persisted_task_node_edges_preview_count,
         "open_tasks_count": open_tasks_count,
         "active_entries_count": 1,
         "open_entries_count": open_siblings_count,
@@ -7128,6 +7923,7 @@ fn build_task_graph_restore_projection(
         "sql_events_total": sql_events_total,
         "persistence_state": "graph_first_sql_validated",
         "storage_lane": "ami.task_nodes+ami.task_events",
+        "edge_storage_lane": "ami.task_node_edges",
         "entries": ledger_entries,
         "validation": validation,
     });
@@ -7157,6 +7953,11 @@ async fn overlay_task_graph_restore_projection(
     {
         Ok(records) => records,
         Err(error) => {
+            set_required_task_refs_graph_validation(
+                restore,
+                "unknown",
+                "task_graph_projection_nodes_read_failed",
+            );
             restore.insert(
                 "task_graph_projection_validation".to_string(),
                 json!({
@@ -7184,6 +7985,11 @@ async fn overlay_task_graph_restore_projection(
     {
         Ok(counts) => counts,
         Err(error) => {
+            set_required_task_refs_graph_validation(
+                restore,
+                "unknown",
+                "task_graph_projection_counts_read_failed",
+            );
             restore.insert(
                 "task_graph_projection_validation".to_string(),
                 json!({
@@ -7205,6 +8011,7 @@ async fn overlay_task_graph_restore_projection(
     };
     let restore_value = Value::Object(restore.clone());
     if let Some(reason) = task_graph_projection_blocking_reason(&restore_value, &records, &counts) {
+        set_required_task_refs_graph_validation(restore, "blocked", &reason);
         restore.insert(
             "task_graph_projection_validation".to_string(),
             json!({
@@ -7223,14 +8030,100 @@ async fn overlay_task_graph_restore_projection(
         );
         return Ok(());
     }
-    let Some((tree, ledger, validation)) = build_task_graph_restore_projection(
+    let visible_task_node_ids = records
+        .iter()
+        .map(|record| record.task_node.task_node_id)
+        .collect::<Vec<_>>();
+    let persisted_edges = match postgres::list_task_node_edges_for_nodes(
+        db,
+        project.project_id,
+        namespace.namespace_id,
+        &visible_task_node_ids,
+        postgres::MAX_TASK_NODE_EDGE_PREVIEW,
+    )
+    .await
+    {
+        Ok(edges) => edges,
+        Err(error) => {
+            set_required_task_refs_graph_validation(
+                restore,
+                "unknown",
+                "task_graph_projection_edges_read_failed",
+            );
+            restore.insert(
+                "task_graph_projection_validation".to_string(),
+                json!({
+                    "projection_kind": TASK_GRAPH_STARTUP_PROJECTION_VERSION,
+                    "status": "fallback_to_execctl_ledger",
+                    "validation_state": "fallback_to_execctl_ledger",
+                    "projection_source": "execctl_ledger_fallback",
+                    "source_truth_tables": ["ami.task_nodes", "ami.task_events", "ami.task_node_edges"],
+                    "truth_claim": false,
+                    "generated_at_epoch_ms": generated_at_epoch_ms,
+                    "bounds": task_graph_projection_bounds_json(),
+                    "sql_counts": counts,
+                    "records_preview_count": records.len(),
+                    "reason": "task graph typed-edge read failed",
+                    "error": error.to_string(),
+                }),
+            );
+            return Ok(());
+        }
+    };
+    let evidence_edges = match postgres::list_task_evidence_edges_for_nodes(
+        db,
+        project.project_id,
+        namespace.namespace_id,
+        &visible_task_node_ids,
+        true,
+        MAX_TASK_GRAPH_EVIDENCE_EDGE_PREVIEW,
+    )
+    .await
+    {
+        Ok(edges) => edges,
+        Err(error) => {
+            set_required_task_refs_graph_validation(
+                restore,
+                "unknown",
+                "task_graph_projection_evidence_edges_read_failed",
+            );
+            restore.insert(
+                "task_graph_projection_validation".to_string(),
+                json!({
+                    "projection_kind": TASK_GRAPH_STARTUP_PROJECTION_VERSION,
+                    "status": "fallback_to_execctl_ledger",
+                    "validation_state": "fallback_to_execctl_ledger",
+                    "projection_source": "execctl_ledger_fallback",
+                    "source_truth_tables": [
+                        "ami.task_nodes", "ami.task_events", "ami.task_node_edges",
+                        "ami.evidence_nodes", "ami.task_evidence_edges"
+                    ],
+                    "truth_claim": false,
+                    "generated_at_epoch_ms": generated_at_epoch_ms,
+                    "bounds": task_graph_projection_bounds_json(),
+                    "sql_counts": counts,
+                    "records_preview_count": records.len(),
+                    "reason": "task graph evidence-edge read failed",
+                    "error": error.to_string(),
+                }),
+            );
+            return Ok(());
+        }
+    };
+    let Some((mut tree, ledger, validation)) = build_task_graph_restore_projection_with_edges(
         project,
         namespace,
         &restore_value,
         &records,
+        &persisted_edges,
         &counts,
         generated_at_epoch_ms,
     ) else {
+        set_required_task_refs_graph_validation(
+            restore,
+            "blocked",
+            "task_graph_projection_active_node_not_unique_or_event_backed",
+        );
         restore.insert(
             "task_graph_projection_validation".to_string(),
             json!({
@@ -7248,8 +8141,14 @@ async fn overlay_task_graph_restore_projection(
         );
         return Ok(());
     };
+    attach_task_evidence_refs_to_restore_projection(&mut tree, &evidence_edges);
     let control_invariant = task_graph_projection_control_invariant_report(&restore_value, &tree);
     if control_invariant["status"].as_str() != Some("passed") {
+        set_required_task_refs_graph_validation(
+            restore,
+            "blocked",
+            "task_graph_projection_control_invariant_mismatch",
+        );
         restore.insert(
             "task_graph_projection_validation".to_string(),
             json!({
@@ -7284,6 +8183,19 @@ async fn overlay_task_graph_restore_projection(
     if let Some(validation_object) = validation.as_object_mut() {
         validation_object.insert("control_invariant".to_string(), control_invariant);
     }
+    let has_required_task_refs = restore
+        .get("required_task_refs")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    set_required_task_refs_graph_validation(
+        restore,
+        if has_required_task_refs { "valid" } else { "not_required" },
+        if has_required_task_refs {
+            "ordered_required_task_refs_match_current_graph_native_nodes_and_have_task_events"
+        } else {
+            "no_structured_required_task_refs_to_validate"
+        },
+    );
     restore.insert("task_graph_projection_validation".to_string(), validation);
     Ok(())
 }
@@ -7307,6 +8219,21 @@ fn overlay_execctl_active_lease(bundle: &mut Value, active_lease: Option<&ExecCt
     } else {
         "previous_session_owner"
     };
+    let (current_thread_id, thread_binding_state) =
+        match crate::thread_binding::current_thread_id_result() {
+            Ok(Some(current_thread_id)) => {
+                let state = match lease.owner_thread_id.as_deref() {
+                    Some(owner_thread_id) if owner_thread_id == current_thread_id => {
+                        "same_thread_owner"
+                    }
+                    Some(_) => "different_thread_owner",
+                    None => "lease_owner_thread_unbound",
+                };
+                (Some(current_thread_id), state)
+            }
+            Ok(None) => (None, "current_thread_binding_unavailable"),
+            Err(_) => (None, "current_thread_binding_invalid"),
+        };
     let lease_value = json!({
         "lease_version": "execctl-active-lease-v1",
         "lease_id": lease.lease_id.to_string(),
@@ -7315,6 +8242,9 @@ fn overlay_execctl_active_lease(bundle: &mut Value, active_lease: Option<&ExecCt
         "owner_session_id": lease.owner_session_id,
         "owner_thread_id": lease.owner_thread_id,
         "lease_owner_state": owner_state,
+        "lease_owner_state_scope": "owner_session_id_vs_restore_session_id",
+        "lease_thread_binding_state": thread_binding_state,
+        "current_thread_id": current_thread_id,
         "source_snapshot_id": lease.source_snapshot_id.map(|value| value.to_string()),
         "source_event_id": lease.source_event_id,
         "source_kind": lease.source_kind,
@@ -7336,6 +8266,10 @@ fn overlay_execctl_active_lease(bundle: &mut Value, active_lease: Option<&ExecCt
         .filter(|value| !value.is_empty())
     {
         restore.insert("thread_id".to_string(), json!(owner_thread_id));
+    } else {
+        // An authoritative lease row without a thread owner must not inherit a stale
+        // thread ID from the selected restore event.
+        restore.insert("thread_id".to_string(), Value::Null);
     }
     if let Some(summary) = summarize_execctl_active_lease(&lease_value) {
         restore.insert("execctl_active_lease_summary".to_string(), json!(summary));
@@ -7721,26 +8655,26 @@ pub(crate) fn build_rotate_chat_action_bundle_for_stage_with_preference_and_prim
             primary_command_id,
         );
     let mut host_current_thread_control = host_current_thread_control;
-    if let Some(conflict) = thread_binding_conflict {
-        if let Some(root) = host_current_thread_control.as_object_mut() {
-            root.insert(
-                "thread_binding_state".to_string(),
-                json!("conflicting_thread_identity_aliases"),
+    if let Some(conflict) = thread_binding_conflict
+        && let Some(root) = host_current_thread_control.as_object_mut()
+    {
+        root.insert(
+            "thread_binding_state".to_string(),
+            json!("conflicting_thread_identity_aliases"),
+        );
+        root.insert("thread_binding_error".to_string(), json!(conflict));
+        root.insert("automation_ready".to_string(), json!(false));
+        if let Some(external_uri_launch) = root
+            .get_mut("external_uri_launch")
+            .and_then(Value::as_object_mut)
+        {
+            external_uri_launch.insert(
+                "verification_state".to_string(),
+                json!("thread_binding_conflict"),
             );
-            root.insert("thread_binding_error".to_string(), json!(conflict));
-            root.insert("automation_ready".to_string(), json!(false));
-            if let Some(external_uri_launch) = root
-                .get_mut("external_uri_launch")
-                .and_then(Value::as_object_mut)
-            {
-                external_uri_launch.insert(
-                    "verification_state".to_string(),
-                    json!("thread_binding_conflict"),
-                );
-                external_uri_launch.insert("platform_launch_command".to_string(), Value::Null);
-                external_uri_launch.insert("uri".to_string(), Value::Null);
-                external_uri_launch.insert("route_path".to_string(), Value::Null);
-            }
+            external_uri_launch.insert("platform_launch_command".to_string(), Value::Null);
+            external_uri_launch.insert("uri".to_string(), Value::Null);
+            external_uri_launch.insert("route_path".to_string(), Value::Null);
         }
     }
     let host_current_thread_control_launch_command = if prefer_same_thread_host_control_primary {
@@ -8107,6 +9041,17 @@ fn build_startup_next_action(
     let required_task_set_summary = summarize_required_task_set(&required_task_set);
     let required_task_set_next_step = required_task_set.first().map(String::as_str);
     let has_required_task_set = !required_task_set.is_empty();
+    let required_task_refs = contract["required_task_refs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let required_task_refs_integrity = contract["required_task_refs_integrity"].clone();
+    let required_task_refs_status = required_task_refs_integrity["status"]
+        .as_str()
+        .unwrap_or("unknown");
+    let required_task_refs_graph_status = required_task_refs_integrity["graph_validation"]["status"]
+        .as_str()
+        .unwrap_or("not_checked");
     let _ = client_budget_guard;
     let _ = project_code;
     let _ = namespace_code;
@@ -8116,13 +9061,25 @@ fn build_startup_next_action(
             "action_version": "startup-next-action-v1",
             "action_kind": "resume_required_return_task",
             "blocking": true,
-            "reason": "execctl_return_required",
+            "reason": if required_task_refs_status == "blocked"
+                || required_task_refs_graph_status == "blocked"
+            {
+                "required_return_task_refs_blocked"
+            } else if !has_required_task_set && !required_task_refs.is_empty()
+                && (required_task_refs_status != "resolved" || required_task_refs_graph_status != "valid")
+            {
+                "required_return_task_refs_unverified"
+            } else {
+                "execctl_return_required"
+            },
             "resume_state": resume_state,
             "no_silent_drop": no_silent_drop,
             "headline": required_headline,
             "next_step": required_next_step,
             "required_task_set": required_task_set,
             "required_task_set_summary": required_task_set_summary,
+            "required_task_refs": required_task_refs,
+            "required_task_refs_integrity": required_task_refs_integrity,
         })
     } else if has_required_task_set {
         json!({
@@ -8136,6 +9093,8 @@ fn build_startup_next_action(
             "next_step": required_task_set_next_step.unwrap_or(active_next_step),
             "required_task_set": required_task_set,
             "required_task_set_summary": required_task_set_summary,
+            "required_task_refs": required_task_refs,
+            "required_task_refs_integrity": required_task_refs_integrity,
         })
     } else {
         json!({
@@ -8149,6 +9108,8 @@ fn build_startup_next_action(
             "next_step": active_next_step,
             "required_task_set": required_task_set,
             "required_task_set_summary": required_task_set_summary,
+            "required_task_refs": required_task_refs,
+            "required_task_refs_integrity": required_task_refs_integrity,
         })
     }
 }
@@ -8162,13 +9123,12 @@ fn summarize_startup_next_action(value: &Value) -> Option<String> {
         .filter(|item| !item.is_empty())
         .unwrap_or("ещё нет данных");
     let mut summary = format!("{action_kind}: {}", collapse_human_text(headline, 72));
-    if action_kind == "honor_required_task_set" {
-        if let Some(task_summary) = value["required_task_set_summary"]
+    if action_kind == "honor_required_task_set"
+        && let Some(task_summary) = value["required_task_set_summary"]
             .as_str()
             .filter(|item| !item.is_empty())
-        {
-            summary.push_str(&format!(" ({})", collapse_human_text(task_summary, 72)));
-        }
+    {
+        summary.push_str(&format!(" ({})", collapse_human_text(task_summary, 72)));
     }
     Some(summary)
 }
@@ -8604,17 +9564,23 @@ mod tests {
     use crate::postgres;
     use proptest::prelude::*;
     use serde_json::json;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::OnceLock;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use uuid::Uuid;
 
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-    fn env_lock() -> MutexGuard<'static, ()> {
+    async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
         ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
+            .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
-            .expect("working-state env lock")
+            .await
+    }
+
+    fn env_lock_sync() -> tokio::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .blocking_lock()
     }
 
     struct FakeSnapshotSpec<'a> {
@@ -8727,6 +9693,145 @@ mod tests {
             latest_event_kind: Some("created".to_string()),
             latest_event_recorded_at_epoch_ms: Some(1),
         }
+    }
+
+    #[test]
+    fn task_graph_projection_attaches_only_current_evidence_as_usable_refs() {
+        let task_node_id = Uuid::new_v4();
+        let current_edge = postgres::TaskEvidenceEdgeRecord {
+            task_evidence_edge_id: Uuid::new_v4(),
+            workspace_code: "ws".to_string(),
+            project_code: "project".to_string(),
+            namespace_code: "continuity".to_string(),
+            task_node_id,
+            evidence_node_id: Uuid::new_v4(),
+            entity_kind: "memory_item".to_string(),
+            entity_id: Uuid::new_v4(),
+            expected_entity_revision: "rev-2".to_string(),
+            current_entity_revision: Some("rev-2".to_string()),
+            freshness_state: "current".to_string(),
+            relation_kind: "supports".to_string(),
+            edge_state: "active".to_string(),
+            trust_state: "verified".to_string(),
+            source_kind: "automatic_evidence_graph".to_string(),
+            source_event_id: "auto-link-current".to_string(),
+            evidence: json!({"materialization":"automatic"}),
+            source_event_ids: json!([]),
+            artifact_refs: json!([]),
+            message_refs: json!([]),
+            evidence_span: json!({}),
+            derivation_kind: "extract".to_string(),
+            schema_version: "task-evidence-edge-envelope-v1".to_string(),
+            recorded_at_epoch_ms: None,
+            created_at: "2026-10-23T00:00:00Z".to_string(),
+        };
+        let stale_edge = postgres::TaskEvidenceEdgeRecord {
+            task_evidence_edge_id: Uuid::new_v4(),
+            workspace_code: "ws".to_string(),
+            project_code: "project".to_string(),
+            namespace_code: "continuity".to_string(),
+            task_node_id,
+            evidence_node_id: Uuid::new_v4(),
+            entity_kind: "code_symbol".to_string(),
+            entity_id: Uuid::new_v4(),
+            expected_entity_revision: "old-revision".to_string(),
+            current_entity_revision: Some("new-revision".to_string()),
+            freshness_state: "stale".to_string(),
+            relation_kind: "context_for".to_string(),
+            edge_state: "proposed".to_string(),
+            trust_state: "proposed".to_string(),
+            source_kind: "automatic_evidence_graph".to_string(),
+            source_event_id: "auto-link-stale".to_string(),
+            evidence: json!({}),
+            source_event_ids: json!([]),
+            artifact_refs: json!([]),
+            message_refs: json!([]),
+            evidence_span: json!({}),
+            derivation_kind: "extract".to_string(),
+            schema_version: "task-evidence-edge-envelope-v1".to_string(),
+            recorded_at_epoch_ms: None,
+            created_at: "2026-10-23T00:00:01Z".to_string(),
+        };
+        let excluded_edge = postgres::TaskEvidenceEdgeRecord {
+            task_evidence_edge_id: Uuid::new_v4(),
+            workspace_code: "ws".to_string(),
+            project_code: "project".to_string(),
+            namespace_code: "continuity".to_string(),
+            task_node_id,
+            evidence_node_id: Uuid::new_v4(),
+            entity_kind: "memory_item".to_string(),
+            entity_id: Uuid::new_v4(),
+            expected_entity_revision: "quarantined-revision".to_string(),
+            current_entity_revision: Some("quarantined-revision".to_string()),
+            freshness_state: "current".to_string(),
+            relation_kind: "supports".to_string(),
+            edge_state: "active".to_string(),
+            trust_state: "quarantined".to_string(),
+            source_kind: "automatic_evidence_graph".to_string(),
+            source_event_id: "auto-link-quarantined".to_string(),
+            evidence: json!({}),
+            source_event_ids: json!([]),
+            artifact_refs: json!([]),
+            message_refs: json!([]),
+            evidence_span: json!({}),
+            derivation_kind: "extract".to_string(),
+            schema_version: "task-evidence-edge-envelope-v1".to_string(),
+            recorded_at_epoch_ms: None,
+            created_at: "2026-10-23T00:00:02Z".to_string(),
+        };
+        let mut tree = json!({
+            "nodes": [
+                {"task_id": task_node_id.to_string(), "sql_task_node_id": task_node_id.to_string()}
+            ]
+        });
+        attach_task_evidence_refs_to_restore_projection(
+            &mut tree,
+            &[current_edge, stale_edge, excluded_edge],
+        );
+        assert_eq!(
+            tree["nodes"][0]["evidence_refs"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            tree["nodes"][0]["stale_evidence_refs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            tree["nodes"][0]["evidence_summary"]["current_count"],
+            json!(1)
+        );
+        assert_eq!(
+            tree["nodes"][0]["evidence_summary"]["stale_count"],
+            json!(1)
+        );
+        assert_eq!(
+            tree["nodes"][0]["excluded_evidence_refs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            tree["nodes"][0]["evidence_summary"]["excluded_count"],
+            json!(1)
+        );
+        assert_eq!(
+            tree["nodes"][0]["excluded_evidence_refs"][0]["usable_for_restore"],
+            json!(false)
+        );
+        assert_eq!(tree["evidence_graph"]["excluded_refs_count"], json!(1));
+        assert_eq!(
+            tree["nodes"][0]["evidence_refs"][0]["eligible_for_authoritative_use"],
+            json!(true)
+        );
+        assert_eq!(
+            tree["nodes"][0]["stale_evidence_refs"][0]["usable_for_restore"],
+            json!(false)
+        );
+        assert_eq!(tree["evidence_graph"]["truth_claim"], json!(false));
     }
 
     #[test]
@@ -8988,23 +10093,28 @@ mod tests {
                 "edges": []
             }),
         );
+        let active_record = graph_projection_record(
+            "event-active",
+            "workline",
+            "hot",
+            "active",
+            1,
+            json!({"pending_return_queue": []}),
+        );
+        let active_task_node_id = active_record.task_node.task_node_id;
+        let mut child_record = graph_projection_record(
+            "event-open",
+            "proposal",
+            "hot",
+            "proposed",
+            1,
+            json!({"pending_return_queue": []}),
+        );
+        child_record.task_node.parent_task_node_id = Some(active_task_node_id);
+        let child_task_node_id = child_record.task_node.task_node_id;
         let records = vec![
-            graph_projection_record(
-                "event-active",
-                "workline",
-                "hot",
-                "active",
-                1,
-                json!({"pending_return_queue": []}),
-            ),
-            graph_projection_record(
-                "event-open",
-                "proposal",
-                "hot",
-                "proposed",
-                1,
-                json!({"pending_return_queue": []}),
-            ),
+            active_record,
+            child_record,
             graph_projection_record(
                 "event-closed",
                 "workline",
@@ -9017,19 +10127,101 @@ mod tests {
         let counts = json!({
             "sql_nodes_total": 3,
             "sql_events_total": 3,
+            "sql_edges_total": 2,
+            "all_sql_edges_total": 2,
             "hot_historical_sql_nodes_count": 0,
             "hot_open_sql_nodes_count": 2,
             "closed_sql_nodes_count": 1,
             "archived_sql_nodes_count": 0
         });
+        let verified_edge = postgres::TaskNodeEdgeRecord {
+            task_node_edge_id: Uuid::from_u128(900),
+            workspace_code: "workspace-test".to_string(),
+            project_code: project.code.clone(),
+            namespace_code: namespace.code.clone(),
+            source_task_node_id: active_task_node_id,
+            target_task_node_id: child_task_node_id,
+            edge_kind: "depends_on".to_string(),
+            edge_state: "active".to_string(),
+            trust_state: "verified".to_string(),
+            validity_basis: "explicit".to_string(),
+            score: Some(0.95),
+            evidence: json!({"reason":"explicit task dependency"}),
+            source_kind: Some("task_graph_test".to_string()),
+            source_event_ids: json!(["edge-event-900"]),
+            artifact_refs: json!([]),
+            message_refs: json!([]),
+            evidence_span: json!({"test":true}),
+            derivation_kind: "operator_write".to_string(),
+            schema_version: "task-node-edge-envelope-v1".to_string(),
+            recorded_at_epoch_ms: Some(42),
+            valid_from_epoch_ms: Some(42),
+            valid_to_epoch_ms: None,
+        };
+        let mut proposed_edge = verified_edge.clone();
+        proposed_edge.task_node_edge_id = Uuid::from_u128(901);
+        proposed_edge.edge_kind = "supports".to_string();
+        proposed_edge.edge_state = "proposed".to_string();
+        proposed_edge.trust_state = "proposed".to_string();
+        proposed_edge.score = Some(0.6);
+        let persisted_edges = vec![verified_edge, proposed_edge];
 
-        let (tree, ledger, validation) = build_task_graph_restore_projection(
-            &project, &namespace, &restore, &records, &counts, 42,
+        let (tree, ledger, validation) = build_task_graph_restore_projection_with_edges(
+            &project,
+            &namespace,
+            &restore,
+            &records,
+            &persisted_edges,
+            &counts,
+            42,
         )
         .expect("clean graph projection");
         assert_eq!(validation["truth_claim"], json!(false));
         assert_eq!(tree["validation_state"], json!("valid"));
         assert_eq!(tree["nodes_total"], json!(3));
+        assert_eq!(tree["nodes"][0]["node_type"], json!("projection_root"));
+        assert_eq!(tree["nodes"][0]["task_id"], tree["root_task_id"]);
+        assert_eq!(tree["synthetic_nodes_count"], json!(1));
+        let node_ids = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["task_id"].as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(node_ids.len(), tree["nodes"].as_array().unwrap().len());
+        for edge in tree["edges"].as_array().unwrap() {
+            assert!(node_ids.contains(edge["from_task_id"].as_str().unwrap()));
+            assert!(node_ids.contains(edge["to_task_id"].as_str().unwrap()));
+        }
+        assert!(tree["edges"].as_array().unwrap().iter().any(|edge| {
+            edge["from_task_id"] == json!(active_task_node_id.to_string())
+                && edge["to_task_id"] == json!(child_task_node_id.to_string())
+                && edge["relation"] == json!("parent_of")
+                && edge["edge_source"] == json!("ami.task_nodes.parent_task_node_id")
+                && edge["projection_only"] == json!(false)
+        }));
+        assert!(tree["edges"].as_array().unwrap().iter().any(|edge| {
+            edge["from_task_id"] == json!(active_task_node_id.to_string())
+                && edge["to_task_id"] == json!(child_task_node_id.to_string())
+                && edge["relation"] == json!("depends_on")
+                && edge["edge_source"] == json!("ami.task_node_edges")
+                && edge["trust_state"] == json!("verified")
+                && edge["eligible_for_authoritative_traversal"] == json!(true)
+                && edge["projection_only"] == json!(false)
+        }));
+        assert!(tree["edges"].as_array().unwrap().iter().any(|edge| {
+            edge["from_task_id"] == json!(active_task_node_id.to_string())
+                && edge["to_task_id"] == json!(child_task_node_id.to_string())
+                && edge["relation"] == json!("supports")
+                && edge["edge_source"] == json!("ami.task_node_edges")
+                && edge["trust_state"] == json!("proposed")
+                && edge["eligible_for_authoritative_traversal"] == json!(false)
+                && edge["projection_only"] == json!(false)
+        }));
+        assert_eq!(tree["sql_edges_total"], json!(2));
+        assert_eq!(tree["persisted_task_node_edges_preview_count"], json!(2));
+        assert_eq!(tree["edge_preview_limited"], json!(false));
+        assert_eq!(ledger["entries_preview_count"], json!(3));
         assert_eq!(tree["nodes_total_source"], json!("sql_total"));
         assert_eq!(tree["open_siblings_count"], json!(1));
         assert_eq!(tree["recently_closed_count"], json!(1));
@@ -9176,7 +10368,9 @@ mod tests {
         assert_eq!(tree["preview_limited"], json!(true));
         assert_eq!(ledger["preview_limited"], json!(true));
         assert_eq!(tree["nodes_total"], json!(8));
-        assert_eq!(tree["nodes_preview_count"], json!(7));
+        assert_eq!(tree["nodes_preview_count"], json!(8));
+        assert_eq!(tree["sql_nodes_preview_count"], json!(7));
+        assert_eq!(tree["synthetic_nodes_count"], json!(1));
         assert_eq!(
             task_graph_projection_control_invariant_report(&restore, &tree)["status"],
             json!("passed")
@@ -10086,7 +11280,7 @@ mod tests {
             headline: "Project relocation contour",
             next_step_hint: "Dovetail runtime auto-start guarantees.",
             summary: "Relocation contour materialized.",
-            offset: base - 0,
+            offset: base,
         });
         let events = vec![retrieval, newer_handoff, older_handoff];
 
@@ -10979,11 +12173,10 @@ mod tests {
             restore["project_task_ledger"]["storage_lane"],
             json!("ami.execctl_task_ledger_entries")
         );
-        assert_eq!(
+        assert!(
             restore["project_task_ledger"]["entries"][0]["source_snapshot_id"]
                 .as_str()
-                .is_some(),
-            true
+                .is_some()
         );
         assert_eq!(
             restore["project_task_ledger"]["entries"][0]["task_role"],
@@ -12818,7 +14011,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_same_thread_competing_line_without_explicit_promotion() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("same_thread_competing_handoff_contract").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "same-thread competing handoff contract")
@@ -12826,7 +14019,7 @@ mod tests {
         let _thread = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -12844,7 +14037,7 @@ mod tests {
         .expect("first handoff");
 
         let error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A side review",
@@ -12898,14 +14091,14 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_allows_same_thread_progress_without_explicit_promotion() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("same_thread_progress_without_promotion").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "same-thread progress handoff guard").expect("handoff file");
         let _thread = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -12923,7 +14116,7 @@ mod tests {
         .expect("first handoff");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -12943,7 +14136,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_normalizes_non_competing_requested_promotion_to_false() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("same_thread_requested_promotion_normalized").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "same-thread normalized promotion guard")
@@ -12951,7 +14144,7 @@ mod tests {
         let _thread = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -12969,7 +14162,7 @@ mod tests {
         .expect("first handoff");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13012,7 +14205,7 @@ mod tests {
     #[tokio::test]
     async fn record_handoff_event_allows_same_thread_to_advance_active_line_with_explicit_promotion()
      {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("same_thread_handoff_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "same-thread handoff guard").expect("handoff file");
@@ -13020,7 +14213,7 @@ mod tests {
         let _user_provenance = ScopedEnvVar::set(USER_REDIRECT_PROVENANCE_ENV, "unit:test");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13037,7 +14230,7 @@ mod tests {
         .await
         .expect("first handoff");
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line v2",
@@ -13089,7 +14282,7 @@ mod tests {
     #[tokio::test]
     async fn record_handoff_event_allows_same_thread_to_promote_competing_line_after_multi_stage_progress()
      {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("same_thread_multi_stage_promotion").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "same-thread multi-stage promotion guard")
@@ -13098,7 +14291,7 @@ mod tests {
         let _user_provenance = ScopedEnvVar::set(USER_REDIRECT_PROVENANCE_ENV, "unit:test");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13116,7 +14309,7 @@ mod tests {
         .expect("first handoff");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13134,7 +14327,7 @@ mod tests {
         .expect("second handoff");
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13152,7 +14345,7 @@ mod tests {
         .expect("third handoff");
 
         let error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A side review",
@@ -13172,7 +14365,7 @@ mod tests {
         assert!(error_text.contains("same-thread same-scope write would replace active line"));
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A promoted side review",
@@ -13223,7 +14416,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_same_thread_competing_promotion_without_contract() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("same_thread_promotion_contract_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "same-thread promotion contract guard")
@@ -13233,7 +14426,7 @@ mod tests {
         let _user_provenance = ScopedEnvVar::unset(USER_REDIRECT_PROVENANCE_ENV);
 
         super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Main implementation line",
@@ -13251,7 +14444,7 @@ mod tests {
         .expect("first handoff");
 
         let error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Hostile review: semantic identity guard hardening",
@@ -13272,7 +14465,7 @@ mod tests {
         assert!(error_text.contains("distinct AMAI_AGENT_SCOPE"));
 
         let invalid_error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Hostile review: typo contract",
@@ -13293,7 +14486,7 @@ mod tests {
         assert!(invalid_error_text.contains("operator_redirect"));
 
         let operator_without_provenance_error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Operator redirect without provenance",
@@ -13317,7 +14510,7 @@ mod tests {
         assert!(operator_without_provenance_error_text.contains(OPERATOR_REDIRECT_PROVENANCE_ENV));
 
         let user_without_provenance_error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Forged user redirect without provenance",
@@ -13354,7 +14547,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_conflicting_thread_identity_aliases() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("conflicting_thread_identity_alias_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "conflicting thread identity alias guard")
@@ -13369,7 +14562,7 @@ mod tests {
         );
 
         let error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Conflicting alias line",
@@ -13393,8 +14586,8 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_conflicting_agent_scope_aliases() {
-        let _guard = env_lock();
-        let (_cfg, client, project, namespace, repo_root) =
+        let _guard = env_lock().await;
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("conflicting_agent_scope_alias_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "conflicting agent scope alias guard").expect("handoff file");
@@ -13403,7 +14596,7 @@ mod tests {
         let _legacy_scope = ScopedEnvVar::set("CODEX_AGENT_SCOPE", "scope-b");
 
         let error = super::record_handoff_event_with_refresh_contract(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Conflicting scope line",
@@ -13427,7 +14620,7 @@ mod tests {
 
     #[test]
     fn current_agent_scope_ignores_client_key_alias() {
-        let _guard = env_lock();
+        let _guard = env_lock_sync();
         let _no_agent_scope = ScopedEnvVar::unset("AMAI_AGENT_SCOPE");
         let _no_legacy_scope = ScopedEnvVar::unset("CODEX_AGENT_SCOPE");
         let _no_client_scope = ScopedEnvVar::unset("AMAI_CLIENT_SCOPE");
@@ -13439,7 +14632,7 @@ mod tests {
 
     #[test]
     fn current_agent_scope_prefers_explicit_scope_over_client_key() {
-        let _guard = env_lock();
+        let _guard = env_lock_sync();
         let _no_legacy_scope = ScopedEnvVar::unset("CODEX_AGENT_SCOPE");
         let _no_client_scope = ScopedEnvVar::unset("AMAI_CLIENT_SCOPE");
         let _client_key = ScopedEnvVar::set("AMAI_CLIENT_KEY", "codex");
@@ -13451,14 +14644,14 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_foreign_thread_active_line_hijack() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("foreign_thread_handoff_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "foreign-thread handoff guard").expect("handoff file");
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13477,7 +14670,7 @@ mod tests {
 
         let _thread_b = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-b");
         let error = super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread B hijack attempt",
@@ -13531,14 +14724,14 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_missing_thread_binding_against_owned_active_line() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("missing_thread_handoff_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "missing-thread handoff guard").expect("handoff file");
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13558,7 +14751,7 @@ mod tests {
         let _no_thread = ScopedEnvVar::unset("CODEX_THREAD_ID");
         let _no_hermes_thread = ScopedEnvVar::unset(crate::thread_binding::HERMES_SESSION_ID_ENV);
         let error = super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Threadless overwrite attempt",
@@ -13611,7 +14804,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_event_rejects_foreign_thread_when_active_lease_lacks_thread_binding() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("threadless_active_lease_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "threadless active lease guard").expect("handoff file");
@@ -13619,7 +14812,7 @@ mod tests {
         let _no_thread = ScopedEnvVar::unset("CODEX_THREAD_ID");
         let _no_hermes_thread = ScopedEnvVar::unset(crate::thread_binding::HERMES_SESSION_ID_ENV);
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Threadless line",
@@ -13637,7 +14830,7 @@ mod tests {
 
         let _thread_b = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-b");
         let error = super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Foreign overwrite attempt",
@@ -13690,14 +14883,14 @@ mod tests {
 
     #[tokio::test]
     async fn record_handoff_semantic_replay_rejects_foreign_thread_rebind() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("foreign_thread_replay_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "foreign-thread replay guard").expect("handoff file");
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Shared line",
@@ -13716,7 +14909,7 @@ mod tests {
 
         let _thread_b = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-b");
         let error = super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Shared line",
@@ -13768,14 +14961,14 @@ mod tests {
     #[tokio::test]
     async fn record_handoff_event_rejects_foreign_thread_when_previous_restore_is_last_owner_proof()
     {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("foreign_thread_restore_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "foreign-thread restore guard").expect("handoff file");
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Shared line",
@@ -13808,7 +15001,7 @@ mod tests {
 
         let _thread_b = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-b");
         let error = super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Shared line",
@@ -13847,14 +15040,14 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refresh_rebinds_active_lease_to_new_thread_after_guard() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("startup_rebind_after_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "startup rebind after guard").expect("handoff file");
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13923,14 +15116,14 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refresh_does_not_rebind_without_live_thread_binding() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("startup_refresh_no_live_thread").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "startup refresh without live thread").expect("handoff file");
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -13997,14 +15190,14 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refresh_rebinds_same_thread_context_pack_lease_back_to_handoff() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("startup_rebind_context_pack_to_handoff").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "startup rebind context pack").expect("handoff file");
 
         let _thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Roadmap query line",
@@ -14113,7 +15306,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refresh_does_not_rebind_threadless_lease_to_foreign_thread() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("startup_threadless_foreign_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "startup threadless foreign guard").expect("handoff file");
@@ -14121,7 +15314,7 @@ mod tests {
         let _no_thread = ScopedEnvVar::unset("CODEX_THREAD_ID");
         let _no_hermes_thread = ScopedEnvVar::unset(crate::thread_binding::HERMES_SESSION_ID_ENV);
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Threadless line",
@@ -14184,7 +15377,7 @@ mod tests {
 
     #[tokio::test]
     async fn guard_maintenance_does_not_rebind_without_live_thread_binding() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("guard_maintenance_no_live_thread").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "guard maintenance without live thread")
@@ -14192,7 +15385,7 @@ mod tests {
 
         let thread_a = ScopedEnvVar::set("CODEX_THREAD_ID", "thread-a");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Thread A line",
@@ -14252,7 +15445,7 @@ mod tests {
 
     #[tokio::test]
     async fn guard_maintenance_does_not_rebind_threadless_lease_to_foreign_thread() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("guard_threadless_foreign_guard").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "guard threadless foreign guard").expect("handoff file");
@@ -14260,7 +15453,7 @@ mod tests {
         let _no_thread = ScopedEnvVar::unset("CODEX_THREAD_ID");
         let _no_hermes_thread = ScopedEnvVar::unset(crate::thread_binding::HERMES_SESSION_ID_ENV);
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Threadless line",
@@ -14314,14 +15507,14 @@ mod tests {
 
     #[tokio::test]
     async fn guard_maintenance_reloads_live_owner_after_scope_lock_wait() {
-        let (cfg, client, project, namespace, repo_root) =
+        let (cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("guard_lock_wait_owner_reload").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "guard lock wait owner reload").expect("handoff file");
 
         let _no_thread = ScopedEnvVar::unset("CODEX_THREAD_ID");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Threadless line",
@@ -14430,14 +15623,14 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refresh_reloads_live_source_event_after_scope_lock_wait() {
-        let (cfg, client, project, namespace, repo_root) =
+        let (cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("startup_lock_wait_source_reload").await;
         let handoff_path = format!("{repo_root}/HANDOFF.md");
         std::fs::write(&handoff_path, "startup lock wait source reload").expect("handoff file");
 
         let _no_thread = ScopedEnvVar::unset("CODEX_THREAD_ID");
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Threadless line",
@@ -14921,7 +16114,7 @@ mod tests {
                 let Some((key, value)) = trimmed.split_once('=') else {
                     continue;
                 };
-                if std::env::var_os(key).is_none() {
+                if std::env::var_os(key.trim()).is_none() {
                     unsafe {
                         std::env::set_var(key.trim(), value.trim_matches('\"'));
                     }
@@ -15037,7 +16230,7 @@ mod tests {
 
     #[tokio::test]
     async fn mirror_handoff_into_commitment_graph_creates_workline_and_reconciles_legacy_mirrors() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("graph_first_handoff_reconcile").await;
         let legacy_event_id = format!("event:legacy-mirror:{}", Uuid::new_v4());
         let legacy_path = format!("{repo_root}/legacy-handoff.md");
@@ -15142,7 +16335,7 @@ mod tests {
         .expect("snapshot");
 
         super::mirror_handoff_into_commitment_graph(
-            &client,
+            &mut client,
             &project,
             &namespace,
             &current_event_id,
@@ -15244,7 +16437,7 @@ mod tests {
 
     #[tokio::test]
     async fn task_graph_projection_promotes_current_legacy_mirror_to_workline() {
-        let (_cfg, client, project, namespace, repo_root) =
+        let (_cfg, mut client, project, namespace, repo_root) =
             setup_working_state_test_scope("graph_first_current_mirror_promote").await;
         let current_event_id = format!("event:current-mirror:{}", Uuid::new_v4());
         let promotion_source_event_id = format!("continuity_handoff_promotion:{current_event_id}");
@@ -15340,7 +16533,7 @@ mod tests {
         .expect("snapshot");
 
         super::mirror_handoff_into_commitment_graph(
-            &client,
+            &mut client,
             &project,
             &namespace,
             &current_event_id,
@@ -15531,7 +16724,7 @@ mod tests {
         load_working_state_test_env();
 
         let cfg = AppConfig::from_env().expect("config");
-        let client = postgres::connect_admin(&cfg).await.expect("postgres");
+        let mut client = postgres::connect_admin(&cfg).await.expect("postgres");
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("unix epoch")
@@ -15564,7 +16757,7 @@ mod tests {
             .expect("default namespace");
 
         record_handoff_event(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Restore pack runtime proof",
@@ -15749,7 +16942,7 @@ mod tests {
         load_working_state_test_env();
 
         let cfg = AppConfig::from_env().expect("config");
-        let client = postgres::connect_admin(&cfg).await.expect("postgres");
+        let mut client = postgres::connect_admin(&cfg).await.expect("postgres");
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("unix epoch")
@@ -15786,7 +16979,7 @@ mod tests {
             .expect("default namespace");
 
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Unknown outcome restore proof",
@@ -15876,7 +17069,7 @@ mod tests {
         load_working_state_test_env();
 
         let cfg = AppConfig::from_env().expect("config");
-        let client = postgres::connect_admin(&cfg).await.expect("postgres");
+        let mut client = postgres::connect_admin(&cfg).await.expect("postgres");
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("unix epoch")
@@ -15914,7 +17107,7 @@ mod tests {
             .expect("default namespace");
 
         super::record_handoff_event_with_refresh(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Unknown restore-pack create outcome proof",
@@ -16004,7 +17197,7 @@ mod tests {
         }
 
         assert!(write_status.is_degraded());
-        assert_eq!(write_status.primary_write_persisted, true);
+        assert!(write_status.primary_write_persisted);
         assert_eq!(write_status.restore_refresh_status, "degraded");
         assert!(
             write_status.warning.as_deref().is_some_and(
@@ -16121,7 +17314,7 @@ mod tests {
         }
 
         let cfg = AppConfig::from_env().expect("config");
-        let client = postgres::connect_admin(&cfg).await.expect("postgres");
+        let mut client = postgres::connect_admin(&cfg).await.expect("postgres");
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("unix epoch")
@@ -16324,7 +17517,7 @@ mod tests {
         .expect("promote trial");
 
         record_handoff_event(
-            &client,
+            &mut client,
             &project,
             &namespace,
             "Restore continuity for current step",
@@ -16808,5 +18001,14 @@ mod tests {
 
         let payload = super::persisted_restore_snapshot_payload(&bundle);
         assert!(payload.get("_observability").is_none());
+    }
+
+    #[test]
+    fn agent_scope_env_keys_include_trusted_mcp_principal_fallback() {
+        assert_eq!(
+            super::ENV_AGENT_SCOPE_KEYS.last(),
+            Some(&"AMAI_AGENT_CODE"),
+            "MCP continuity must not collapse all client principals into the shared default scope"
+        );
     }
 }

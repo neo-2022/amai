@@ -1,8 +1,10 @@
 use super::{
-    ArtifactRefInsert, BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY, ChunkRecord, ContextPackInsert,
-    DocumentRecord, ImportPacketRecord, ImportPacketUpdate, MemoryCardVerificationConflictCheck,
-    MemoryConflictInsert, MemoryEdgeInsert, MemoryItemInsert, MemoryItemRecord,
-    MemoryLinkDecisionInsert, MemoryProvenanceInsert, NamespaceRecord,
+    AddRelationInput, ArtifactRefInsert, BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY,
+    BindSharedAssetToProjectInput, ChunkRecord, ContextPackInsert, CreateMemoryRelationEdgeInput,
+    DocumentRecord, EnsureAccessPolicyInput, EnsureSharedAssetInput, EnsureTransferPolicyInput,
+    ImportPacketCreateInput, ImportPacketRecord, ImportPacketUpdate, MemoryCardTransitionCause,
+    MemoryCardVerificationConflictCheck, MemoryConflictInsert, MemoryEdgeInsert, MemoryItemInsert,
+    MemoryItemRecord, MemoryLinkDecisionInsert, MemoryProvenanceInsert, NamespaceRecord,
     ObservabilityInsertErrorPhase, ObservabilityInsertMeta, PendingLinkProposalInsert,
     PolicyRuleInsert, ProjectRecord, QuarantineItemInsert, RelationUpdate,
     RestorePackCreateErrorPhase, RestorePackInsert, RestorePackSourceSnapshotHint,
@@ -19,10 +21,10 @@ use super::{
     create_restore_pack_detailed, create_retrieval_trace, create_skill_card_candidate,
     create_skill_card_candidate_with_refinement, create_skill_evidence_bundle, create_task_event,
     create_task_node, delete_observability_snapshots_by_ids, derive_memory_item_source_kind,
-    ensure_access_policy, ensure_namespace, ensure_shared_asset, ensure_transfer_policy,
-    ensure_workspace, evidence_span_marks_skill_card_poisoned, exact_match_basename,
-    exact_match_basename_stem, extract_memory_card_candidate, extract_memory_item_candidate,
-    extract_skill_card_candidate, extract_task_node_candidate,
+    ensure_access_policy, ensure_namespace, ensure_project_for_repo_root, ensure_shared_asset,
+    ensure_transfer_policy, ensure_workspace, evidence_span_marks_skill_card_poisoned,
+    exact_match_basename, exact_match_basename_stem, extract_memory_card_candidate,
+    extract_memory_item_candidate, extract_skill_card_candidate, extract_task_node_candidate,
     get_document_id_for_namespace_relative_path, get_import_packet, get_namespace_by_code,
     get_project_by_code, get_restore_pack, get_stack_meta, get_task_node, insert_artifact_ref,
     insert_context_pack, insert_observability_snapshot, insert_observability_snapshot_detailed,
@@ -36,7 +38,7 @@ use super::{
     run_memory_card_policy_scope_filter, run_memory_item_policy_scope_filter,
     run_skill_card_policy_scope_filter, run_task_node_policy_scope_filter,
     safe_postgres_descriptor, search_memory_cards_for_namespace, sql_ident,
-    task_node_marks_poisoned, update_import_packet, update_memory_card_truth_state,
+    task_node_marks_poisoned, update_import_packet, update_memory_card_truth_state_with_reason,
     update_observability_snapshot_payload, update_relation, upsert_project, upsert_stack_meta,
     validate_artifact_ref_basis, validate_memory_card_candidate,
     validate_memory_card_policy_scope_filter, validate_memory_card_runtime_states,
@@ -1733,7 +1735,7 @@ async fn create_memory_item_materializes_raw_event_and_outbox() {
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -1750,7 +1752,7 @@ async fn create_memory_item_materializes_raw_event_and_outbox() {
     let imported_from = json!({"source":"proof","kind":"local"});
 
     let memory_item = create_memory_item(
-        &client,
+        &mut client,
         "project_alpha",
         "review",
         &MemoryItemInsert {
@@ -1872,6 +1874,352 @@ async fn create_memory_item_materializes_raw_event_and_outbox() {
 }
 
 #[tokio::test]
+async fn create_memory_item_rolls_back_raw_event_item_provenance_and_outbox_on_write_failure() {
+    if let Ok(env_text) =
+        std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
+    {
+        for line in env_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if std::env::var_os(key).is_none() {
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+    }
+    unsafe {
+        std::env::set_var("AMI_STACK_NAME", "default");
+    }
+    let cfg = AppConfig::from_env().expect("env config");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
+    bootstrap_schema(&client, &cfg)
+        .await
+        .expect("bootstrap schema");
+    let project = get_project_by_code(&client, "project_alpha")
+        .await
+        .expect("project_alpha");
+    let _namespace = get_namespace_by_code(&client, project.project_id, "review")
+        .await
+        .expect("review namespace");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let identity_key = format!("atomic-memory-write-failure-{suffix}");
+    let source_event_ids = vec![format!("atomicity-test:{suffix}")];
+    let evidence_span = json!({"kind":"atomicity_rollback_test"});
+    let metadata = json!({"atomicity_test": true});
+    let now_epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("unix epoch")
+        .as_millis() as i64;
+
+    let write_result = create_memory_item(
+        &mut client,
+        "project_alpha",
+        "review",
+        &MemoryItemInsert {
+            source_project_code: None,
+            import_packet_id: None,
+            owner_agent_code: None,
+            item_kind: "fact",
+            identity_key: Some(&identity_key),
+            title: "atomic write rollback fixture",
+            summary: Some("must not survive failed item insert"),
+            body: Some("raw event, item, provenance, and outbox must roll back together"),
+            // The raw-event table accepts arbitrary labels, but memory_items rejects this
+            // sensitivity class. This deliberately fails after raw-event insertion.
+            sensitivity_class: Some("topsecret"),
+            truth_state: Some("raw"),
+            trust_state: Some("raw"),
+            verification_state: Some("unverified"),
+            lifecycle_state: Some("hot"),
+            source_event_ids: &source_event_ids,
+            artifact_refs: &[],
+            message_refs: &[],
+            evidence_span: &evidence_span,
+            derivation_kind: Some("operator_write"),
+            observed_at_epoch_ms: Some(now_epoch_ms),
+            recorded_at_epoch_ms: Some(now_epoch_ms),
+            valid_from_epoch_ms: Some(now_epoch_ms),
+            valid_to_epoch_ms: None,
+            last_verified_at_epoch_ms: None,
+            object_version: None,
+            causation_id: Some("atomicity_rollback_test"),
+            correlation_id: Some("atomicity_rollback_test"),
+            utility_score: None,
+            freshness_score: None,
+            retention_class: Some("standard"),
+            ttl_epoch_ms: None,
+            decay_policy: None,
+            consolidation_status: None,
+            imported_from: None,
+            schema_version: None,
+            superseded_by_memory_item_id: None,
+            metadata: &metadata,
+        },
+    )
+    .await;
+    assert!(
+        write_result.is_err(),
+        "invalid sensitivity must fail the item insert"
+    );
+
+    let raw_event_count: i64 = client
+        .query_one(
+            "SELECT COUNT(*)::bigint FROM ami.memory_raw_events WHERE identity_key = $1",
+            &[&identity_key],
+        )
+        .await
+        .expect("count raw events")
+        .get(0);
+    let memory_item_count: i64 = client
+        .query_one(
+            "SELECT COUNT(*)::bigint FROM ami.memory_items WHERE identity_key = $1",
+            &[&identity_key],
+        )
+        .await
+        .expect("count memory items")
+        .get(0);
+    let provenance_count: i64 = client
+        .query_one(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM ami.memory_provenance mp
+            JOIN ami.memory_items mi ON mi.memory_item_id = mp.memory_item_id
+            WHERE mi.identity_key = $1
+            "#,
+            &[&identity_key],
+        )
+        .await
+        .expect("count provenance")
+        .get(0);
+    let outbox_count: i64 = client
+        .query_one(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM ami.memory_write_outbox wo
+            JOIN ami.memory_items mi ON mi.memory_item_id = wo.memory_item_id
+            WHERE mi.identity_key = $1
+            "#,
+            &[&identity_key],
+        )
+        .await
+        .expect("count write outbox")
+        .get(0);
+    assert_eq!(
+        raw_event_count, 0,
+        "failed item insert must roll back raw event"
+    );
+    assert_eq!(
+        memory_item_count, 0,
+        "failed item insert must not leave memory item"
+    );
+    assert_eq!(
+        provenance_count, 0,
+        "failed item insert must not leave provenance"
+    );
+    assert_eq!(
+        outbox_count, 0,
+        "failed item insert must not leave outbox rows"
+    );
+}
+
+#[tokio::test]
+async fn create_memory_item_rolls_back_item_and_provenance_when_outbox_write_fails()
+-> anyhow::Result<()> {
+    if let Ok(env_text) =
+        std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
+    {
+        for line in env_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if std::env::var_os(key).is_none() {
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+    }
+    unsafe {
+        std::env::set_var("AMI_STACK_NAME", "default");
+    }
+    let cfg = AppConfig::from_env().expect("env config");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
+    bootstrap_schema(&client, &cfg)
+        .await
+        .expect("bootstrap schema");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let identity_key = format!("atomic-outbox-fail-{suffix}");
+    let correlation_id = format!("atomicity_rollback_outbox:{suffix}");
+    let function_name = format!("fail_memory_outbox_{suffix}");
+    let trigger_name = format!("fail_memory_outbox_{suffix}");
+    let setup_sql = format!(
+        r#"
+        CREATE FUNCTION ami.{function_name}() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.payload->>'correlation_id' LIKE 'atomicity_rollback_outbox:%' THEN
+                RAISE EXCEPTION 'injected memory outbox failure for atomicity proof';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER {trigger_name}
+        BEFORE INSERT ON ami.memory_write_outbox
+        FOR EACH ROW EXECUTE FUNCTION ami.{function_name}();
+        "#
+    );
+    client.batch_execute("BEGIN").await?;
+    let setup_result = client.batch_execute(&setup_sql).await;
+    if let Err(error) = setup_result {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(error.into());
+    }
+    client.batch_execute("COMMIT").await?;
+
+    let source_event_ids = vec![format!("atomicity-test:{suffix}")];
+    let evidence_span = json!({"kind":"atomic_outbox_rollback_test"});
+    let metadata = json!({"atomic_outbox_rollback_test": true});
+    let now_epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("unix epoch")
+        .as_millis() as i64;
+    let write_result = create_memory_item(
+        &mut client,
+        "project_alpha",
+        "review",
+        &MemoryItemInsert {
+            source_project_code: None,
+            import_packet_id: None,
+            owner_agent_code: None,
+            item_kind: "fact",
+            identity_key: Some(&identity_key),
+            title: "atomic outbox rollback fixture",
+            summary: Some("must roll back after the item and provenance were inserted"),
+            body: Some("the injected failure occurs during outbox insertion"),
+            sensitivity_class: Some("internal"),
+            truth_state: Some("raw"),
+            trust_state: Some("raw"),
+            verification_state: Some("unverified"),
+            lifecycle_state: Some("hot"),
+            source_event_ids: &source_event_ids,
+            artifact_refs: &[],
+            message_refs: &[],
+            evidence_span: &evidence_span,
+            derivation_kind: Some("operator_write"),
+            observed_at_epoch_ms: Some(now_epoch_ms),
+            recorded_at_epoch_ms: Some(now_epoch_ms),
+            valid_from_epoch_ms: Some(now_epoch_ms),
+            valid_to_epoch_ms: None,
+            last_verified_at_epoch_ms: None,
+            object_version: None,
+            causation_id: Some("atomicity_outbox_failure"),
+            correlation_id: Some(&correlation_id),
+            utility_score: None,
+            freshness_score: None,
+            retention_class: Some("standard"),
+            ttl_epoch_ms: None,
+            decay_policy: None,
+            consolidation_status: None,
+            imported_from: None,
+            schema_version: None,
+            superseded_by_memory_item_id: None,
+            metadata: &metadata,
+        },
+    )
+    .await;
+
+    let result: anyhow::Result<()> = async {
+        anyhow::ensure!(
+            write_result.is_err(),
+            "injected outbox failure must abort the memory write"
+        );
+        let error_text = format!(
+            "{:#}",
+            write_result.expect_err("expected outbox write failure")
+        );
+        anyhow::ensure!(
+            error_text.contains("injected memory outbox failure"),
+            "expected injected outbox failure, got: {error_text}"
+        );
+        let raw_event_count: i64 = client
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM ami.memory_raw_events WHERE identity_key = $1",
+                &[&identity_key],
+            )
+            .await?
+            .get(0);
+        let memory_item_count: i64 = client
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM ami.memory_items WHERE identity_key = $1",
+                &[&identity_key],
+            )
+            .await?
+            .get(0);
+        let provenance_count: i64 = client
+            .query_one(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM ami.memory_provenance mp
+                JOIN ami.memory_items mi ON mi.memory_item_id = mp.memory_item_id
+                WHERE mi.identity_key = $1
+                "#,
+                &[&identity_key],
+            )
+            .await?
+            .get(0);
+        let outbox_count: i64 = client
+            .query_one(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM ami.memory_write_outbox wo
+                JOIN ami.memory_items mi ON mi.memory_item_id = wo.memory_item_id
+                WHERE mi.identity_key = $1
+                "#,
+                &[&identity_key],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(
+            raw_event_count == 0,
+            "raw event survived outbox failure: {raw_event_count}"
+        );
+        anyhow::ensure!(
+            memory_item_count == 0,
+            "memory item survived outbox failure: {memory_item_count}"
+        );
+        anyhow::ensure!(
+            provenance_count == 0,
+            "provenance survived outbox failure: {provenance_count}"
+        );
+        anyhow::ensure!(
+            outbox_count == 0,
+            "outbox rows survived failed transaction: {outbox_count}"
+        );
+        Ok(())
+    }
+    .await;
+
+    let cleanup_sql = format!(
+        "DROP TRIGGER IF EXISTS {trigger_name} ON ami.memory_write_outbox; DROP FUNCTION IF EXISTS ami.{function_name}();"
+    );
+    let cleanup_result = client.batch_execute(&cleanup_sql).await;
+    result?;
+    cleanup_result?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn create_memory_item_rejects_duplicate_current_truth_identity_key() {
     if let Ok(env_text) =
         std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
@@ -1895,7 +2243,7 @@ async fn create_memory_item_rejects_duplicate_current_truth_identity_key() {
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -1910,7 +2258,7 @@ async fn create_memory_item_rejects_duplicate_current_truth_identity_key() {
     let imported_from = json!({"source":"proof","kind":"local"});
 
     create_memory_item(
-        &client,
+        &mut client,
         "project_alpha",
         "review",
         &MemoryItemInsert {
@@ -1956,7 +2304,7 @@ async fn create_memory_item_rejects_duplicate_current_truth_identity_key() {
     .expect("first current identity write");
 
     let error = create_memory_item(
-        &client,
+        &mut client,
         "project_alpha",
         "review",
         &MemoryItemInsert {
@@ -2031,7 +2379,7 @@ async fn create_memory_item_requires_controlled_import_packet_for_cross_project_
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -2057,7 +2405,7 @@ async fn create_memory_item_requires_controlled_import_packet_for_cross_project_
     let metadata = json!({"proof":"stage6-controlled-transfer"});
 
     let error = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "review",
         &MemoryItemInsert {
@@ -2132,7 +2480,7 @@ async fn create_memory_item_rejects_import_packet_target_mismatch() {
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -2165,29 +2513,29 @@ async fn create_memory_item_rejects_import_packet_target_mismatch() {
     )
     .await
     .expect("other target namespace");
-    let packet = create_import_packet(
-        &client,
-        &source_project_code,
-        &target_project_code,
-        Some(&transfer_policy_code),
-        None,
-        "borrowed_unverified",
-        Some("import summary"),
-        Some("controlled transfer"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory-item:{suffix}")],
-        &[format!("artifact://proof/import-packet/{suffix}")],
-        Some("project_link_import"),
-        Some(&json!([format!("event:import-packet:{suffix}")])),
-        Some(&json!([format!("message:import-packet:{suffix}")])),
-        Some(&json!({"kind":"import_packet","case":"target-match"})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_project_code,
+        target_project_code: &target_project_code,
+        transfer_policy_code: Some(&transfer_policy_code),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("import summary"),
+        reason: Some("controlled transfer"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory-item:{suffix}")],
+        artifact_refs: &[format!("artifact://proof/import-packet/{suffix}")],
+        source_kind: Some("project_link_import"),
+        source_event_ids: Some(&json!([format!("event:import-packet:{suffix}")])),
+        message_refs: Some(&json!([format!("message:import-packet:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet","case":"target-match"})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("import packet");
     let source_event_ids = vec![format!("event:import-mismatch:{suffix}")];
@@ -2197,7 +2545,7 @@ async fn create_memory_item_rejects_import_packet_target_mismatch() {
     let metadata = json!({"proof":"stage6-import-target-mismatch"});
 
     let error = create_memory_item(
-        &client,
+        &mut client,
         &other_target_project_code,
         "review",
         &MemoryItemInsert {
@@ -2272,7 +2620,7 @@ async fn create_memory_item_with_borrowed_import_packet_keeps_imported_visibilit
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -2291,29 +2639,29 @@ async fn create_memory_item_with_borrowed_import_packet_keeps_imported_visibilit
     )
     .await
     .expect("target namespace");
-    let packet = create_import_packet(
-        &client,
-        &source_project_code,
-        &target_project_code,
-        Some(&transfer_policy_code),
-        None,
-        "borrowed_unverified",
-        Some("import summary"),
-        Some("controlled transfer"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory-item:{suffix}")],
-        &[format!("artifact://proof/import-visibility/{suffix}")],
-        Some("project_link_import"),
-        Some(&json!([format!("event:import-packet:{suffix}")])),
-        Some(&json!([format!("message:import-packet:{suffix}")])),
-        Some(&json!({"kind":"import_packet","case":"borrowed-imported-visibility"})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_project_code,
+        target_project_code: &target_project_code,
+        transfer_policy_code: Some(&transfer_policy_code),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("import summary"),
+        reason: Some("controlled transfer"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory-item:{suffix}")],
+        artifact_refs: &[format!("artifact://proof/import-visibility/{suffix}")],
+        source_kind: Some("project_link_import"),
+        source_event_ids: Some(&json!([format!("event:import-packet:{suffix}")])),
+        message_refs: Some(&json!([format!("message:import-packet:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet","case":"borrowed-imported-visibility"})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("import packet");
     let source_event_ids = vec![format!("event:import-visibility:{suffix}")];
@@ -2323,7 +2671,7 @@ async fn create_memory_item_with_borrowed_import_packet_keeps_imported_visibilit
     let metadata = json!({"proof":"stage6-imported-visibility"});
 
     let item = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "review",
         &MemoryItemInsert {
@@ -2396,7 +2744,7 @@ async fn relay_memory_write_outbox_marks_rows_published() {
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -2411,7 +2759,7 @@ async fn relay_memory_write_outbox_marks_rows_published() {
     let imported_from = json!({"source":"proof","kind":"local"});
 
     let memory_item = create_memory_item(
-        &client,
+        &mut client,
         "project_alpha",
         "review",
         &MemoryItemInsert {
@@ -2529,7 +2877,7 @@ async fn memory_envelope_view_surfaces_stage2_runtime_fields() {
         std::env::set_var("AMI_STACK_NAME", "default");
     }
     let cfg = AppConfig::from_env().expect("env config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("unix epoch")
@@ -2544,7 +2892,7 @@ async fn memory_envelope_view_surfaces_stage2_runtime_fields() {
     let imported_from = json!({"source":"proof","kind":"local"});
 
     let memory_item = create_memory_item(
-        &client,
+        &mut client,
         "project_alpha",
         "review",
         &MemoryItemInsert {
@@ -3229,13 +3577,17 @@ async fn retracting_memory_card_closes_temporal_window_for_latest_and_future_sli
     .await
     .expect("initial current fact");
 
-    update_memory_card_truth_state(
+    update_memory_card_truth_state_with_reason(
         &client,
         card.memory_card_id,
         Some("retracted"),
         Some("verified"),
         Some("inactive"),
         Some(2_000),
+        MemoryCardTransitionCause {
+            reason: "owner corrected the source fact",
+            source: "mcp_memory_forget",
+        },
     )
     .await
     .expect("retract fact");
@@ -3255,6 +3607,15 @@ async fn retracting_memory_card_closes_temporal_window_for_latest_and_future_sli
     assert_eq!(row.get::<_, String>(1), "inactive");
     assert_eq!(row.get::<_, Option<i64>>(2), Some(2_000));
     assert_eq!(row.get::<_, Option<i64>>(3), Some(2_000));
+    let transition = client.query_one(
+        "SELECT transition_reason, transition_source FROM ami.memory_card_transitions WHERE memory_card_id = $1 ORDER BY created_at DESC LIMIT 1",
+        &[&card.memory_card_id],
+    ).await.expect("retraction audit transition");
+    assert_eq!(
+        transition.get::<_, String>(0),
+        "owner corrected the source fact"
+    );
+    assert_eq!(transition.get::<_, String>(1), "mcp_memory_forget");
 
     let project = get_project_by_code(&client, "project_alpha")
         .await
@@ -4890,7 +5251,7 @@ async fn make_verified_skill_card_for_semantic(
         &["fresh".to_string()],
         &["step".to_string()],
         &["done".to_string()],
-        &[].as_slice(),
+        [].as_slice(),
         Some("ok"),
         "project_private",
         "project",
@@ -6998,7 +7359,9 @@ async fn create_memory_link_decision_continue_materializes_candidate_resume() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7144,7 +7507,9 @@ async fn create_memory_link_decision_child_materializes_parent_rollups() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7290,7 +7655,9 @@ async fn create_memory_link_decision_abstain_and_escalate_materialize_task_event
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7437,7 +7804,9 @@ async fn create_memory_link_decision_pending_link_proposal_materializes_evidence
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7555,7 +7924,9 @@ async fn create_memory_link_decision_policy_scope_filter_rejects_scope_mismatch(
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7677,7 +8048,9 @@ async fn create_memory_link_decision_verification_conflict_check_detects_poisone
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7893,7 +8266,9 @@ async fn create_pending_link_proposal_materializes_evidence_request_event() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -7999,7 +8374,9 @@ async fn create_pending_link_proposal_policy_scope_filter_rejects_scope_mismatch
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -8122,7 +8499,9 @@ async fn create_pending_link_proposal_verification_conflict_check_detects_poison
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -8602,8 +8981,8 @@ async fn create_skill_evidence_bundle_surfaces_stage2_provenance_fields() {
         &model_constraints,
         &tool_constraints,
         &context_constraints,
-        &[source_event_id.clone()],
-        &[artifact_ref.clone()],
+        std::slice::from_ref(&source_event_id),
+        std::slice::from_ref(&artifact_ref),
         &json!({"path":format!("docs/skill-bundle-{suffix}.md"),"line_start":1,"line_end":2}),
         None,
         Some("new"),
@@ -8627,8 +9006,8 @@ async fn create_skill_evidence_bundle_surfaces_stage2_provenance_fields() {
         None,
         "trace",
         Some("bundle summary"),
-        &[source_event_id.clone()],
-        &[artifact_ref.clone()],
+        std::slice::from_ref(&source_event_id),
+        std::slice::from_ref(&artifact_ref),
         Some("skill_trace_capture"),
         Some(&message_refs),
         Some(&evidence_span),
@@ -8785,59 +9164,59 @@ async fn create_stage2_import_shared_context(
     )
     .await
     .expect("target project");
-    ensure_transfer_policy(
+    ensure_transfer_policy(EnsureTransferPolicyInput {
         client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 transfer policy",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        false,
-    )
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 transfer policy",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("transfer policy");
-    add_relation(
+    add_relation(AddRelationInput {
         client,
-        &source_project_code,
-        &target_project_code,
-        "shared_codebase",
-        Some("knowledge_may_transfer"),
-        "facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(&transfer_policy_code),
-        "explicit_foreign",
-    )
+        source_code: &source_project_code,
+        target_code: &target_project_code,
+        relation_type: "shared_codebase",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(&transfer_policy_code),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("project relation");
-    ensure_access_policy(
+    ensure_access_policy(EnsureAccessPolicyInput {
         client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_project_code),
-        &format!("stage2_import_access_{suffix}"),
-        "Stage2 import access",
-        "fact",
-        "cross_project_linked",
-        100,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        true,
-        Some("stage2 import access"),
-        "active",
-    )
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_project_code),
+        code: &format!("stage2_import_access_{suffix}"),
+        display_name: "Stage2 import access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 100,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: true,
+        override_reason: Some("stage2 import access"),
+        status: "active",
+    })
     .await
     .expect("access policy");
 
@@ -8873,29 +9252,29 @@ async fn create_stage2_verified_import_packet(
         "case": case,
         "suffix": suffix,
     });
-    create_import_packet(
+    create_import_packet(ImportPacketCreateInput {
         client,
         source_project_code,
         target_project_code,
-        Some(transfer_policy_code),
-        None,
+        transfer_policy_code: Some(transfer_policy_code),
+        requested_by_agent_code: None,
         status,
-        Some(&summary),
-        Some(&reason),
-        "cross_project_linked",
+        summary: Some(&summary),
+        reason: Some(&reason),
+        imported_by_agent_scope: "cross_project_linked",
         trust_state,
         verification_state,
         borrowed_status,
         can_promote_after_verification,
-        &memory_object_ids,
-        &artifact_refs,
-        Some("import_runtime"),
-        Some(&source_event_ids),
-        Some(&message_refs),
-        Some(&evidence_span),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+        memory_object_ids: &memory_object_ids,
+        artifact_refs: &artifact_refs,
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&source_event_ids),
+        message_refs: Some(&message_refs),
+        evidence_span: Some(&evidence_span),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
 }
 
@@ -9070,8 +9449,8 @@ async fn record_skill_eval_surfaces_stage2_provenance_fields() {
         None,
         "trace",
         Some("bundle"),
-        &[source_event_id.clone()],
-        &[artifact_ref.clone()],
+        std::slice::from_ref(&source_event_id),
+        std::slice::from_ref(&artifact_ref),
         Some("skill_eval_evidence"),
         Some(&message_refs),
         Some(&json!({"kind":"bundle","suffix":suffix})),
@@ -9176,8 +9555,8 @@ async fn record_skill_reuse_log_surfaces_stage2_provenance_fields() {
         Some("proof task"),
         "success",
         Some("summary"),
-        &[source_event_id.clone()],
-        &[artifact_ref.clone()],
+        std::slice::from_ref(&source_event_id),
+        std::slice::from_ref(&artifact_ref),
         Some("skill_reuse_runtime"),
         Some(&message_refs),
         Some(&evidence_span),
@@ -9243,8 +9622,8 @@ async fn record_skill_reuse_log_requires_runtime_constraint_match() {
         Some("proof task"),
         "success",
         Some("summary"),
-        &[source_event_id.clone()],
-        &[artifact_ref.clone()],
+        std::slice::from_ref(&source_event_id),
+        std::slice::from_ref(&artifact_ref),
         Some("skill_reuse_runtime"),
         Some(&message_refs),
         Some(&json!({"kind":"skill_reuse_log"})),
@@ -9382,8 +9761,8 @@ async fn record_skill_reuse_log_verified_requires_match_and_apply() {
         Some("proof task"),
         "neutral",
         Some("summary"),
-        &[source_event_id.clone()],
-        &[artifact_ref.clone()],
+        std::slice::from_ref(&source_event_id),
+        std::slice::from_ref(&artifact_ref),
         Some("skill_reuse_runtime"),
         Some(&message_refs),
         Some(&json!({"kind":"skill_reuse_log"})),
@@ -9545,7 +9924,9 @@ async fn create_import_packet_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9563,29 +9944,29 @@ async fn create_import_packet_surfaces_stage2_provenance_fields() {
     let artifact_refs = vec![format!("artifact://proof/import-packet/{suffix}")];
     let message_refs = json!([format!("message:import-packet:{suffix}")]);
     let evidence_span = json!({"kind":"import_packet","reason":"stage2-proof"});
-    let packet = create_import_packet(
-        &client,
-        &source_project_code,
-        &target_project_code,
-        Some(&transfer_policy_code),
-        None,
-        "borrowed_unverified",
-        Some("import summary"),
-        Some("stage2 import reason"),
-        "imported",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory-item:{suffix}")],
-        &artifact_refs,
-        Some("project_link_import"),
-        Some(&source_event_ids),
-        Some(&message_refs),
-        Some(&evidence_span),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_project_code,
+        target_project_code: &target_project_code,
+        transfer_policy_code: Some(&transfer_policy_code),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("import summary"),
+        reason: Some("stage2 import reason"),
+        imported_by_agent_scope: "imported",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory-item:{suffix}")],
+        artifact_refs: &artifact_refs,
+        source_kind: Some("project_link_import"),
+        source_event_ids: Some(&source_event_ids),
+        message_refs: Some(&message_refs),
+        evidence_span: Some(&evidence_span),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("import packet");
 
@@ -9625,7 +10006,9 @@ async fn ensure_shared_asset_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9643,24 +10026,24 @@ async fn ensure_shared_asset_surfaces_stage2_provenance_fields() {
     let artifact_refs = json!([format!("artifact://proof/shared-asset/{suffix}")]);
     let message_refs = json!([format!("message:shared-asset:{suffix}")]);
     let evidence_span = json!({"kind":"shared_asset","path":"docs/shared.md"});
-    let asset = ensure_shared_asset(
-        &client,
-        &workspace_code,
-        &format!("asset_{suffix}"),
-        "Stage2 asset",
-        "artifact",
-        Some(&source_project_code),
-        Some(&transfer_policy_code),
-        "cross_project_linked",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&source_event_ids),
-        Some(&artifact_refs),
-        Some(&message_refs),
-        Some(&evidence_span),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+    let asset = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("asset_{suffix}"),
+        display_name: "Stage2 asset",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_code),
+        transfer_policy_code: Some(&transfer_policy_code),
+        visibility_scope: "cross_project_linked",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&source_event_ids),
+        artifact_refs: Some(&artifact_refs),
+        message_refs: Some(&message_refs),
+        evidence_span: Some(&evidence_span),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("shared asset");
 
@@ -9704,7 +10087,9 @@ async fn ensure_shared_asset_policy_scope_filter_requires_transfer_policy_for_cr
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9718,26 +10103,26 @@ async fn ensure_shared_asset_policy_scope_filter_requires_transfer_policy_for_cr
         .as_nanos();
     let (workspace_code, source_project_code, _target_project_code, _transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
-    let error = ensure_shared_asset(
-        &client,
-        &workspace_code,
-        &format!("missing_policy_asset_{suffix}"),
-        "Missing policy asset",
-        "artifact",
-        Some(&source_project_code),
-        None,
-        "cross_project_linked",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:missing-policy:{suffix}")])),
-        Some(&json!([format!(
+    let error = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("missing_policy_asset_{suffix}"),
+        display_name: "Missing policy asset",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_code),
+        transfer_policy_code: None,
+        visibility_scope: "cross_project_linked",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:missing-policy:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/missing-policy/{suffix}"
         )])),
-        Some(&json!([format!("message:missing-policy:{suffix}")])),
-        Some(&json!({"kind":"shared_asset","case":"missing-transfer-policy"})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        message_refs: Some(&json!([format!("message:missing-policy:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset","case":"missing-transfer-policy"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect_err("shared asset without transfer policy rejected");
     assert!(error.to_string().contains("requires transfer_policy"));
@@ -9755,7 +10140,9 @@ async fn ensure_shared_asset_verification_conflict_check_detects_poisoned_eviden
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9769,26 +10156,26 @@ async fn ensure_shared_asset_verification_conflict_check_detects_poisoned_eviden
         .as_nanos();
     let (workspace_code, source_project_code, _target_project_code, transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
-    let error = ensure_shared_asset(
-        &client,
-        &workspace_code,
-        &format!("poisoned_asset_{suffix}"),
-        "Poisoned asset",
-        "artifact",
-        Some(&source_project_code),
-        Some(&transfer_policy_code),
-        "cross_project_linked",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:poisoned-asset:{suffix}")])),
-        Some(&json!([format!(
+    let error = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("poisoned_asset_{suffix}"),
+        display_name: "Poisoned asset",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_code),
+        transfer_policy_code: Some(&transfer_policy_code),
+        visibility_scope: "cross_project_linked",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:poisoned-asset:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/poisoned-asset/{suffix}"
         )])),
-        Some(&json!([format!("message:poisoned-asset:{suffix}")])),
-        Some(&json!({"kind":"shared_asset","poisoned":true})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        message_refs: Some(&json!([format!("message:poisoned-asset:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset","poisoned":true})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect_err("poisoned shared asset rejected");
     assert!(error.to_string().contains("flagged poisoned"));
@@ -9806,7 +10193,9 @@ async fn ensure_shared_asset_surfaces_stage2_provenance_fields_for_org_global() 
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9821,26 +10210,26 @@ async fn ensure_shared_asset_surfaces_stage2_provenance_fields_for_org_global() 
     let (workspace_code, source_project_code, _target_project_code, transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
     let evidence_span = json!({"kind":"shared_asset","scope":"org_global"});
-    let asset = ensure_shared_asset(
-        &client,
-        &workspace_code,
-        &format!("org_global_asset_{suffix}"),
-        "Org-global asset",
-        "artifact",
-        Some(&source_project_code),
-        Some(&transfer_policy_code),
-        "org_global",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:org-global-asset:{suffix}")])),
-        Some(&json!([format!(
+    let asset = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("org_global_asset_{suffix}"),
+        display_name: "Org-global asset",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_code),
+        transfer_policy_code: Some(&transfer_policy_code),
+        visibility_scope: "org_global",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:org-global-asset:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/org-global-asset/{suffix}"
         )])),
-        Some(&json!([format!("message:org-global-asset:{suffix}")])),
-        Some(&evidence_span),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        message_refs: Some(&json!([format!("message:org-global-asset:{suffix}")])),
+        evidence_span: Some(&evidence_span),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("org_global shared asset");
 
@@ -9875,7 +10264,9 @@ async fn bind_shared_asset_to_project_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9889,24 +10280,24 @@ async fn bind_shared_asset_to_project_surfaces_stage2_provenance_fields() {
         .as_nanos();
     let (workspace_code, source_project_code, target_project_code, transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
-    let asset = ensure_shared_asset(
-        &client,
-        &workspace_code,
-        &format!("binding_asset_{suffix}"),
-        "Binding asset",
-        "component",
-        Some(&source_project_code),
-        Some(&transfer_policy_code),
-        "cross_project_linked",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:binding-asset:{suffix}")])),
-        Some(&json!([format!("artifact://proof/binding-asset/{suffix}")])),
-        Some(&json!([format!("message:binding-asset:{suffix}")])),
-        Some(&json!({"kind":"shared_asset","binding":"source"})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+    let asset = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("binding_asset_{suffix}"),
+        display_name: "Binding asset",
+        asset_kind: "component",
+        source_project_code: Some(&source_project_code),
+        transfer_policy_code: Some(&transfer_policy_code),
+        visibility_scope: "cross_project_linked",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:binding-asset:{suffix}")])),
+        artifact_refs: Some(&json!([format!("artifact://proof/binding-asset/{suffix}")])),
+        message_refs: Some(&json!([format!("message:binding-asset:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset","binding":"source"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("shared asset");
 
@@ -9914,19 +10305,19 @@ async fn bind_shared_asset_to_project_surfaces_stage2_provenance_fields() {
     let artifact_refs = json!([format!("artifact://proof/shared-asset-binding/{suffix}")]);
     let message_refs = json!([format!("message:shared-asset-binding:{suffix}")]);
     let evidence_span = json!({"kind":"shared_asset_project","binding":"consumer"});
-    bind_shared_asset_to_project(
-        &client,
-        &asset.code,
-        &target_project_code,
-        "consumer",
-        Some("shared_asset_binding"),
-        Some(&source_event_ids),
-        Some(&artifact_refs),
-        Some(&message_refs),
-        Some(&evidence_span),
-        Some("extract"),
-        Some("shared-asset-project-binding-v1"),
-    )
+    bind_shared_asset_to_project(BindSharedAssetToProjectInput {
+        client: &client,
+        asset_code: &asset.code,
+        project_code: &target_project_code,
+        binding_kind: "consumer",
+        source_kind: Some("shared_asset_binding"),
+        source_event_ids: Some(&source_event_ids),
+        artifact_refs: Some(&artifact_refs),
+        message_refs: Some(&message_refs),
+        evidence_span: Some(&evidence_span),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-project-binding-v1"),
+    })
     .await
     .expect("binding");
 
@@ -9983,7 +10374,9 @@ async fn bind_shared_asset_to_project_allows_org_global_within_workspace() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -9997,46 +10390,46 @@ async fn bind_shared_asset_to_project_allows_org_global_within_workspace() {
         .as_nanos();
     let (workspace_code, source_project_code, target_project_code, transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
-    let asset = ensure_shared_asset(
-        &client,
-        &workspace_code,
-        &format!("org_global_binding_asset_{suffix}"),
-        "Org-global binding asset",
-        "artifact",
-        Some(&source_project_code),
-        Some(&transfer_policy_code),
-        "org_global",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:org-global-binding-asset:{suffix}")])),
-        Some(&json!([format!(
+    let asset = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("org_global_binding_asset_{suffix}"),
+        display_name: "Org-global binding asset",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_code),
+        transfer_policy_code: Some(&transfer_policy_code),
+        visibility_scope: "org_global",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:org-global-binding-asset:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/org-global-binding-asset/{suffix}"
         )])),
-        Some(&json!([format!(
+        message_refs: Some(&json!([format!(
             "message:org-global-binding-asset:{suffix}"
         )])),
-        Some(&json!({"kind":"shared_asset","scope":"org_global"})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        evidence_span: Some(&json!({"kind":"shared_asset","scope":"org_global"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("shared asset");
 
-    bind_shared_asset_to_project(
-        &client,
-        &asset.code,
-        &target_project_code,
-        "consumer",
-        Some("shared_asset_binding"),
-        Some(&json!([format!("event:org-global-binding:{suffix}")])),
-        Some(&json!([format!(
+    bind_shared_asset_to_project(BindSharedAssetToProjectInput {
+        client: &client,
+        asset_code: &asset.code,
+        project_code: &target_project_code,
+        binding_kind: "consumer",
+        source_kind: Some("shared_asset_binding"),
+        source_event_ids: Some(&json!([format!("event:org-global-binding:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/org-global-binding/{suffix}"
         )])),
-        Some(&json!([format!("message:org-global-binding:{suffix}")])),
-        Some(&json!({"kind":"shared_asset_project","scope":"org_global"})),
-        Some("extract"),
-        Some("shared-asset-project-binding-v1"),
-    )
+        message_refs: Some(&json!([format!("message:org-global-binding:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset_project","scope":"org_global"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-project-binding-v1"),
+    })
     .await
     .expect("org_global binding");
 
@@ -10078,7 +10471,9 @@ async fn bind_shared_asset_to_project_rejects_cross_workspace_binding() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -10094,46 +10489,46 @@ async fn bind_shared_asset_to_project_rejects_cross_workspace_binding() {
         create_stage2_import_shared_context(&client, suffix).await;
     let (_workspace_b, _source_project_b, target_project_b, _transfer_policy_b) =
         create_stage2_import_shared_context(&client, suffix + 1).await;
-    let asset = ensure_shared_asset(
-        &client,
-        &workspace_a,
-        &format!("cross_workspace_asset_{suffix}"),
-        "Cross-workspace asset",
-        "artifact",
-        Some(&source_project_a),
-        Some(&transfer_policy_a),
-        "cross_project_linked",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:cross-workspace-asset:{suffix}")])),
-        Some(&json!([format!(
+    let asset = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_a,
+        code: &format!("cross_workspace_asset_{suffix}"),
+        display_name: "Cross-workspace asset",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_a),
+        transfer_policy_code: Some(&transfer_policy_a),
+        visibility_scope: "cross_project_linked",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:cross-workspace-asset:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/cross-workspace-asset/{suffix}"
         )])),
-        Some(&json!([format!("message:cross-workspace-asset:{suffix}")])),
-        Some(&json!({"kind":"shared_asset","scope":"workspace-a"})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        message_refs: Some(&json!([format!("message:cross-workspace-asset:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset","scope":"workspace-a"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("shared asset");
 
-    let error = bind_shared_asset_to_project(
-        &client,
-        &asset.code,
-        &target_project_b,
-        "consumer",
-        Some("shared_asset_binding"),
-        Some(&json!([format!("event:cross-workspace-binding:{suffix}")])),
-        Some(&json!([format!(
+    let error = bind_shared_asset_to_project(BindSharedAssetToProjectInput {
+        client: &client,
+        asset_code: &asset.code,
+        project_code: &target_project_b,
+        binding_kind: "consumer",
+        source_kind: Some("shared_asset_binding"),
+        source_event_ids: Some(&json!([format!("event:cross-workspace-binding:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/cross-workspace-binding/{suffix}"
         )])),
-        Some(&json!([format!(
+        message_refs: Some(&json!([format!(
             "message:cross-workspace-binding:{suffix}"
         )])),
-        Some(&json!({"kind":"shared_asset_project","scope":"cross-workspace"})),
-        Some("extract"),
-        Some("shared-asset-project-binding-v1"),
-    )
+        evidence_span: Some(&json!({"kind":"shared_asset_project","scope":"cross-workspace"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-project-binding-v1"),
+    })
     .await
     .expect_err("cross-workspace binding rejected");
     let detail = error.to_string();
@@ -10156,7 +10551,9 @@ async fn bind_shared_asset_to_project_uses_workspace_scoped_asset_lookup() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -10174,66 +10571,68 @@ async fn bind_shared_asset_to_project_uses_workspace_scoped_asset_lookup() {
     let (workspace_b, source_project_b, _target_project_b, transfer_policy_b) =
         create_stage2_import_shared_context(&client, suffix + 1).await;
 
-    let asset_a = ensure_shared_asset(
-        &client,
-        &workspace_a,
-        &shared_code,
-        "Duplicate asset workspace A",
-        "artifact",
-        Some(&source_project_a),
-        Some(&transfer_policy_a),
-        "org_global",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:duplicate-asset-a:{suffix}")])),
-        Some(&json!([format!(
+    let asset_a = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_a,
+        code: &shared_code,
+        display_name: "Duplicate asset workspace A",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_a),
+        transfer_policy_code: Some(&transfer_policy_a),
+        visibility_scope: "org_global",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:duplicate-asset-a:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/duplicate-asset-a/{suffix}"
         )])),
-        Some(&json!([format!("message:duplicate-asset-a:{suffix}")])),
-        Some(&json!({"kind":"shared_asset","workspace":"a"})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        message_refs: Some(&json!([format!("message:duplicate-asset-a:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset","workspace":"a"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("workspace a asset");
-    let asset_b = ensure_shared_asset(
-        &client,
-        &workspace_b,
-        &shared_code,
-        "Duplicate asset workspace B",
-        "artifact",
-        Some(&source_project_b),
-        Some(&transfer_policy_b),
-        "org_global",
-        "active",
-        Some("shared_asset_extract"),
-        Some(&json!([format!("event:duplicate-asset-b:{suffix}")])),
-        Some(&json!([format!(
+    let asset_b = ensure_shared_asset(EnsureSharedAssetInput {
+        client: &client,
+        workspace_code: &workspace_b,
+        code: &shared_code,
+        display_name: "Duplicate asset workspace B",
+        asset_kind: "artifact",
+        source_project_code: Some(&source_project_b),
+        transfer_policy_code: Some(&transfer_policy_b),
+        visibility_scope: "org_global",
+        status: "active",
+        source_kind: Some("shared_asset_extract"),
+        source_event_ids: Some(&json!([format!("event:duplicate-asset-b:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/duplicate-asset-b/{suffix}"
         )])),
-        Some(&json!([format!("message:duplicate-asset-b:{suffix}")])),
-        Some(&json!({"kind":"shared_asset","workspace":"b"})),
-        Some("extract"),
-        Some("shared-asset-envelope-v1"),
-    )
+        message_refs: Some(&json!([format!("message:duplicate-asset-b:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"shared_asset","workspace":"b"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-envelope-v1"),
+    })
     .await
     .expect("workspace b asset");
 
-    bind_shared_asset_to_project(
-        &client,
-        &shared_code,
-        &target_project_a,
-        "consumer",
-        Some("shared_asset_binding"),
-        Some(&json!([format!("event:duplicate-binding:{suffix}")])),
-        Some(&json!([format!(
+    bind_shared_asset_to_project(BindSharedAssetToProjectInput {
+        client: &client,
+        asset_code: &shared_code,
+        project_code: &target_project_a,
+        binding_kind: "consumer",
+        source_kind: Some("shared_asset_binding"),
+        source_event_ids: Some(&json!([format!("event:duplicate-binding:{suffix}")])),
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/duplicate-binding/{suffix}"
         )])),
-        Some(&json!([format!("message:duplicate-binding:{suffix}")])),
-        Some(&json!({"kind":"shared_asset_project","scope":"workspace-scoped-lookup"})),
-        Some("extract"),
-        Some("shared-asset-project-binding-v1"),
-    )
+        message_refs: Some(&json!([format!("message:duplicate-binding:{suffix}")])),
+        evidence_span: Some(
+            &json!({"kind":"shared_asset_project","scope":"workspace-scoped-lookup"}),
+        ),
+        derivation_kind: Some("extract"),
+        schema_version: Some("shared-asset-project-binding-v1"),
+    })
     .await
     .expect("workspace-scoped binding");
 
@@ -10276,7 +10675,9 @@ async fn create_retrieval_trace_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -10414,7 +10815,9 @@ async fn create_retrieval_trace_policy_scope_filter_rejects_context_pack_scope_m
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -10530,7 +10933,9 @@ async fn create_retrieval_trace_verification_conflict_check_detects_decision_tra
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -10626,14 +11031,16 @@ async fn create_memory_provenance_surfaces_stage2_runtime_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -10656,7 +11063,7 @@ async fn create_memory_provenance_surfaces_stage2_runtime_fields() {
     let namespace_id: Uuid = ids.get(1);
 
     let memory_item = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -10793,14 +11200,16 @@ async fn create_memory_provenance_policy_scope_filter_rejects_memory_item_scope_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -10832,7 +11241,7 @@ async fn create_memory_provenance_policy_scope_filter_rejects_memory_item_scope_
     .await
     .expect("other namespace");
     let other_item = create_memory_item(
-        &client,
+        &mut client,
         &other_project_code,
         "default",
         &MemoryItemInsert {
@@ -10922,7 +11331,9 @@ async fn create_memory_provenance_verification_conflict_check_detects_poisoned_e
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -10978,7 +11389,9 @@ async fn create_restore_pack_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11089,7 +11502,9 @@ async fn create_restore_pack_policy_scope_filter_requires_source_snapshot_for_wo
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11150,7 +11565,9 @@ async fn create_restore_pack_concurrent_same_source_snapshot_reuses_single_row()
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11284,7 +11701,9 @@ async fn create_restore_pack_exact_replay_reuses_same_row_without_mutation() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11399,7 +11818,9 @@ async fn create_restore_pack_exact_replay_reuses_same_row_when_captured_at_advan
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11539,7 +11960,9 @@ async fn create_restore_pack_same_source_snapshot_conflicting_payload_is_rejecte
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11679,7 +12102,9 @@ async fn create_restore_pack_concurrent_same_source_snapshot_conflicting_payload
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11835,7 +12260,9 @@ async fn create_restore_pack_missing_snapshot_behind_verified_hint_fails_before_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -11942,7 +12369,9 @@ async fn create_restore_pack_invalid_pack_kind_fails_before_write() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12055,7 +12484,9 @@ async fn create_restore_pack_invalid_derivation_kind_fails_before_write() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12168,7 +12599,9 @@ async fn create_restore_pack_forced_outcome_unknown_after_write_keeps_row_materi
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12294,7 +12727,9 @@ async fn restore_pack_schema_rejects_source_snapshot_delete_while_restore_pack_d
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12425,7 +12860,9 @@ async fn delete_observability_snapshots_skips_restrict_protected_rows() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12573,7 +13010,9 @@ async fn restore_pack_schema_rejects_raw_workspace_restore_pack_without_source_s
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12704,7 +13143,9 @@ async fn get_restore_pack_rejects_dirty_workspace_restore_pack_without_source_sn
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12835,7 +13276,9 @@ async fn restore_pack_workspace_source_snapshot_check_migration_deletes_dirty_or
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -12993,7 +13436,9 @@ async fn restore_pack_workspace_source_snapshot_check_migration_failure_rolls_ba
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -13151,7 +13596,9 @@ async fn bootstrap_schema_restores_restore_pack_source_identity_law_and_cleans_d
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -13374,7 +13821,9 @@ async fn restore_packs_schema_rejects_raw_duplicate_same_source_snapshot() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -13545,7 +13994,9 @@ async fn restore_packs_bootstrap_dedupe_prefers_newer_source_time_over_later_ins
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -13745,7 +14196,9 @@ async fn lookup_restore_pack_by_source_snapshot_id_prefers_canonical_newer_sourc
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -13920,7 +14373,9 @@ async fn lookup_restore_pack_by_source_snapshot_id_prefers_non_null_source_time_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -14098,7 +14553,9 @@ async fn restore_packs_bootstrap_dedupe_prefers_higher_source_time_even_if_inser
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -14297,7 +14754,9 @@ async fn restore_packs_bootstrap_dedupe_uses_created_at_when_source_time_ties() 
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -14494,7 +14953,9 @@ async fn restore_packs_bootstrap_dedupe_prefers_higher_captured_at_when_created_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -14691,7 +15152,9 @@ async fn restore_packs_bootstrap_dedupe_prefers_non_null_captured_at_when_create
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -14895,7 +15358,9 @@ async fn restore_packs_bootstrap_dedupe_prefers_non_null_source_time_over_later_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -15097,7 +15562,9 @@ async fn restore_packs_bootstrap_dedupe_uses_restore_pack_id_as_last_tiebreak_wh
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -15305,7 +15772,9 @@ async fn create_restore_pack_forced_before_write_failure_leaves_no_row() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -15426,7 +15895,9 @@ async fn create_restore_pack_policy_scope_filter_rejects_snapshot_scope_mismatch
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -15502,7 +15973,9 @@ async fn create_restore_pack_verification_conflict_check_detects_poisoned_eviden
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -15578,14 +16051,16 @@ async fn create_memory_edge_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -15604,7 +16079,7 @@ async fn create_memory_edge_surfaces_stage2_provenance_fields() {
         "event_id": format!("event:memory-edge:{suffix}")
     });
     let left = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         namespace_code,
         &MemoryItemInsert {
@@ -15649,7 +16124,7 @@ async fn create_memory_edge_surfaces_stage2_provenance_fields() {
     .await
     .expect("left memory item");
     let right = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         namespace_code,
         &MemoryItemInsert {
@@ -15756,14 +16231,16 @@ async fn create_memory_edge_policy_scope_filter_rejects_source_scope_mismatch() 
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -15796,7 +16273,7 @@ async fn create_memory_edge_policy_scope_filter_rejects_source_scope_mismatch() 
     .expect("other namespace");
     let shared_evidence = json!({"kind":"memory_edge_scope_mismatch"});
     let left = create_memory_item(
-        &client,
+        &mut client,
         &other_project_code,
         "default",
         &MemoryItemInsert {
@@ -15841,7 +16318,7 @@ async fn create_memory_edge_policy_scope_filter_rejects_source_scope_mismatch() 
     .await
     .expect("other left item");
     let right = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -15935,14 +16412,16 @@ async fn create_memory_edge_verification_conflict_check_detects_poisoned_evidenc
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -15950,7 +16429,7 @@ async fn create_memory_edge_verification_conflict_check_detects_poisoned_evidenc
     let (_workspace_code, _source_project_code, target_project_code, _transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
     let left = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -15995,7 +16474,7 @@ async fn create_memory_edge_verification_conflict_check_detects_poisoned_evidenc
     .await
     .expect("left item");
     let right = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -16088,14 +16567,16 @@ async fn create_memory_conflict_surfaces_stage2_provenance_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -16114,7 +16595,7 @@ async fn create_memory_conflict_surfaces_stage2_provenance_fields() {
         "event_id": format!("event:memory-conflict:{suffix}")
     });
     let left = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         namespace_code,
         &MemoryItemInsert {
@@ -16159,7 +16640,7 @@ async fn create_memory_conflict_surfaces_stage2_provenance_fields() {
     .await
     .expect("left memory item");
     let right = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         namespace_code,
         &MemoryItemInsert {
@@ -16297,14 +16778,16 @@ async fn create_memory_conflict_policy_scope_filter_rejects_left_scope_mismatch(
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -16336,7 +16819,7 @@ async fn create_memory_conflict_policy_scope_filter_rejects_left_scope_mismatch(
     .await
     .expect("other namespace");
     let left = create_memory_item(
-        &client,
+        &mut client,
         &other_project_code,
         "default",
         &MemoryItemInsert {
@@ -16383,7 +16866,7 @@ async fn create_memory_conflict_policy_scope_filter_rejects_left_scope_mismatch(
     .await
     .expect("other left item");
     let right = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -16478,14 +16961,16 @@ async fn create_memory_conflict_verification_conflict_check_detects_poisoned_evi
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
     }
 
     let cfg = AppConfig::from_env().expect("config");
-    let client = connect_admin(&cfg).await.expect("postgres");
+    let mut client = connect_admin(&cfg).await.expect("postgres");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -16493,7 +16978,7 @@ async fn create_memory_conflict_verification_conflict_check_detects_poisoned_evi
     let (_workspace_code, _source_project_code, target_project_code, _transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
     let left = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -16540,7 +17025,7 @@ async fn create_memory_conflict_verification_conflict_check_detects_poisoned_evi
     .await
     .expect("left item");
     let right = create_memory_item(
-        &client,
+        &mut client,
         &target_project_code,
         "default",
         &MemoryItemInsert {
@@ -16633,7 +17118,9 @@ async fn ensure_policy_surfaces_materialize_policy_rules() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -16666,44 +17153,44 @@ async fn ensure_policy_surfaces_materialize_policy_rules() {
     .await
     .expect("project");
 
-    let transfer_policy = ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &format!("policy_transfer_{suffix}"),
-        "Policy transfer",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        false,
-    )
+    let transfer_policy = ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("policy_transfer_{suffix}"),
+        display_name: "Policy transfer",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("transfer policy");
-    let access_policy = ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&project_code),
-        &format!("policy_access_{suffix}"),
-        "Policy access",
-        "fact",
-        "project_shared",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        None,
-        "active",
-    )
+    let access_policy = ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&project_code),
+        code: &format!("policy_access_{suffix}"),
+        display_name: "Policy access",
+        object_class: "fact",
+        scope_type: "project_shared",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: None,
+        status: "active",
+    })
     .await
     .expect("access policy");
 
@@ -16790,7 +17277,9 @@ async fn create_policy_rule_surfaces_stage2_runtime_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -16895,7 +17384,9 @@ async fn create_policy_rule_policy_scope_filter_rejects_workspace_scope_with_pro
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -16977,7 +17468,9 @@ async fn create_policy_rule_verification_conflict_check_detects_poisoned_evidenc
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17055,7 +17548,9 @@ async fn create_quarantine_item_surfaces_stage2_runtime_fields() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17189,7 +17684,9 @@ async fn create_quarantine_item_policy_scope_filter_rejects_missing_entity_id_fo
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17253,7 +17750,9 @@ async fn create_quarantine_item_verification_conflict_check_detects_poisoned_evi
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17317,7 +17816,9 @@ async fn update_import_packet_quarantine_materializes_and_releases_quarantine_it
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17364,84 +17865,84 @@ async fn update_import_packet_quarantine_materializes_and_releases_quarantine_it
     )
     .await
     .expect("target project");
-    let transfer_policy = ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &format!("quarantine_transfer_{suffix}"),
-        "Quarantine transfer",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        false,
-    )
+    let transfer_policy = ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("quarantine_transfer_{suffix}"),
+        display_name: "Quarantine transfer",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("transfer policy");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &format!("quarantine_access_{suffix}"),
-        "Quarantine access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        None,
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &format!("quarantine_access_{suffix}"),
+        display_name: "Quarantine access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: None,
+        status: "active",
+    })
     .await
     .expect("access policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(transfer_policy.code.as_str()),
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation");
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy.code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("quarantine packet"),
-        Some("quarantine runtime proof"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        true,
-        &[format!("memory_item:{suffix}")],
-        &[format!("file:///tmp/quarantine_artifact_{suffix}.md")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:{suffix}")])),
-        Some(&json!([format!("thread:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("quarantine packet"),
+        reason: Some("quarantine runtime proof"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: true,
+        memory_object_ids: &[format!("memory_item:{suffix}")],
+        artifact_refs: &[format!("file:///tmp/quarantine_artifact_{suffix}.md")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("import packet");
 
@@ -17541,7 +18042,9 @@ async fn reconcile_import_packet_quarantines_autonomously_releases_clean_packet(
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17588,84 +18091,84 @@ async fn reconcile_import_packet_quarantines_autonomously_releases_clean_packet(
     )
     .await
     .expect("target project");
-    let transfer_policy = ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &format!("auto_release_transfer_{suffix}"),
-        "Auto release transfer",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    let transfer_policy = ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("auto_release_transfer_{suffix}"),
+        display_name: "Auto release transfer",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("transfer policy");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &format!("auto_release_access_{suffix}"),
-        "Auto release access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        None,
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &format!("auto_release_access_{suffix}"),
+        display_name: "Auto release access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: None,
+        status: "active",
+    })
     .await
     .expect("access policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(transfer_policy.code.as_str()),
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation");
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy.code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("auto release packet"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:{suffix}")],
-        &[format!("file:///tmp/auto_release_artifact_{suffix}.md")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:{suffix}")])),
-        Some(&json!([format!("thread:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("auto release packet"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:{suffix}")],
+        artifact_refs: &[format!("file:///tmp/auto_release_artifact_{suffix}.md")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("packet");
 
@@ -17736,7 +18239,9 @@ async fn reconcile_import_packet_quarantines_releases_stale_verified_quarantine_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17788,84 +18293,84 @@ async fn reconcile_import_packet_quarantines_releases_stale_verified_quarantine_
     )
     .await
     .expect("target project");
-    let transfer_policy = ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &format!("stale_quarantine_transfer_{suffix}"),
-        "Stale quarantine transfer",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    let transfer_policy = ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("stale_quarantine_transfer_{suffix}"),
+        display_name: "Stale quarantine transfer",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("transfer policy");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &format!("stale_quarantine_access_{suffix}"),
-        "Stale quarantine access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        None,
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &format!("stale_quarantine_access_{suffix}"),
+        display_name: "Stale quarantine access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: None,
+        status: "active",
+    })
     .await
     .expect("access policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(transfer_policy.code.as_str()),
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation");
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy.code.as_str()),
-        None,
-        "verified",
-        Some("stale quarantine packet"),
-        Some("verified packet with stale quarantine"),
-        "cross_project_linked",
-        "verified",
-        "verified",
-        "verified_local_copy",
-        true,
-        &[format!("memory_item:{suffix}")],
-        &[format!("file:///tmp/stale_quarantine_artifact_{suffix}.md")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:{suffix}")])),
-        Some(&json!([format!("thread:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        requested_by_agent_code: None,
+        status: "verified",
+        summary: Some("stale quarantine packet"),
+        reason: Some("verified packet with stale quarantine"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "verified",
+        verification_state: "verified",
+        borrowed_status: "verified_local_copy",
+        can_promote_after_verification: true,
+        memory_object_ids: &[format!("memory_item:{suffix}")],
+        artifact_refs: &[format!("file:///tmp/stale_quarantine_artifact_{suffix}.md")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("packet");
     let _ = create_quarantine_item(
@@ -17942,7 +18447,9 @@ async fn reconcile_import_packet_quarantines_rejects_approval_gated_packet() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -17989,84 +18496,84 @@ async fn reconcile_import_packet_quarantines_rejects_approval_gated_packet() {
     )
     .await
     .expect("target project");
-    let transfer_policy = ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &format!("auto_reject_transfer_{suffix}"),
-        "Auto reject transfer",
-        "manual_review",
-        true,
-        true,
-        true,
-        true,
-    )
+    let transfer_policy = ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("auto_reject_transfer_{suffix}"),
+        display_name: "Auto reject transfer",
+        default_decision: "manual_review",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: true,
+    })
     .await
     .expect("transfer policy");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &format!("auto_reject_access_{suffix}"),
-        "Auto reject access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        None,
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &format!("auto_reject_access_{suffix}"),
+        display_name: "Auto reject access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: None,
+        status: "active",
+    })
     .await
     .expect("access policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        true,
-        Some(transfer_policy.code.as_str()),
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: true,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation");
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy.code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("auto reject packet"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:{suffix}")],
-        &[format!("file:///tmp/auto_reject_artifact_{suffix}.md")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:{suffix}")])),
-        Some(&json!([format!("thread:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("auto reject packet"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:{suffix}")],
+        artifact_refs: &[format!("file:///tmp/auto_reject_artifact_{suffix}.md")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("packet");
 
@@ -18159,7 +18666,9 @@ async fn reconcile_import_packet_quarantines_rejects_any_strict_active_relation_
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -18175,77 +18684,77 @@ async fn reconcile_import_packet_quarantines_rejects_any_strict_active_relation_
         create_stage2_import_shared_context(&client, suffix).await;
 
     let strict_relation_policy_code = format!("auto_reject_strict_relation_policy_{suffix}");
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &strict_relation_policy_code,
-        "Auto reject strict relation policy",
-        "borrowed_unverified",
-        true,
-        true,
-        false,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &strict_relation_policy_code,
+        display_name: "Auto reject strict relation policy",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: false,
+        requires_human_approval: false,
+    })
     .await
     .expect("strict relation policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "older_strict_relation",
-        Some("knowledge_may_transfer"),
-        "older_strict_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(strict_relation_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "older_strict_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "older_strict_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(strict_relation_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("older strict relation");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "newer_permissive_relation",
-        Some("knowledge_may_transfer"),
-        "newer_permissive_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(transfer_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "newer_permissive_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "newer_permissive_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("newer permissive relation");
 
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy_code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("auto reject strict relation packet"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:strict_relation:{suffix}")],
-        &[format!(
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("auto reject strict relation packet"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:strict_relation:{suffix}")],
+        artifact_refs: &[format!(
             "artifact://proof/auto-reject-strict-relation/{suffix}"
         )],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:strict_relation:{suffix}")])),
-        Some(&json!([format!("thread:strict_relation:{suffix}")])),
-        Some(
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:strict_relation:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:strict_relation:{suffix}")])),
+        evidence_span: Some(
             &json!({"kind":"import_packet_runtime","case":"strict_relation_reconcile","suffix":suffix}),
         ),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("packet");
 
@@ -18308,7 +18817,9 @@ async fn reconcile_import_packet_quarantines_rejects_no_policy_packet_without_re
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -18360,71 +18871,73 @@ async fn reconcile_import_packet_quarantines_rejects_no_policy_packet_without_re
     )
     .await
     .expect("target project");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &format!("auto_no_policy_access_{suffix}"),
-        "Auto no policy access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        None,
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &format!("auto_no_policy_access_{suffix}"),
+        display_name: "Auto no policy access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: None,
+        status: "active",
+    })
     .await
     .expect("access policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        false,
-        None,
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: None,
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation without transfer policy");
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        None,
-        None,
-        "borrowed_unverified",
-        Some("auto no policy packet"),
-        Some("initial import without policy"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:no_policy:{suffix}")],
-        &[format!("file:///tmp/auto_no_policy_artifact_{suffix}.md")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:no_policy:{suffix}")])),
-        Some(&json!([format!("thread:no_policy:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","case":"no_policy_reconcile","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: None,
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("auto no policy packet"),
+        reason: Some("initial import without policy"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:no_policy:{suffix}")],
+        artifact_refs: &[format!("file:///tmp/auto_no_policy_artifact_{suffix}.md")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:no_policy:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:no_policy:{suffix}")])),
+        evidence_span: Some(
+            &json!({"kind":"import_packet_runtime","case":"no_policy_reconcile","suffix":suffix}),
+        ),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("packet without transfer policy may be imported but not promoted");
 
@@ -18499,7 +19012,9 @@ async fn import_packet_promotion_requires_explicit_relation_and_transfer_policy_
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -18551,84 +19066,84 @@ async fn import_packet_promotion_requires_explicit_relation_and_transfer_policy_
     )
     .await
     .expect("target project");
-    let transfer_policy = ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &format!("approval_gate_transfer_{suffix}"),
-        "Approval gate transfer",
-        "manual_review",
-        true,
-        true,
-        true,
-        true,
-    )
+    let transfer_policy = ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &format!("approval_gate_transfer_{suffix}"),
+        display_name: "Approval gate transfer",
+        default_decision: "manual_review",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: true,
+    })
     .await
     .expect("transfer policy");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &format!("approval_gate_access_{suffix}"),
-        "Approval gate access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        true,
-        Some("approval gate test grants rights but must not bypass locks"),
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &format!("approval_gate_access_{suffix}"),
+        display_name: "Approval gate access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: true,
+        override_reason: Some("approval gate test grants rights but must not bypass locks"),
+        status: "active",
+    })
     .await
     .expect("access policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        true,
-        Some(transfer_policy.code.as_str()),
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: true,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation");
-    let packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy.code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("approval gate packet"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        true,
-        &[format!("memory_item:{suffix}")],
-        &[format!("file:///tmp/approval_gate_artifact_{suffix}.md")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:{suffix}")])),
-        Some(&json!([format!("thread:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy.code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("approval gate packet"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: true,
+        memory_object_ids: &[format!("memory_item:{suffix}")],
+        artifact_refs: &[format!("file:///tmp/approval_gate_artifact_{suffix}.md")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet_runtime","suffix":suffix})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("packet");
 
@@ -18690,17 +19205,17 @@ async fn import_packet_promotion_requires_explicit_relation_and_transfer_policy_
     .expect_err("access policy must not bypass transfer policy human approval lock");
     assert!(format!("{human_lock_error:#}").contains("still requires human approval"));
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy.code,
-        "Approval gate transfer approved",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy.code,
+        display_name: "Approval gate transfer approved",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("approve transfer policy");
 
@@ -18739,7 +19254,9 @@ async fn create_import_packet_direct_verified_state_requires_writeback_gates() {
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -18794,17 +19311,17 @@ async fn create_import_packet_direct_verified_state_requires_writeback_gates() {
             .contains("cannot be promoted without verification_state=verified")
     );
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 transfer policy human approval",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        true,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 transfer policy human approval",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: true,
+    })
     .await
     .expect("human approval policy");
 
@@ -18837,17 +19354,17 @@ async fn create_import_packet_direct_verified_state_requires_writeback_gates() {
         "{rendered_human_approval_error}"
     );
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 transfer policy writeback block",
-        "borrowed_unverified",
-        true,
-        true,
-        false,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 transfer policy writeback block",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: false,
+        requires_human_approval: false,
+    })
     .await
     .expect("writeback block policy");
 
@@ -18868,17 +19385,17 @@ async fn create_import_packet_direct_verified_state_requires_writeback_gates() {
     .expect_err("writeback block must fail direct verified create");
     assert!(format!("{writeback_error:#}").contains("blocks verified writeback"));
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 transfer policy restored",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 transfer policy restored",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("restored permissive policy");
 
@@ -18917,7 +19434,9 @@ async fn create_import_packet_requires_strictest_packet_and_relation_import_poli
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -18933,17 +19452,17 @@ async fn create_import_packet_requires_strictest_packet_and_relation_import_poli
         create_stage2_import_shared_context(&client, suffix).await;
 
     let relation_import_block_code = format!("stage2_relation_import_block_{suffix}");
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &relation_import_block_code,
-        "Stage2 relation import block",
-        "borrowed_unverified",
-        true,
-        false,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &relation_import_block_code,
+        display_name: "Stage2 relation import block",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: false,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("relation import block policy");
 
@@ -18967,35 +19486,35 @@ async fn create_import_packet_requires_strictest_packet_and_relation_import_poli
     .await
     .expect("relation policy update");
 
-    let relation_import_error = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy_code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("stage2 relation import block"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:relation_import_block:{suffix}")],
-        &[format!(
+    let relation_import_error = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("stage2 relation import block"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:relation_import_block:{suffix}")],
+        artifact_refs: &[format!(
             "artifact://proof/stage2-relation-import-block/{suffix}"
         )],
-        Some("import_runtime"),
-        Some(&json!([format!(
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!(
             "import_event:relation_import_block:{suffix}"
         )])),
-        Some(&json!([format!("thread:relation_import_block:{suffix}")])),
-        Some(
+        message_refs: Some(&json!([format!("thread:relation_import_block:{suffix}")])),
+        evidence_span: Some(
             &json!({"kind":"import_packet_runtime","case":"relation_import_block","suffix":suffix}),
         ),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect_err("strict relation import policy must block explicit permissive packet policy");
     assert!(format!("{relation_import_error:#}").contains("blocks import"));
@@ -19010,17 +19529,17 @@ async fn create_import_packet_requires_strictest_packet_and_relation_import_poli
     )
     .await
     .expect("foreign workspace");
-    ensure_transfer_policy(
-        &client,
-        &foreign_workspace_code,
-        &foreign_relation_policy_code,
-        "Stage2 relation import foreign policy",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &foreign_workspace_code,
+        code: &foreign_relation_policy_code,
+        display_name: "Stage2 relation import foreign policy",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("foreign relation policy");
     update_relation(
@@ -19043,35 +19562,35 @@ async fn create_import_packet_requires_strictest_packet_and_relation_import_poli
     .await
     .expect("foreign relation policy update");
 
-    let foreign_relation_error = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy_code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("stage2 relation foreign policy"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:relation_foreign_policy:{suffix}")],
-        &[format!(
+    let foreign_relation_error = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("stage2 relation foreign policy"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:relation_foreign_policy:{suffix}")],
+        artifact_refs: &[format!(
             "artifact://proof/stage2-relation-foreign-policy/{suffix}"
         )],
-        Some("import_runtime"),
-        Some(&json!([format!(
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!(
             "import_event:relation_foreign_policy:{suffix}"
         )])),
-        Some(&json!([format!("thread:relation_foreign_policy:{suffix}")])),
-        Some(
+        message_refs: Some(&json!([format!("thread:relation_foreign_policy:{suffix}")])),
+        evidence_span: Some(
             &json!({"kind":"import_packet_runtime","case":"relation_foreign_policy","suffix":suffix}),
         ),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect_err("foreign relation policy workspace must fail closed on create");
     assert!(
@@ -19095,7 +19614,9 @@ async fn explicit_unknown_transfer_policy_codes_fail_closed_for_import_and_relat
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -19111,29 +19632,31 @@ async fn explicit_unknown_transfer_policy_codes_fail_closed_for_import_and_relat
         create_stage2_import_shared_context(&client, suffix).await;
     let unknown_policy_code = format!("missing_transfer_policy_{suffix}");
 
-    let import_error = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(unknown_policy_code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("stage2 unknown policy import"),
-        Some("explicit unknown policy must fail"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:unknown_policy:{suffix}")],
-        &[format!("artifact://proof/stage2-unknown-policy/{suffix}")],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:unknown_policy:{suffix}")])),
-        Some(&json!([format!("thread:unknown_policy:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","case":"unknown_policy","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+    let import_error = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(unknown_policy_code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("stage2 unknown policy import"),
+        reason: Some("explicit unknown policy must fail"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:unknown_policy:{suffix}")],
+        artifact_refs: &[format!("artifact://proof/stage2-unknown-policy/{suffix}")],
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:unknown_policy:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:unknown_policy:{suffix}")])),
+        evidence_span: Some(
+            &json!({"kind":"import_packet_runtime","case":"unknown_policy","suffix":suffix}),
+        ),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect_err("explicit unknown import packet transfer policy must fail closed");
     assert!(
@@ -19141,19 +19664,19 @@ async fn explicit_unknown_transfer_policy_codes_fail_closed_for_import_and_relat
         "{import_error:#}"
     );
 
-    let relation_add_error = add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "unknown_policy_relation",
-        Some("knowledge_may_transfer"),
-        "unknown_policy_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(unknown_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    let relation_add_error = add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "unknown_policy_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "unknown_policy_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(unknown_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect_err("explicit unknown relation transfer policy must fail closed on add");
     assert!(
@@ -19200,7 +19723,9 @@ async fn update_import_packet_requires_strictest_packet_and_relation_writeback_p
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -19216,45 +19741,45 @@ async fn update_import_packet_requires_strictest_packet_and_relation_writeback_p
         create_stage2_import_shared_context(&client, suffix).await;
 
     let packet_writeback_block_code = format!("stage2_packet_writeback_block_{suffix}");
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &packet_writeback_block_code,
-        "Stage2 packet writeback block",
-        "borrowed_unverified",
-        true,
-        true,
-        false,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &packet_writeback_block_code,
+        display_name: "Stage2 packet writeback block",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: false,
+        requires_human_approval: false,
+    })
     .await
     .expect("packet writeback block policy");
 
-    let strict_packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(packet_writeback_block_code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("stage2 packet writeback block"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:packet_writeback_block:{suffix}")],
-        &[format!(
+    let strict_packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(packet_writeback_block_code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("stage2 packet writeback block"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:packet_writeback_block:{suffix}")],
+        artifact_refs: &[format!(
             "artifact://proof/stage2-packet-writeback-block/{suffix}"
         )],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:packet_writeback_block:{suffix}")])),
-        Some(&json!([format!("thread:packet_writeback_block:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","case":"packet_writeback_block","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:packet_writeback_block:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:packet_writeback_block:{suffix}")])),
+        evidence_span: Some(&json!({"kind":"import_packet_runtime","case":"packet_writeback_block","suffix":suffix})),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("strict packet");
 
@@ -19278,17 +19803,17 @@ async fn update_import_packet_requires_strictest_packet_and_relation_writeback_p
     assert!(format!("{packet_writeback_error:#}").contains("blocks verified writeback"));
 
     let relation_human_block_code = format!("stage2_relation_human_block_{suffix}");
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &relation_human_block_code,
-        "Stage2 relation human block",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        true,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &relation_human_block_code,
+        display_name: "Stage2 relation human block",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: true,
+    })
     .await
     .expect("relation human block policy");
 
@@ -19312,31 +19837,33 @@ async fn update_import_packet_requires_strictest_packet_and_relation_writeback_p
     .await
     .expect("relation policy update");
 
-    let permissive_packet = create_import_packet(
-        &client,
-        &source_code,
-        &target_code,
-        Some(transfer_policy_code.as_str()),
-        None,
-        "borrowed_unverified",
-        Some("stage2 permissive packet"),
-        Some("initial import"),
-        "cross_project_linked",
-        "proposed",
-        "unverified",
-        "borrowed",
-        false,
-        &[format!("memory_item:permissive_packet:{suffix}")],
-        &[format!(
+    let permissive_packet = create_import_packet(ImportPacketCreateInput {
+        client: &client,
+        source_project_code: &source_code,
+        target_project_code: &target_code,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        requested_by_agent_code: None,
+        status: "borrowed_unverified",
+        summary: Some("stage2 permissive packet"),
+        reason: Some("initial import"),
+        imported_by_agent_scope: "cross_project_linked",
+        trust_state: "proposed",
+        verification_state: "unverified",
+        borrowed_status: "borrowed",
+        can_promote_after_verification: false,
+        memory_object_ids: &[format!("memory_item:permissive_packet:{suffix}")],
+        artifact_refs: &[format!(
             "artifact://proof/stage2-permissive-packet/{suffix}"
         )],
-        Some("import_runtime"),
-        Some(&json!([format!("import_event:permissive_packet:{suffix}")])),
-        Some(&json!([format!("thread:permissive_packet:{suffix}")])),
-        Some(&json!({"kind":"import_packet_runtime","case":"permissive_packet","suffix":suffix})),
-        Some("import"),
-        Some("import-packet-envelope-v1"),
-    )
+        source_kind: Some("import_runtime"),
+        source_event_ids: Some(&json!([format!("import_event:permissive_packet:{suffix}")])),
+        message_refs: Some(&json!([format!("thread:permissive_packet:{suffix}")])),
+        evidence_span: Some(
+            &json!({"kind":"import_packet_runtime","case":"permissive_packet","suffix":suffix}),
+        ),
+        derivation_kind: Some("import"),
+        schema_version: Some("import-packet-envelope-v1"),
+    })
     .await
     .expect("permissive packet");
 
@@ -19369,17 +19896,17 @@ async fn update_import_packet_requires_strictest_packet_and_relation_writeback_p
     )
     .await
     .expect("foreign workspace");
-    ensure_transfer_policy(
-        &client,
-        &foreign_workspace_code,
-        &foreign_relation_policy_code,
-        "Stage2 relation writeback foreign policy",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &foreign_workspace_code,
+        code: &foreign_relation_policy_code,
+        display_name: "Stage2 relation writeback foreign policy",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("foreign relation policy");
     update_relation(
@@ -19440,7 +19967,9 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
                 && std::env::var_os(key).is_none()
             {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -19513,17 +20042,17 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
     let (workspace_code, source_code, target_code, transfer_policy_code) =
         create_stage2_import_shared_context(&client, suffix).await;
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 DB trigger human approval",
-        "borrowed_unverified",
-        true,
-        true,
-        true,
-        true,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 DB trigger human approval",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: true,
+    })
     .await
     .expect("human approval policy");
 
@@ -19591,17 +20120,17 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
         "{rendered_human_approval_error}"
     );
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 DB trigger writeback block",
-        "borrowed_unverified",
-        true,
-        true,
-        false,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 DB trigger writeback block",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: false,
+        requires_human_approval: false,
+    })
     .await
     .expect("writeback block policy");
 
@@ -19670,45 +20199,45 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
     );
 
     let limited_access_policy_code = format!("stage2_db_trigger_no_approve_access_{suffix}");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &limited_access_policy_code,
-        "Stage2 DB trigger no approve transfer access",
-        "fact",
-        "cross_project_linked",
-        500,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        false,
-        false,
-        Some("direct DB trigger negative path"),
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &limited_access_policy_code,
+        display_name: "Stage2 DB trigger no approve transfer access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 500,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: false,
+        human_override: false,
+        override_reason: Some("direct DB trigger negative path"),
+        status: "active",
+    })
     .await
     .expect("limited access policy");
 
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &transfer_policy_code,
-        "Stage2 DB trigger permissive transfer",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &transfer_policy_code,
+        display_name: "Stage2 DB trigger permissive transfer",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("permissive transfer policy");
 
@@ -19779,31 +20308,31 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
     );
 
     let no_promote_access_policy_code = format!("stage2_db_trigger_no_promote_access_{suffix}");
-    ensure_access_policy(
-        &client,
-        &workspace_code,
-        None,
-        None,
-        Some(&source_code),
-        &no_promote_access_policy_code,
-        "Stage2 DB trigger no promote access",
-        "fact",
-        "cross_project_linked",
-        600,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        Some("direct DB trigger promote negative path"),
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&source_code),
+        code: &no_promote_access_policy_code,
+        display_name: "Stage2 DB trigger no promote access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 600,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: false,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: Some("direct DB trigger promote negative path"),
+        status: "active",
+    })
     .await
     .expect("no promote access policy");
 
@@ -19910,46 +20439,46 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
     )
     .await
     .expect("no policy target project");
-    ensure_access_policy(
-        &client,
-        &no_policy_workspace_code,
-        None,
-        None,
-        Some(&no_policy_source_code),
-        &format!("stage2_db_trigger_no_policy_access_{suffix}"),
-        "Stage2 DB trigger no policy access",
-        "fact",
-        "cross_project_linked",
-        250,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        true,
-        true,
-        false,
-        Some("direct DB trigger no policy negative path"),
-        "active",
-    )
+    ensure_access_policy(EnsureAccessPolicyInput {
+        client: &client,
+        workspace_code: &no_policy_workspace_code,
+        role_code: None,
+        team_code: None,
+        project_code: Some(&no_policy_source_code),
+        code: &format!("stage2_db_trigger_no_policy_access_{suffix}"),
+        display_name: "Stage2 DB trigger no policy access",
+        object_class: "fact",
+        scope_type: "cross_project_linked",
+        precedence: 250,
+        can_read: true,
+        can_write: true,
+        can_link: true,
+        can_import: true,
+        can_promote: true,
+        can_share_further: true,
+        can_archive: true,
+        can_delete: false,
+        can_quarantine: true,
+        can_approve_transfer: true,
+        human_override: false,
+        override_reason: Some("direct DB trigger no policy negative path"),
+        status: "active",
+    })
     .await
     .expect("no policy access");
-    add_relation(
-        &client,
-        &no_policy_source_code,
-        &no_policy_target_code,
-        "shared_codebase",
-        Some("knowledge_may_transfer"),
-        "facts",
-        "cross_project_linked",
-        "active",
-        false,
-        None,
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &no_policy_source_code,
+        target_code: &no_policy_target_code,
+        relation_type: "shared_codebase",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: None,
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("no policy relation");
 
@@ -20178,47 +20707,47 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
     );
 
     let strict_relation_policy_code = format!("stage2_db_trigger_strict_relation_{suffix}");
-    ensure_transfer_policy(
-        &client,
-        &workspace_code,
-        &strict_relation_policy_code,
-        "Stage2 DB trigger strict relation",
-        "borrowed_unverified",
-        true,
-        true,
-        false,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &workspace_code,
+        code: &strict_relation_policy_code,
+        display_name: "Stage2 DB trigger strict relation",
+        default_decision: "borrowed_unverified",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: false,
+        requires_human_approval: false,
+    })
     .await
     .expect("strict relation policy");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "strict_relation",
-        Some("knowledge_may_transfer"),
-        "strict_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(strict_relation_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "strict_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "strict_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(strict_relation_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("strict relation");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "permissive_relation",
-        Some("knowledge_may_transfer"),
-        "permissive_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(transfer_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "permissive_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "permissive_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("permissive relation");
 
@@ -20317,17 +20846,17 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
     .await
     .expect("foreign policy workspace");
     let foreign_policy_code = format!("stage2_db_trigger_foreign_policy_{suffix}");
-    ensure_transfer_policy(
-        &client,
-        &foreign_workspace_code,
-        &foreign_policy_code,
-        "Stage2 DB trigger foreign permissive policy",
-        "verified_writeback",
-        true,
-        true,
-        true,
-        false,
-    )
+    ensure_transfer_policy(EnsureTransferPolicyInput {
+        client: &client,
+        workspace_code: &foreign_workspace_code,
+        code: &foreign_policy_code,
+        display_name: "Stage2 DB trigger foreign permissive policy",
+        default_decision: "verified_writeback",
+        allow_cross_project_read: true,
+        allow_import: true,
+        allow_verified_writeback: true,
+        requires_human_approval: false,
+    })
     .await
     .expect("foreign permissive policy");
 
@@ -20395,34 +20924,34 @@ async fn import_packets_db_trigger_rejects_direct_verified_writeback_bypass() {
         "{rendered_foreign_policy_error}"
     );
 
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "mixed_foreign_relation",
-        Some("knowledge_may_transfer"),
-        "mixed_foreign_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(foreign_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "mixed_foreign_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "mixed_foreign_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(foreign_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("mixed foreign relation");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "mixed_permissive_relation",
-        Some("knowledge_may_transfer"),
-        "mixed_permissive_facts",
-        "cross_project_linked",
-        "active",
-        false,
-        Some(transfer_policy_code.as_str()),
-        "explicit_foreign",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "mixed_permissive_relation",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "mixed_permissive_facts",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: Some(transfer_policy_code.as_str()),
+        access_mode: "explicit_foreign",
+    })
     .await
     .expect("mixed permissive relation");
 
@@ -20506,7 +21035,9 @@ async fn update_relation_quarantine_materializes_and_resolves_quarantine_item() 
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -20558,19 +21089,19 @@ async fn update_relation_quarantine_materializes_and_resolves_quarantine_item() 
     )
     .await
     .expect("target project");
-    add_relation(
-        &client,
-        &source_code,
-        &target_code,
-        "knowledge_may_transfer",
-        Some("knowledge_may_transfer"),
-        "memory_transfer",
-        "cross_project_linked",
-        "active",
-        false,
-        None,
-        "local_plus_related",
-    )
+    add_relation(AddRelationInput {
+        client: &client,
+        source_code: &source_code,
+        target_code: &target_code,
+        relation_type: "knowledge_may_transfer",
+        project_link_type: Some("knowledge_may_transfer"),
+        shared_contour: "memory_transfer",
+        visibility_scope: "cross_project_linked",
+        relation_status: "active",
+        requires_approval: false,
+        transfer_policy_code: None,
+        access_mode: "local_plus_related",
+    })
     .await
     .expect("relation");
 
@@ -20753,26 +21284,26 @@ async fn create_memory_relation_edge_surfaces_stage2_provenance_fields() {
         "source_card": source_card.memory_card_id,
         "target_card": target_card.memory_card_id,
     });
-    let relation = create_memory_relation_edge(
-        &client,
-        "project_alpha",
-        "review",
-        source_card.memory_card_id,
-        target_card.memory_card_id,
-        "supports",
-        Some("active"),
-        &json!({"proof":"stage2","kind":"relation"}),
-        Some("relation_graph_extract"),
-        Some(&source_event_ids),
-        Some(&artifact_refs),
-        Some(&message_refs),
-        Some(&evidence_span),
-        Some("extract"),
-        Some("memory-relation-edge-envelope-v1"),
-        Some(1003),
-        Some(1003),
-        None,
-    )
+    let relation = create_memory_relation_edge(CreateMemoryRelationEdgeInput {
+        client: &client,
+        project_code: "project_alpha",
+        namespace_code: "review",
+        source_memory_card_id: source_card.memory_card_id,
+        target_memory_card_id: target_card.memory_card_id,
+        relation_type: "supports",
+        relation_state: Some("active"),
+        evidence: &json!({"proof":"stage2","kind":"relation"}),
+        source_kind: Some("relation_graph_extract"),
+        source_event_ids: Some(&source_event_ids),
+        artifact_refs: Some(&artifact_refs),
+        message_refs: Some(&message_refs),
+        evidence_span: Some(&evidence_span),
+        derivation_kind: Some("extract"),
+        schema_version: Some("memory-relation-edge-envelope-v1"),
+        recorded_at_epoch_ms: Some(1003),
+        valid_from_epoch_ms: Some(1003),
+        valid_to_epoch_ms: None,
+    })
     .await
     .expect("memory relation edge");
     assert_eq!(
@@ -20807,7 +21338,9 @@ async fn create_memory_relation_edge_policy_scope_filter_rejects_source_scope_mi
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -20905,32 +21438,32 @@ async fn create_memory_relation_edge_policy_scope_filter_rejects_source_scope_mi
     )
     .await
     .expect("target memory card");
-    let error = create_memory_relation_edge(
-        &client,
-        &target_project_code,
-        "default",
-        left.memory_card_id,
-        right.memory_card_id,
-        "related_to",
-        Some("active"),
-        &json!({"proof":"stage2"}),
-        Some("runtime_cli"),
-        Some(&json!([format!(
+    let error = create_memory_relation_edge(CreateMemoryRelationEdgeInput {
+        client: &client,
+        project_code: &target_project_code,
+        namespace_code: "default",
+        source_memory_card_id: left.memory_card_id,
+        target_memory_card_id: right.memory_card_id,
+        relation_type: "related_to",
+        relation_state: Some("active"),
+        evidence: &json!({"proof":"stage2"}),
+        source_kind: Some("runtime_cli"),
+        source_event_ids: Some(&json!([format!(
             "event:memory-relation-edge-mismatch:{suffix}"
         )])),
-        Some(&json!([format!(
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/memory-relation-edge-mismatch/{suffix}"
         )])),
-        Some(&json!([format!(
+        message_refs: Some(&json!([format!(
             "message:memory-relation-edge-mismatch:{suffix}"
         )])),
-        Some(&json!({"kind":"memory_relation_edge"})),
-        Some("extract"),
-        Some("memory-relation-edge-envelope-v1"),
-        Some(1_100),
-        Some(1_100),
-        None,
-    )
+        evidence_span: Some(&json!({"kind":"memory_relation_edge"})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("memory-relation-edge-envelope-v1"),
+        recorded_at_epoch_ms: Some(1_100),
+        valid_from_epoch_ms: Some(1_100),
+        valid_to_epoch_ms: None,
+    })
     .await
     .expect_err("relation edge scope mismatch rejected");
     assert!(
@@ -20952,7 +21485,9 @@ async fn create_memory_relation_edge_verification_conflict_check_detects_poisone
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21026,32 +21561,32 @@ async fn create_memory_relation_edge_verification_conflict_check_detects_poisone
     )
     .await
     .expect("right memory card");
-    let error = create_memory_relation_edge(
-        &client,
-        &target_project_code,
-        "default",
-        left.memory_card_id,
-        right.memory_card_id,
-        "related_to",
-        Some("active"),
-        &json!({"proof":"stage2"}),
-        Some("runtime_cli"),
-        Some(&json!([format!(
+    let error = create_memory_relation_edge(CreateMemoryRelationEdgeInput {
+        client: &client,
+        project_code: &target_project_code,
+        namespace_code: "default",
+        source_memory_card_id: left.memory_card_id,
+        target_memory_card_id: right.memory_card_id,
+        relation_type: "related_to",
+        relation_state: Some("active"),
+        evidence: &json!({"proof":"stage2"}),
+        source_kind: Some("runtime_cli"),
+        source_event_ids: Some(&json!([format!(
             "event:memory-relation-edge-poison:{suffix}"
         )])),
-        Some(&json!([format!(
+        artifact_refs: Some(&json!([format!(
             "artifact://proof/memory-relation-edge-poison/{suffix}"
         )])),
-        Some(&json!([format!(
+        message_refs: Some(&json!([format!(
             "message:memory-relation-edge-poison:{suffix}"
         )])),
-        Some(&json!({"kind":"memory_relation_edge","poisoned":true})),
-        Some("extract"),
-        Some("memory-relation-edge-envelope-v1"),
-        Some(1_100),
-        Some(1_100),
-        None,
-    )
+        evidence_span: Some(&json!({"kind":"memory_relation_edge","poisoned":true})),
+        derivation_kind: Some("extract"),
+        schema_version: Some("memory-relation-edge-envelope-v1"),
+        recorded_at_epoch_ms: Some(1_100),
+        valid_from_epoch_ms: Some(1_100),
+        valid_to_epoch_ms: None,
+    })
     .await
     .expect_err("poisoned relation edge rejected");
     assert!(
@@ -21166,7 +21701,9 @@ async fn working_state_restore_snapshot_reuses_same_row_for_newer_same_authorita
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21283,7 +21820,9 @@ async fn working_state_restore_snapshot_reuses_same_row_when_newer_payload_has_n
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21396,7 +21935,9 @@ async fn working_state_restore_snapshot_keeps_distinct_rows_for_distinct_authori
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21506,7 +22047,9 @@ async fn working_state_restore_snapshot_ignores_older_replay_for_same_authoritat
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21627,7 +22170,9 @@ async fn working_state_restore_snapshot_preserves_first_payload_on_same_timestam
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21845,7 +22390,9 @@ async fn working_state_restore_snapshot_concurrent_newer_and_older_replays_keep_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -21967,7 +22514,9 @@ async fn working_state_restore_snapshot_concurrent_valid_and_malformed_replays_p
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22091,7 +22640,9 @@ async fn working_state_restore_snapshot_same_timestamp_valid_and_malformed_repla
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22218,7 +22769,9 @@ async fn working_state_restore_update_rejects_malformed_payload_without_mutating
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22334,7 +22887,9 @@ async fn working_state_restore_snapshot_insert_connection_loss_leaves_no_row() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22416,7 +22971,9 @@ async fn working_state_restore_snapshot_forced_outcome_unknown_after_write_keeps
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22503,7 +23060,9 @@ async fn working_state_restore_snapshot_forced_before_write_failure_leaves_no_ro
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22579,7 +23138,9 @@ async fn working_state_restore_update_connection_loss_preserves_existing_row() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22689,7 +23250,9 @@ async fn latest_working_state_restore_snapshot_for_project_uses_legacy_null_scop
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22769,7 +23332,9 @@ async fn latest_working_state_restore_snapshot_for_project_prefers_scoped_row_ov
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22892,7 +23457,9 @@ async fn legacy_working_state_restore_lookup_query_shape_uses_compatibility_inde
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -22942,7 +23509,9 @@ async fn scoped_mcp_task_matrix_lookup_ignores_unscoped_rows() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -23239,7 +23808,9 @@ async fn upsert_project_creates_default_and_continuity_namespaces() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -23278,6 +23849,89 @@ async fn upsert_project_creates_default_and_continuity_namespaces() {
 }
 
 #[tokio::test]
+async fn automatic_project_registration_is_idempotent_and_collision_safe() {
+    if let Ok(env_text) =
+        std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
+    {
+        for line in env_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, value)) = trimmed.split_once('=') {
+                unsafe {
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
+                }
+            }
+        }
+    }
+
+    let cfg = AppConfig::from_env().expect("config");
+    let client = connect_admin(&cfg).await.expect("postgres");
+    if let Some(home) = std::env::var_os("HOME") {
+        assert!(
+            ensure_project_for_repo_root(&client, &home.to_string_lossy(), "local_strict")
+                .await
+                .is_err(),
+            "automatic registration must refuse to index the entire home directory"
+        );
+    }
+    let suffix = Uuid::new_v4();
+    let temp_root = std::env::temp_dir().join(format!("amai-auto-project-{suffix}"));
+    let first_root = temp_root.join("first").join("service");
+    let second_root = temp_root.join("second").join("service");
+    std::fs::create_dir_all(&first_root).expect("first root");
+    std::fs::create_dir_all(&second_root).expect("second root");
+
+    let first =
+        ensure_project_for_repo_root(&client, &first_root.display().to_string(), "local_strict")
+            .await
+            .expect("first root is registered automatically");
+    let first_again =
+        ensure_project_for_repo_root(&client, &first_root.display().to_string(), "local_strict")
+            .await
+            .expect("repeat startup reuses project");
+    let second =
+        ensure_project_for_repo_root(&client, &second_root.display().to_string(), "local_strict")
+            .await
+            .expect("same basename in another root gets a unique code");
+
+    assert_eq!(first.project_id, first_again.project_id);
+    assert_eq!(
+        first.repo_root,
+        first_root.canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(first.visibility_scope, "project_shared");
+    assert_ne!(first.project_id, second.project_id);
+    assert_ne!(first.code, second.code);
+    assert_eq!(
+        second.repo_root,
+        second_root.canonicalize().unwrap().display().to_string()
+    );
+    let metadata: Value = client
+        .query_one(
+            "SELECT metadata FROM ami.projects WHERE project_id = $1",
+            &[&first.project_id],
+        )
+        .await
+        .expect("registration metadata")
+        .get(0);
+    assert_eq!(
+        metadata["registration_mode"],
+        json!("automatic_first_startup")
+    );
+    get_namespace_by_code(&client, first.project_id, "default")
+        .await
+        .expect("default namespace is created automatically");
+    get_namespace_by_code(&client, first.project_id, "continuity")
+        .await
+        .expect("continuity namespace is created automatically");
+    std::fs::remove_dir_all(&temp_root).expect("cleanup");
+}
+
+#[tokio::test]
 async fn repo_root_hint_for_child_or_relocated_alias_returns_canonical_project_root() {
     if let Ok(env_text) =
         std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
@@ -23289,7 +23943,9 @@ async fn repo_root_hint_for_child_or_relocated_alias_returns_canonical_project_r
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -23351,7 +24007,9 @@ async fn repo_root_hint_for_parent_with_multiple_child_projects_fails_closed() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -23424,7 +24082,9 @@ async fn upsert_project_blocks_foreign_child_repo_root_claim() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -23477,6 +24137,130 @@ async fn upsert_project_blocks_foreign_child_repo_root_claim() {
 }
 
 #[tokio::test]
+async fn upsert_project_restores_an_exact_previously_relocated_child_root() {
+    if let Ok(env_text) =
+        std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
+    {
+        for line in env_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, value)) = trimmed.split_once('=') {
+                unsafe {
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
+                }
+            }
+        }
+    }
+
+    let cfg = AppConfig::from_env().expect("config");
+    let client = connect_admin(&cfg).await.expect("postgres");
+    let suffix = Uuid::new_v4();
+    let workspace_code = format!("root_restore_ws_{suffix}");
+    let project_code = format!("root_restore_project_{suffix}");
+    let parent_root = std::env::temp_dir().join(format!("amai-root-restore-{suffix}"));
+    let child_root = parent_root.join("chimera-pq");
+    let sibling_backup_root = parent_root.join("chimera-pq-v0243-backup");
+    std::fs::create_dir_all(&child_root).expect("child repo root");
+    std::fs::create_dir_all(&sibling_backup_root).expect("sibling backup root");
+    let parent_root = parent_root.canonicalize().expect("canonical parent root");
+    let child_root = child_root.canonicalize().expect("canonical child root");
+    let sibling_backup_root = sibling_backup_root
+        .canonicalize()
+        .expect("canonical sibling backup root");
+    let parent_text = parent_root.display().to_string();
+    let child_text = child_root.display().to_string();
+    let sibling_backup_text = sibling_backup_root.display().to_string();
+
+    ensure_workspace(&client, &workspace_code, "Root Restore Workspace", "active")
+        .await
+        .expect("workspace");
+    let original = upsert_project(
+        &client,
+        &project_code,
+        "Root Restore Project",
+        &child_text,
+        Some("main"),
+        &workspace_code,
+        "project_shared",
+        "local_strict",
+    )
+    .await
+    .expect("initial child project");
+    let relocated = upsert_project(
+        &client,
+        &project_code,
+        "Root Restore Project",
+        &parent_text,
+        Some("main"),
+        &workspace_code,
+        "project_shared",
+        "local_strict",
+    )
+    .await
+    .expect("relocate project to parent root");
+    assert_eq!(relocated.project_id, original.project_id);
+    assert_eq!(relocated.repo_root, parent_text);
+
+    let restored = upsert_project(
+        &client,
+        &project_code,
+        "Root Restore Project",
+        &child_text,
+        Some("main"),
+        &workspace_code,
+        "project_shared",
+        "local_strict",
+    )
+    .await
+    .expect("restore exact previously registered child root");
+    assert_eq!(restored.project_id, original.project_id);
+    assert_eq!(restored.repo_root, child_text);
+
+    let child_kind: String = client
+        .query_one(
+            "SELECT root_kind FROM ami.project_repo_roots WHERE project_id = $1 AND repo_root = $2",
+            &[&original.project_id, &child_text],
+        )
+        .await
+        .expect("restored child binding")
+        .get(0);
+    let parent_binding = client
+        .query_opt(
+            "SELECT root_kind FROM ami.project_repo_roots WHERE project_id = $1 AND repo_root = $2",
+            &[&original.project_id, &parent_text],
+        )
+        .await
+        .expect("query parent binding");
+    assert_eq!(child_kind, "primary");
+    assert!(
+        parent_binding.is_none(),
+        "an ancestor directory must not remain as a relocated alias because it captures sibling backups"
+    );
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT count(*) FROM ami.project_repo_roots WHERE project_id = $1",
+                &[&original.project_id],
+            )
+            .await
+            .expect("root binding count")
+            .get::<_, i64>(0),
+        1
+    );
+    assert!(
+        resolve_project_by_repo_root_hint(&client, &sibling_backup_text)
+            .await
+            .is_err(),
+        "a sibling backup directory must not resolve through the project's former parent root"
+    );
+    std::fs::remove_dir_all(parent_root).expect("remove temporary root fixture");
+}
+
+#[tokio::test]
 async fn upsert_project_blocks_same_code_child_repo_root_narrowing() {
     if let Ok(env_text) =
         std::fs::read_to_string(".env").or_else(|_| std::fs::read_to_string(".env.example"))
@@ -23488,7 +24272,9 @@ async fn upsert_project_blocks_same_code_child_repo_root_narrowing() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                    }
                 }
             }
         }
@@ -23580,7 +24366,9 @@ async fn stack_meta_roundtrips_json_value() {
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -23621,7 +24409,9 @@ async fn replace_document_index_upserts_single_document_and_preserves_namespace_
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }
@@ -23753,7 +24543,9 @@ async fn replace_document_index_with_document_id_preserves_existing_document_ide
             }
             if let Some((key, value)) = trimmed.split_once('=') {
                 unsafe {
-                    std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    if std::env::var_os(key.trim()).is_none() {
+                        std::env::set_var(key.trim(), value.trim_matches('\"'));
+                    }
                 }
             }
         }

@@ -39,6 +39,8 @@ mod postgres_bootstrap_runtime;
 mod postgres_context_provenance;
 #[path = "postgres/postgres_core_records.rs"]
 mod postgres_core_records;
+#[path = "postgres/postgres_evidence_graph.rs"]
+mod postgres_evidence_graph;
 #[path = "postgres/postgres_import_packets.rs"]
 mod postgres_import_packets;
 #[path = "postgres/postgres_index_maintenance.rs"]
@@ -49,6 +51,11 @@ mod postgres_inserts;
 mod postgres_internal_structs;
 #[path = "postgres/postgres_link_inserts.rs"]
 mod postgres_link_inserts;
+#[path = "postgres/postgres_memory_access.rs"]
+mod postgres_memory_access;
+#[cfg(test)]
+#[path = "postgres/postgres_memory_access_tests.rs"]
+mod postgres_memory_access_tests;
 #[path = "postgres/postgres_memory_edges_conflicts.rs"]
 mod postgres_memory_edges_conflicts;
 #[path = "postgres/postgres_memory_relation_edges.rs"]
@@ -75,10 +82,24 @@ mod postgres_search_runtime;
 mod postgres_shared_assets;
 #[path = "postgres/postgres_skills.rs"]
 mod postgres_skills;
+#[path = "postgres/postgres_task_node_edges.rs"]
+mod postgres_task_node_edges;
 #[path = "postgres/postgres_workspace_access.rs"]
 mod postgres_workspace_access;
 
 pub use self::postgres_bootstrap_runtime::*;
+
+pub async fn read_only_schema_contract_is_current(
+    client: &Client,
+    cfg: &crate::config::AppConfig,
+) -> Result<bool> {
+    Ok(
+        postgres_bootstrap_runtime::bootstrap_schema_is_current(client).await?
+            && postgres_bootstrap_runtime::app_role_is_current(client, cfg).await?
+            && postgres_bootstrap_runtime::memory_item_freshness_schema_is_current(client).await?,
+    )
+}
+
 #[cfg(test)]
 use self::postgres_bootstrap_runtime::{
     app_role_is_current, bootstrap_schema_cache_contains, bootstrap_schema_cache_insert,
@@ -92,11 +113,29 @@ use self::postgres_bootstrap_runtime::{
 use self::postgres_context_provenance::validate_artifact_ref_basis;
 pub use self::postgres_context_provenance::*;
 pub use self::postgres_core_records::*;
+pub use self::postgres_evidence_graph::{
+    TaskEvidenceEdgeRecord, list_task_evidence_edges_for_nodes,
+};
 pub use self::postgres_import_packets::*;
 pub use self::postgres_index_maintenance::*;
 pub use self::postgres_inserts::*;
 use self::postgres_internal_structs::*;
 pub use self::postgres_link_inserts::*;
+#[cfg(test)]
+pub(crate) use self::postgres_memory_access::memory_card_delete_allowed;
+pub(crate) use self::postgres_memory_access::{
+    MEMORY_CARD_POLICY_LATERAL_SQL, MEMORY_CARD_READ_ADMISSION_PREDICATE,
+    MEMORY_ITEM_POLICY_LATERAL_SQL, MEMORY_ITEM_READ_ADMISSION_PREDICATE,
+};
+pub use self::postgres_memory_access::{
+    MemoryCardForgetSource, configured_cli_memory_principal_code, configured_memory_principal_code,
+    ensure_cli_memory_principal, ensure_mcp_memory_principal,
+    forget_memory_card_with_admission, memory_card_read_allowed,
+    memory_principal_can_write_scope, memory_principal_matches_project_workspace,
+    mcp_principal_requires_existing_only, require_existing_mcp_memory_principal,
+    validate_memory_principal_code,
+};
+pub(crate) use self::postgres_memory_access::ensure_mcp_memory_principal_with_mode;
 pub use self::postgres_memory_edges_conflicts::*;
 pub use self::postgres_memory_relation_edges::*;
 pub use self::postgres_memory_runtime::*;
@@ -133,6 +172,7 @@ pub use self::postgres_search_runtime::*;
 #[cfg(test)]
 use self::postgres_search_runtime::{exact_match_basename, exact_match_basename_stem};
 pub use self::postgres_shared_assets::*;
+pub use self::postgres_skills::skill_card_read_allowed;
 pub use self::postgres_skills::*;
 #[cfg(test)]
 use self::postgres_skills::{
@@ -156,6 +196,7 @@ use self::postgres_skills::{
     validate_retrieval_trace_policy_scope_filter,
     validate_retrieval_trace_verification_conflict_check,
 };
+pub use self::postgres_task_node_edges::*;
 pub use self::postgres_workspace_access::*;
 
 pub(crate) fn observability_profile_enabled() -> bool {

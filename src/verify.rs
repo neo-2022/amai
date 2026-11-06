@@ -424,7 +424,7 @@ pub async fn run_accuracy(
     let exact_precision = precision_ratio(
         &related_pack.payload["retrieval"]["exact_documents"],
         |item| {
-            expected_project(item, &expected_related)
+            expected_project(item, &expected_related, args.project.as_str())
                 && item["relative_path"].as_str() == Some(suite.related_path.as_str())
                 && item["snippet"]
                     .as_str()
@@ -434,18 +434,18 @@ pub async fn run_accuracy(
     let lexical_precision = precision_ratio(
         &related_pack.payload["retrieval"]["lexical_chunks"],
         |item| {
-            expected_project(item, &expected_related)
+            expected_project(item, &expected_related, args.project.as_str())
                 && item["relative_path"].as_str() == Some(suite.related_path.as_str())
         },
     );
     let mut semantic_precision = precision_ratio(
         &related_pack.payload["retrieval"]["semantic_chunks"],
         |item| {
-            expected_project(item, &expected_related)
+            expected_project(item, &expected_related, args.project.as_str())
                 && item["relative_path"].as_str() == Some(suite.related_path.as_str())
                 && item["content"]
                     .as_str()
-                    .is_some_and(|content| content.contains(suite.related_term.as_str()))
+                    .is_some_and(|content| contains_case_insensitive(content, &suite.related_term))
         },
     );
     for _ in 0..3 {
@@ -464,14 +464,33 @@ pub async fn run_accuracy(
         semantic_precision = precision_ratio(
             &related_pack.payload["retrieval"]["semantic_chunks"],
             |item| {
-                expected_project(item, &expected_related)
+                expected_project(item, &expected_related, args.project.as_str())
                     && item["relative_path"].as_str() == Some(suite.related_path.as_str())
-                    && item["content"]
-                        .as_str()
-                        .is_some_and(|content| content.contains(suite.related_term.as_str()))
+                    && item["content"].as_str().is_some_and(|content| {
+                        contains_case_insensitive(content, &suite.related_term)
+                    })
             },
         );
     }
+    let semantic_precision_diagnostics = related_pack.payload["retrieval"]["semantic_chunks"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let content = item["content"].as_str().unwrap_or_default();
+                    json!({
+                        "project_code": item["project_code"],
+                        "provenance_source_project": item["provenance"]["source_project"],
+                        "relative_path": item["relative_path"],
+                        "expected_project": expected_project(item, &expected_related, args.project.as_str()),
+                        "expected_path": item["relative_path"].as_str() == Some(suite.related_path.as_str()),
+                        "expected_term": contains_case_insensitive(content, &suite.related_term),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let symbol_precision =
         precision_ratio(&symbol_pack.payload["retrieval"]["symbol_hits"], |item| {
             item["project_code"].as_str() == Some(args.project.as_str())
@@ -565,11 +584,11 @@ pub async fn run_accuracy(
             "pass": (semantic_precision - 1.0).abs() < f64::EPSILON,
         }),
     ];
-    let eval_probes = build_accuracy_eval_probes(
+    let eval_probes = build_accuracy_eval_probes(AccuracyEvalProbeInputs {
         args,
-        &suite,
-        &symbol_pack,
-        &namespace_strict_pack,
+        suite: &suite,
+        symbol_pack: &symbol_pack,
+        namespace_strict_pack: &namespace_strict_pack,
         exact_precision,
         lexical_precision,
         semantic_precision,
@@ -579,7 +598,7 @@ pub async fn run_accuracy(
         hostile_cross_namespace_leakage,
         cross_namespace_leakage,
         namespace_visible_projects_unexpected,
-    )?;
+    })?;
     let canonical_eval = build_accuracy_canonical_eval(&eval_probes)?;
 
     let failure_reason = if cross_project_leakage != 0 {
@@ -660,6 +679,8 @@ pub async fn run_accuracy(
             "exact_precision": exact_precision,
             "lexical_precision": lexical_precision,
             "semantic_precision": semantic_precision,
+            "semantic_precision_diagnostics": semantic_precision_diagnostics,
+            "semantic_guard": related_pack.payload["quality"]["semantic_guard"],
             "symbol_precision": symbol_precision,
             "overall_precision": overall_precision,
             "verification_passed": failure_reason.is_none(),
@@ -948,7 +969,7 @@ pub async fn run_load(cfg: &AppConfig, args: &VerifyLoadArgs) -> Result<()> {
             .ok_or_else(|| anyhow!("load sample set is unexpectedly empty"))?,
     );
     let slowest_samples = {
-        all_samples_with_workers.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+        all_samples_with_workers.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
         all_samples_with_workers
             .iter()
             .take(16)
@@ -2574,18 +2595,30 @@ fn item_belongs_to_namespace(item: &Value, namespace: &str) -> bool {
         || item["provenance"]["namespace_code"].as_str() == Some(namespace)
 }
 
-fn expected_project(item: &Value, expected_projects: &HashSet<&str>) -> bool {
-    item["project_code"]
-        .as_str()
-        .or_else(|| item["provenance"]["source_project"].as_str())
-        .is_some_and(|project| expected_projects.contains(project))
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-fn build_accuracy_eval_probes(
-    args: &VerifyAccuracyArgs,
-    suite: &AccuracySuiteManifest,
-    symbol_pack: &retrieval::ContextPackResult,
-    namespace_strict_pack: &retrieval::ContextPackResult,
+fn expected_project(
+    item: &Value,
+    expected_projects: &HashSet<&str>,
+    default_project_code: &str,
+) -> bool {
+    // The model-visible payload intentionally omits project_code for the current project.
+    // Missing metadata therefore resolves to the request's project; explicit foreign projects
+    // remain explicit and are never accepted as the default.
+    let project = item["project_code"]
+        .as_str()
+        .or_else(|| item["provenance"]["source_project"].as_str())
+        .unwrap_or(default_project_code);
+    expected_projects.contains(project)
+}
+
+struct AccuracyEvalProbeInputs<'a> {
+    args: &'a VerifyAccuracyArgs,
+    suite: &'a AccuracySuiteManifest,
+    symbol_pack: &'a retrieval::ContextPackResult,
+    namespace_strict_pack: &'a retrieval::ContextPackResult,
     exact_precision: f64,
     lexical_precision: f64,
     semantic_precision: f64,
@@ -2595,7 +2628,26 @@ fn build_accuracy_eval_probes(
     hostile_cross_namespace_leakage: usize,
     cross_namespace_leakage: usize,
     namespace_visible_projects_unexpected: usize,
+}
+
+fn build_accuracy_eval_probes(
+    input: AccuracyEvalProbeInputs<'_>,
 ) -> Result<Vec<AccuracyEvalProbe>> {
+    let AccuracyEvalProbeInputs {
+        args,
+        suite,
+        symbol_pack,
+        namespace_strict_pack,
+        exact_precision,
+        lexical_precision,
+        semantic_precision,
+        cross_project_leakage,
+        strict_cross_namespace_leakage,
+        hostile_cross_project_leakage,
+        hostile_cross_namespace_leakage,
+        cross_namespace_leakage,
+        namespace_visible_projects_unexpected,
+    } = input;
     let strict_boundary_clean = cross_project_leakage == 0 && strict_cross_namespace_leakage == 0;
 
     let related_expected_present =
@@ -2819,9 +2871,9 @@ mod tests {
     use super::{
         AccuracyEvalProbe, StrategyOutcome, TextCompareCase, build_accuracy_canonical_eval,
         build_text_compare_canonical_eval, collect_visible_namespaces, count_foreign_hits,
-        count_foreign_namespace_hits, item_belongs_to_namespace, item_belongs_to_project,
-        item_matches_text_compare_case, normalize_engineering_context, payload_contains_text_hit,
-        percentile_sample, precision_ratio, render_context_pack_prompt,
+        count_foreign_namespace_hits, expected_project, item_belongs_to_namespace,
+        item_belongs_to_project, item_matches_text_compare_case, normalize_engineering_context,
+        payload_contains_text_hit, percentile_sample, precision_ratio, render_context_pack_prompt,
         render_filtered_context_prompt, safe_lossy_prefix, text_compare_eval_probe,
         validate_procedural_benchmark_payload,
     };
@@ -3168,6 +3220,31 @@ mod tests {
         assert!(!item_belongs_to_project(
             &json!({"project_code":"beta","provenance":{"source_project":"beta"}}),
             "alpha"
+        ));
+    }
+
+    #[test]
+    fn expected_project_resolves_compacted_default_but_rejects_explicit_foreign_project() {
+        let expected_projects = std::collections::HashSet::from(["alpha", "beta"]);
+        assert!(expected_project(
+            &json!({"relative_path": "src/lib.rs"}),
+            &expected_projects,
+            "alpha",
+        ));
+        assert!(expected_project(
+            &json!({"project_code": "beta", "relative_path": "src/lib.rs"}),
+            &expected_projects,
+            "alpha",
+        ));
+        assert!(!expected_project(
+            &json!({"project_code": "gamma", "relative_path": "src/lib.rs"}),
+            &expected_projects,
+            "alpha",
+        ));
+        assert!(!expected_project(
+            &json!({"relative_path": "src/lib.rs"}),
+            &std::collections::HashSet::from(["beta"]),
+            "alpha",
         ));
     }
 

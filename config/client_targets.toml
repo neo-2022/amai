@@ -3,6 +3,8 @@ fallback_client = "vscode"
 
 [clients.vscode]
 display_name = "VS Code"
+agent_code = "amai-mcp-v1-vscode"
+
 default_output = "${repo_root}/.vscode/mcp.json"
 install_scope = "workspace_local"
 priority = 100
@@ -19,6 +21,8 @@ format = "vscode_instructions_md"
 
 [clients.cursor]
 display_name = "Cursor"
+agent_code = "amai-mcp-v1-cursor"
+
 default_output = "${home}/.cursor/mcp.json"
 install_scope = "user_global"
 priority = 90
@@ -35,6 +39,8 @@ format = "cursor_rules_mdc"
 
 [clients.claude-code]
 display_name = "Claude Code"
+agent_code = "amai-mcp-v1-claude-code"
+
 default_output = "${repo_root}/.mcp.json"
 install_scope = "workspace_local"
 priority = 70
@@ -51,7 +57,12 @@ format = "generic_markdown"
 
 [clients.codex]
 display_name = "Codex"
+agent_code = "amai-mcp-v1-codex"
+
 default_output = "${home}/.codex/config.toml"
+output_directory_env_var = "CODEX_HOME"
+fallback_directory = "${home}/snap/codex"
+fallback_launcher = "/snap/bin/codex"
 install_scope = "user_global"
 priority = 80
 tier = 2
@@ -67,6 +78,8 @@ format = "codex_agents_snippet"
 
 [clients.hermes]
 display_name = "Hermes"
+agent_code = "amai-mcp-v1-hermes"
+
 default_output = "${home}/.hermes/config.yaml"
 install_scope = "user_global"
 priority = 75
@@ -83,6 +96,8 @@ format = "hermes_compact_markdown"
 
 [clients.opencode]
 display_name = "OpenCode"
+agent_code = "amai-mcp-v1-opencode"
+
 default_output = "${repo_root}/opencode.json"
 install_scope = "workspace_local"
 priority = 85
@@ -99,6 +114,8 @@ format = "generic_markdown"
 
 [clients.kimi-code]
 display_name = "Kimi Code"
+agent_code = "amai-mcp-v1-kimi-code"
+
 default_output = "${repo_root}/.kimi-code/mcp.json"
 install_scope = "workspace_local"
 priority = 84
@@ -115,6 +132,8 @@ format = "generic_markdown"
 
 [clients.openclaw]
 display_name = "OpenClaw"
+agent_code = "amai-mcp-v1-openclaw"
+
 default_output = "${home}/.openclaw/openclaw.json"
 install_scope = "user_global"
 priority = 72
@@ -129,8 +148,47 @@ default_output = "${repo_root}/.openclaw/AGENTS.md"
 install_scope = "workspace_local"
 format = "generic_markdown"
 
+[clients.continue]
+display_name = "Continue"
+agent_code = "amai-mcp-v1-continue"
+
+default_output = "${repo_root}/.continue/mcpServers/amai.json"
+install_scope = "workspace_local"
+priority = 78
+tier = 2
+detect_env_vars = []
+detect_workspace_markers = [".continue"]
+detect_home_markers = [".continue"]
+
+[clients.continue.startup_instructions]
+mode = "managed_workspace_file"
+default_output = "${repo_root}/.continue/rules/amai-continuity-startup.md"
+install_scope = "workspace_local"
+format = "continue_rule_md"
+
+[clients.cline]
+display_name = "Cline"
+agent_code = "amai-mcp-v1-cline"
+
+default_output = "${home}/.cline/data/settings/cline_mcp_settings.json"
+output_path_env_var = "CLINE_MCP_SETTINGS_PATH"
+install_scope = "user_global"
+priority = 79
+tier = 2
+detect_env_vars = ["CLINE_MCP_SETTINGS_PATH"]
+detect_workspace_markers = [".clinerules"]
+detect_home_markers = [".cline", ".cline/data/settings/cline_mcp_settings.json"]
+
+[clients.cline.startup_instructions]
+mode = "managed_workspace_file"
+default_output = "${repo_root}/.clinerules/amai-continuity-startup.md"
+install_scope = "workspace_local"
+format = "generic_markdown"
+
 [clients.claude-desktop]
 display_name = "Claude Desktop"
+agent_code = "amai-mcp-v1-claude-desktop"
+
 default_output = "${repo_root}/tmp/onboarding/claude-desktop-mcp.json"
 install_scope = "manual_generated"
 priority = 20
@@ -147,6 +205,8 @@ format = "generic_markdown"
 
 [clients.generic]
 display_name = "Generic"
+agent_code = "amai-mcp-v1-generic"
+
 default_output = "${repo_root}/tmp/onboarding/generic-mcp.json"
 install_scope = "manual_generated"
 priority = 10
@@ -160,3 +220,9 @@ mode = "manual_snippet_only"
 default_output = "${repo_root}/tmp/onboarding/generic-amai-startup.md"
 install_scope = "manual_generated"
 format = "generic_markdown"
+
+[memory_principals]
+cli = "amai-cli-v1"
+
+[memory_principal_display_names]
+cli = "Amai CLI"

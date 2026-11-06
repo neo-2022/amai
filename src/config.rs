@@ -3,6 +3,9 @@ use qdrant_client::qdrant::Distance;
 use std::env;
 use std::path::{Path, PathBuf};
 
+const DEFAULT_EMBEDDING_INTRA_THREADS: usize = 2;
+const MAX_EMBEDDING_INTRA_THREADS: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub stack_name: String,
@@ -138,6 +141,59 @@ pub fn discover_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
     bail!(
         "failed to discover Amai repo root; run from the repo, set AMAI_REPO_ROOT, or pass an explicit path"
     )
+}
+
+/// Resolve a conservative ONNX intra-op thread budget for all Amai text embedders.
+/// FastEmbed otherwise uses the host's full CPU affinity, which can greatly exceed
+/// the CPU quota of a systemd service/container and multiply native inference memory.
+pub fn embedding_intra_threads() -> Result<usize> {
+    let configured = match env::var("AMI_EMBEDDING_INTRA_THREADS") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    parse_embedding_intra_threads(configured.as_deref())
+}
+
+fn parse_embedding_intra_threads(configured: Option<&str>) -> Result<usize> {
+    let threads = configured
+        .map(str::parse::<usize>)
+        .transpose()
+        .context("AMI_EMBEDDING_INTRA_THREADS must be an integer")?
+        .unwrap_or(DEFAULT_EMBEDDING_INTRA_THREADS);
+    if !(1..=MAX_EMBEDDING_INTRA_THREADS).contains(&threads) {
+        bail!(
+            "AMI_EMBEDDING_INTRA_THREADS must be between 1 and {MAX_EMBEDDING_INTRA_THREADS}, got {threads}"
+        );
+    }
+    Ok(threads)
+}
+
+#[cfg(test)]
+mod embedding_thread_budget_tests {
+    use super::parse_embedding_intra_threads;
+
+    #[test]
+    fn embedding_thread_budget_defaults_to_two() {
+        assert_eq!(parse_embedding_intra_threads(None).unwrap(), 2);
+    }
+
+    #[test]
+    fn embedding_thread_budget_accepts_supported_values() {
+        for value in ["1", "2", "4", "8"] {
+            assert_eq!(
+                parse_embedding_intra_threads(Some(value)).unwrap(),
+                value.parse::<usize>().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn embedding_thread_budget_rejects_invalid_values() {
+        for value in ["", "zero", "0", "9"] {
+            assert!(parse_embedding_intra_threads(Some(value)).is_err());
+        }
+    }
 }
 
 pub fn normalize_repo_root(path: &Path) -> Result<PathBuf> {

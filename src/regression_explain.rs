@@ -176,7 +176,7 @@ impl CategoricalField {
         }
     }
 
-    fn value<'a>(self, sample: &'a ExplainSample) -> &'a str {
+    fn value(self, sample: &ExplainSample) -> &str {
         match self {
             Self::SourceSurface => sample.source_surface,
             Self::ItemClass => &sample.item_class,

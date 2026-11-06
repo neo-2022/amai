@@ -71,21 +71,21 @@ pub(super) fn persisted_restore_snapshot_payload(bundle: &Value) -> Value {
         restore.remove("skill_execution_card_summary");
         restore.remove("skill_execution_card_binding");
     }
-    if let Some(authoritative_event_id) = authoritative_event_id {
-        if let Some(root) = payload.as_object_mut() {
-            let observability = root
-                .entry("_observability".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(object) = observability.as_object_mut() {
-                object.insert(
-                    "source_event_id".to_string(),
-                    Value::String(authoritative_event_id),
-                );
-                object.insert(
-                    "source_kind".to_string(),
-                    Value::String("working_state_restore_runtime".to_string()),
-                );
-            }
+    if let Some(authoritative_event_id) = authoritative_event_id
+        && let Some(root) = payload.as_object_mut()
+    {
+        let observability = root
+            .entry("_observability".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(object) = observability.as_object_mut() {
+            object.insert(
+                "source_event_id".to_string(),
+                Value::String(authoritative_event_id),
+            );
+            object.insert(
+                "source_kind".to_string(),
+                Value::String("working_state_restore_runtime".to_string()),
+            );
         }
     }
     payload
@@ -152,6 +152,14 @@ pub(super) fn restore_pack_message_refs(restore: &Value) -> Value {
         }
     }
     Value::Array(refs.into_iter().map(Value::String).collect())
+}
+
+fn is_restore_pack_canonical_content_conflict(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .to_string()
+            .contains("restore pack canonical content conflict")
+    })
 }
 
 pub(super) async fn materialize_restore_pack(
@@ -261,12 +269,7 @@ pub(super) async fn materialize_restore_pack(
                 ));
             }
         }
-        Err(error)
-            if error
-                .error
-                .to_string()
-                .contains("restore pack canonical content conflict") =>
-        {
+        Err(error) if is_restore_pack_canonical_content_conflict(&error.error) => {
             postgres::refresh_mutable_working_state_restore_pack(
                 db,
                 &project.code,
@@ -301,4 +304,21 @@ pub(super) async fn materialize_restore_pack(
         Err(error) => return Err(error.error),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_restore_pack_canonical_content_conflict;
+    use anyhow::anyhow;
+
+    #[test]
+    fn restore_pack_conflict_detection_walks_the_complete_error_chain() {
+        let error = anyhow!("restore pack canonical content conflict for fixture")
+            .context("restore-pack create failed before write")
+            .context("observe snapshot refresh failed");
+        assert!(is_restore_pack_canonical_content_conflict(&error));
+
+        let unrelated = anyhow!("database connection closed").context("observe refresh failed");
+        assert!(!is_restore_pack_canonical_content_conflict(&unrelated));
+    }
 }

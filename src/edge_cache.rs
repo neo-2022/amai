@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -48,6 +48,7 @@ pub fn ensure(path: &Path) -> Result<PathBuf> {
             project_code TEXT NOT NULL,
             namespace_code TEXT NOT NULL,
             relative_path TEXT NOT NULL,
+            file_sha256 TEXT,
             snippet_preview TEXT,
             content TEXT NOT NULL,
             cached_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -90,20 +91,46 @@ pub fn ensure(path: &Path) -> Result<PathBuf> {
         );
         "#,
     )?;
+    ensure_cached_documents_file_sha256_column(&conn)?;
     ensure_cached_documents_snippet_preview_column(&conn)?;
     Ok(path.to_path_buf())
 }
 
-fn ensure_cached_documents_snippet_preview_column(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(cached_documents)")?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    let mut has_snippet_preview = false;
-    for row in rows {
-        if row? == "snippet_preview" {
-            has_snippet_preview = true;
-            break;
+fn ensure_cached_documents_file_sha256_column(conn: &Connection) -> Result<()> {
+    let has_file_sha256 = {
+        let mut stmt = conn.prepare("PRAGMA table_info(cached_documents)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for row in rows {
+            if row? == "file_sha256" {
+                found = true;
+                break;
+            }
         }
+        found
+    };
+    if !has_file_sha256 {
+        conn.execute(
+            "ALTER TABLE cached_documents ADD COLUMN file_sha256 TEXT",
+            [],
+        )?;
     }
+    Ok(())
+}
+
+fn ensure_cached_documents_snippet_preview_column(conn: &Connection) -> Result<()> {
+    let has_snippet_preview = {
+        let mut stmt = conn.prepare("PRAGMA table_info(cached_documents)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for row in rows {
+            if row? == "snippet_preview" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
     if !has_snippet_preview {
         conn.execute(
             "ALTER TABLE cached_documents ADD COLUMN snippet_preview TEXT",
@@ -233,33 +260,127 @@ pub fn upsert_document(
     project_code: &str,
     namespace_code: &str,
     relative_path: &str,
+    file_sha256: &str,
     content: &str,
 ) -> Result<()> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     let snippet_preview = preview_text(content, 2000);
-    conn.execute(
-        "DELETE FROM cached_documents WHERE doc_key = ?1",
-        params![doc_key],
-    )?;
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "DELETE FROM cached_documents_fts WHERE doc_key = ?1",
         params![doc_key],
     )?;
-    conn.execute(
-        "INSERT INTO cached_documents(doc_key, project_code, namespace_code, relative_path, snippet_preview, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![doc_key, project_code, namespace_code, relative_path, snippet_preview, content],
+    tx.execute(
+        "DELETE FROM cached_documents WHERE doc_key = ?1",
+        params![doc_key],
     )?;
-    write_document_snippet_sidecar(
+    tx.execute(
+        "INSERT INTO cached_documents(doc_key, project_code, namespace_code, relative_path, file_sha256, snippet_preview, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![doc_key, project_code, namespace_code, relative_path, file_sha256, snippet_preview, content],
+    )?;
+    tx.execute(
+        "INSERT INTO cached_documents_fts(doc_key, project_code, namespace_code, relative_path, content) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![doc_key, project_code, namespace_code, relative_path, content],
+    )?;
+    tx.commit()?;
+
+    // SQLite rows are authoritative. The sidecar is only a rebuildable read optimization;
+    // failure after the transaction must not make a committed cache update look unsuccessful.
+    if let Err(error) = write_document_snippet_sidecar(
         path,
         project_code,
         namespace_code,
         relative_path,
         &snippet_preview,
+    ) {
+        tracing::warn!(
+            project_code,
+            namespace_code,
+            relative_path,
+            error = %format!("{error:#}"),
+            "Edge Cache document snippet sidecar update failed; canonical SQLite preview remains available"
+        );
+    }
+    Ok(())
+}
+
+pub fn document_revision_matches(
+    path: &Path,
+    project_code: &str,
+    namespace_code: &str,
+    relative_path: &str,
+    file_sha256: &str,
+) -> Result<bool> {
+    let conn = Connection::open(path)?;
+    let stored_hash = conn
+        .query_row(
+            "SELECT file_sha256 FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3 ORDER BY cached_at DESC LIMIT 1",
+            params![project_code, namespace_code, relative_path],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(stored_hash.as_deref() == Some(file_sha256))
+}
+
+/// Return source paths whose canonical Edge Cache revision is absent or differs.
+/// Reuse one SQLite connection and prepared statement for a bounded inventory page.
+pub fn document_revision_mismatches(
+    path: &Path,
+    project_code: &str,
+    namespace_code: &str,
+    source_revisions: &[(String, String)],
+) -> Result<Vec<String>> {
+    let conn = Connection::open(path)?;
+    let mut stmt = conn.prepare(
+        "SELECT file_sha256 FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3 ORDER BY cached_at DESC LIMIT 1",
     )?;
-    conn.execute(
-        "INSERT INTO cached_documents_fts(doc_key, project_code, namespace_code, relative_path, content) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![doc_key, project_code, namespace_code, relative_path, content],
+    let mut mismatches = Vec::new();
+    for (relative_path, expected_hash) in source_revisions {
+        let stored_hash = stmt
+            .query_row(
+                params![project_code, namespace_code, relative_path],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if stored_hash.as_deref() != Some(expected_hash.as_str()) {
+            mismatches.push(relative_path.clone());
+        }
+    }
+    Ok(mismatches)
+}
+
+pub fn delete_document(
+    path: &Path,
+    project_code: &str,
+    namespace_code: &str,
+    relative_path: &str,
+) -> Result<()> {
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM cached_documents_fts WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+        params![project_code, namespace_code, relative_path],
     )?;
+    tx.execute(
+        "DELETE FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+        params![project_code, namespace_code, relative_path],
+    )?;
+    tx.commit()?;
+
+    // A stale sidecar cannot be returned without a matching SQLite row (see the read path below),
+    // so cleanup is best-effort and cannot roll back or misreport the committed SQL deletion.
+    let sidecar = document_snippet_sidecar_path(path, project_code, namespace_code, relative_path);
+    match fs::remove_file(&sidecar) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            sidecar = %sidecar.display(),
+            error = %error,
+            "Edge Cache snippet sidecar cleanup failed; stale sidecars are ignored without a canonical SQLite row"
+        ),
+    }
     Ok(())
 }
 
@@ -270,11 +391,6 @@ pub fn get_cached_document_snippet_by_path(
     relative_path: &str,
     max_bytes: usize,
 ) -> Result<Option<String>> {
-    if let Some(snippet) =
-        read_document_snippet_sidecar(path, project_code, namespace_code, relative_path)?
-    {
-        return Ok(Some(snippet.chars().take(max_bytes).collect()));
-    }
     let conn = Connection::open(path)?;
     let mut stmt = conn.prepare(
         r#"
@@ -293,9 +409,19 @@ pub fn get_cached_document_snippet_by_path(
         max_bytes as i64
     ])?;
     let Some(row) = rows.next()? else {
+        // A sidecar alone is never evidence that a document is still cached.
         return Ok(None);
     };
-    Ok(Some(row.get(0)?))
+    let canonical_preview = row.get::<_, String>(0)?;
+
+    // The sidecar is optional and may lag a committed SQLite update. Use it only if it exactly
+    // matches the current canonical preview; otherwise fall back to the SQLite value.
+    let preview =
+        match read_document_snippet_sidecar(path, project_code, namespace_code, relative_path) {
+            Ok(Some(sidecar)) if sidecar == canonical_preview => sidecar,
+            _ => canonical_preview,
+        };
+    Ok(Some(preview.chars().take(max_bytes).collect()))
 }
 
 pub fn get_cached_document_snippet_by_project_path(
@@ -478,4 +604,323 @@ pub fn get_fast_context_pack_cache_entry(
         durably_persisted: row.get::<_, i64>(2)? != 0,
         cached_at_epoch_ms,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temporary_cache() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("amai-edge-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create temporary Edge Cache directory");
+        let path = root.join("edge-cache.sqlite");
+        ensure(&path).expect("initialize temporary Edge Cache");
+        (root, path)
+    }
+
+    fn document_key() -> &'static str {
+        "project::namespace::src/lib.rs"
+    }
+
+    #[test]
+    fn ensure_migrates_legacy_document_cache_schema_with_nullable_source_hash() {
+        let root =
+            std::env::temp_dir().join(format!("amai-edge-cache-migrate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create temporary Edge Cache directory");
+        let path = root.join("edge-cache.sqlite");
+        let conn = Connection::open(&path).expect("open legacy cache");
+        conn.execute_batch(
+            "CREATE TABLE cached_documents (
+                doc_key TEXT PRIMARY KEY,
+                project_code TEXT NOT NULL,
+                namespace_code TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                content TEXT NOT NULL,
+                cached_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO cached_documents(doc_key, project_code, namespace_code, relative_path, content)
+            VALUES ('legacy-key', 'project', 'namespace', 'src/legacy.rs', 'legacy content');",
+        )
+        .expect("create legacy cache schema");
+        drop(conn);
+
+        ensure(&path).expect("migrate legacy Edge Cache schema");
+        let conn = Connection::open(&path).expect("reopen migrated cache");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(cached_documents)")
+            .expect("prepare migrated column inspection");
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("read migrated columns")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect migrated columns");
+        drop(stmt);
+        assert!(columns.iter().any(|column| column == "file_sha256"));
+        assert!(columns.iter().any(|column| column == "snippet_preview"));
+        drop(conn);
+
+        assert!(
+            !document_revision_matches(
+                &path,
+                "project",
+                "namespace",
+                "src/legacy.rs",
+                "unknown-source-hash",
+            )
+            .expect("legacy row has no trusted source hash")
+        );
+        assert_eq!(
+            get_cached_document_snippet_by_path(
+                &path,
+                "project",
+                "namespace",
+                "src/legacy.rs",
+                2000,
+            )
+            .expect("read migrated legacy snippet")
+            .as_deref(),
+            Some("legacy content")
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
+
+    #[test]
+    fn document_revision_matches_detects_missing_stale_and_current_cache_rows() {
+        let (root, path) = temporary_cache();
+        assert!(
+            !document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-a")
+                .expect("check missing cache revision")
+        );
+
+        upsert_document(
+            &path,
+            document_key(),
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "sha-a",
+            "canonical content",
+        )
+        .expect("insert cache row with source revision");
+        assert!(
+            document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-a")
+                .expect("check current cache revision")
+        );
+        assert!(
+            !document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-b")
+                .expect("check stale cache revision")
+        );
+
+        delete_document(&path, "project", "namespace", "src/lib.rs").expect("delete cache row");
+        assert!(
+            !document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-a")
+                .expect("check deleted cache revision")
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
+
+    #[test]
+    fn batched_document_revision_check_finds_missing_and_stale_rows() {
+        let (root, path) = temporary_cache();
+        upsert_document(
+            &path,
+            document_key(),
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "sha-current",
+            "canonical content",
+        )
+        .expect("insert current cache revision");
+        upsert_document(
+            &path,
+            "legacy-document-key",
+            "project",
+            "namespace",
+            "src/legacy.rs",
+            "sha-legacy",
+            "legacy content",
+        )
+        .expect("insert legacy cache row");
+        let conn = Connection::open(&path).expect("open cache for legacy-row migration");
+        conn.execute(
+            "UPDATE cached_documents SET file_sha256 = NULL WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+            params!["project", "namespace", "src/legacy.rs"],
+        )
+        .expect("mark legacy cache row without trusted hash");
+        drop(conn);
+        let revisions = vec![
+            ("src/lib.rs".to_string(), "sha-current".to_string()),
+            ("src/stale.rs".to_string(), "sha-stale".to_string()),
+            ("src/legacy.rs".to_string(), "sha-legacy".to_string()),
+        ];
+        assert_eq!(
+            document_revision_mismatches(&path, "project", "namespace", &revisions)
+                .expect("inspect batch revisions"),
+            vec!["src/stale.rs".to_string(), "src/legacy.rs".to_string()]
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
+
+    #[test]
+    fn document_upsert_rolls_back_sql_and_fts_together_on_failure() {
+        let (root, path) = temporary_cache();
+        upsert_document(
+            &path,
+            document_key(),
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "old-sha",
+            "old canonical content",
+        )
+        .expect("insert initial cache row");
+
+        let conn = Connection::open(&path).expect("open test cache");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_cached_document_insert
+             BEFORE INSERT ON cached_documents
+             BEGIN SELECT RAISE(ABORT, 'injected cached document insert failure'); END;",
+        )
+        .expect("install failure trigger");
+        drop(conn);
+
+        assert!(
+            upsert_document(
+                &path,
+                document_key(),
+                "project",
+                "namespace",
+                "src/lib.rs",
+                "new-sha",
+                "new replacement content",
+            )
+            .is_err(),
+            "injected SQL failure must fail the cache update"
+        );
+
+        let conn = Connection::open(&path).expect("reopen test cache");
+        let cached_content: String = conn
+            .query_row(
+                "SELECT content FROM cached_documents WHERE doc_key = ?1",
+                params![document_key()],
+                |row| row.get(0),
+            )
+            .expect("read canonical cached document");
+        let fts_content: String = conn
+            .query_row(
+                "SELECT content FROM cached_documents_fts WHERE doc_key = ?1",
+                params![document_key()],
+                |row| row.get(0),
+            )
+            .expect("read FTS cached document");
+        assert_eq!(cached_content, "old canonical content");
+        assert_eq!(fts_content, "old canonical content");
+        drop(conn);
+
+        assert_eq!(
+            get_cached_document_snippet_by_path(&path, "project", "namespace", "src/lib.rs", 2000,)
+                .expect("read canonical snippet")
+                .as_deref(),
+            Some("old canonical content")
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
+
+    #[test]
+    fn document_delete_rolls_back_both_tables_and_stale_sidecars_are_never_authoritative() {
+        let (root, path) = temporary_cache();
+        upsert_document(
+            &path,
+            document_key(),
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "canonical-sha",
+            "canonical content",
+        )
+        .expect("insert initial cache row");
+
+        let sidecar = document_snippet_sidecar_path(&path, "project", "namespace", "src/lib.rs");
+        fs::write(&sidecar, "stale sidecar content").expect("write stale sidecar");
+
+        assert_eq!(
+            get_cached_document_snippet_by_path(&path, "project", "namespace", "src/lib.rs", 2000,)
+                .expect("read snippet")
+                .as_deref(),
+            Some("canonical content"),
+            "a stale sidecar must not override the SQLite row"
+        );
+
+        let conn = Connection::open(&path).expect("open test cache");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_cached_document_delete
+             BEFORE DELETE ON cached_documents
+             BEGIN SELECT RAISE(ABORT, 'injected cached document delete failure'); END;",
+        )
+        .expect("install failure trigger");
+        drop(conn);
+
+        assert!(
+            delete_document(&path, "project", "namespace", "src/lib.rs").is_err(),
+            "injected SQL failure must abort deletion"
+        );
+        let conn = Connection::open(&path).expect("reopen test cache");
+        let cached_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cached_documents WHERE doc_key = ?1",
+                params![document_key()],
+                |row| row.get(0),
+            )
+            .expect("count canonical rows");
+        let fts_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cached_documents_fts WHERE doc_key = ?1",
+                params![document_key()],
+                |row| row.get(0),
+            )
+            .expect("count FTS rows");
+        assert_eq!(cached_count, 1);
+        assert_eq!(fts_count, 1);
+        conn.execute_batch("DROP TRIGGER fail_cached_document_delete")
+            .expect("remove failure trigger");
+        drop(conn);
+
+        delete_document(&path, "project", "namespace", "src/lib.rs")
+            .expect("delete cache document");
+        fs::write(&sidecar, "orphaned sidecar content").expect("restore stale sidecar");
+        assert_eq!(
+            get_cached_document_snippet_by_path(&path, "project", "namespace", "src/lib.rs", 2000,)
+                .expect("read deleted document snippet"),
+            None,
+            "a sidecar without a canonical SQLite row must never resurrect a deleted document"
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
+
+    #[test]
+    fn document_sidecar_failure_does_not_fail_committed_sql_cache_update() {
+        let (root, path) = temporary_cache();
+        let sidecar = document_snippet_sidecar_path(&path, "project", "namespace", "src/lib.rs");
+        fs::create_dir_all(&sidecar).expect("create conflicting sidecar directory");
+
+        upsert_document(
+            &path,
+            document_key(),
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "cache-sha",
+            "sqlite remains authoritative",
+        )
+        .expect("sidecar failure must not fail committed SQLite update");
+
+        assert_eq!(
+            get_cached_document_snippet_by_path(&path, "project", "namespace", "src/lib.rs", 2000,)
+                .expect("read SQLite fallback")
+                .as_deref(),
+            Some("sqlite remains authoritative")
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
 }

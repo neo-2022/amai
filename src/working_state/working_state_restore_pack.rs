@@ -460,10 +460,10 @@ pub(crate) fn build_workspace_restore_pack(restore: &Value) -> Value {
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    if let Some(count) = recent_thread_highlights["messages_count"].as_u64() {
-        if count > 0 {
-            summary.push(format!("thread({count})"));
-        }
+    if let Some(count) = recent_thread_highlights["messages_count"].as_u64()
+        && count > 0
+    {
+        summary.push(format!("thread({count})"));
     }
     if active_editor_state["open_files"]
         .as_array()

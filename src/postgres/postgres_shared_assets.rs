@@ -1,23 +1,44 @@
 use super::*;
 
-pub async fn ensure_shared_asset(
-    client: &Client,
-    workspace_code: &str,
-    code: &str,
-    display_name: &str,
-    asset_kind: &str,
-    source_project_code: Option<&str>,
-    transfer_policy_code: Option<&str>,
-    visibility_scope: &str,
-    status: &str,
-    source_kind: Option<&str>,
-    source_event_ids: Option<&Value>,
-    artifact_refs: Option<&Value>,
-    message_refs: Option<&Value>,
-    evidence_span: Option<&Value>,
-    derivation_kind: Option<&str>,
-    schema_version: Option<&str>,
-) -> Result<SharedAssetRecord> {
+pub struct EnsureSharedAssetInput<'a> {
+    pub client: &'a Client,
+    pub workspace_code: &'a str,
+    pub code: &'a str,
+    pub display_name: &'a str,
+    pub asset_kind: &'a str,
+    pub source_project_code: Option<&'a str>,
+    pub transfer_policy_code: Option<&'a str>,
+    pub visibility_scope: &'a str,
+    pub status: &'a str,
+    pub source_kind: Option<&'a str>,
+    pub source_event_ids: Option<&'a Value>,
+    pub artifact_refs: Option<&'a Value>,
+    pub message_refs: Option<&'a Value>,
+    pub evidence_span: Option<&'a Value>,
+    pub derivation_kind: Option<&'a str>,
+    pub schema_version: Option<&'a str>,
+}
+
+pub async fn ensure_shared_asset(input: EnsureSharedAssetInput<'_>) -> Result<SharedAssetRecord> {
+    let EnsureSharedAssetInput {
+        client,
+        workspace_code,
+        code,
+        display_name,
+        asset_kind,
+        source_project_code,
+        transfer_policy_code,
+        visibility_scope,
+        status,
+        source_kind,
+        source_event_ids,
+        artifact_refs,
+        message_refs,
+        evidence_span,
+        derivation_kind,
+        schema_version,
+    } = input;
+
     let workspace = get_workspace_by_code(client, workspace_code).await?;
     let source_project = match source_project_code {
         Some(item) => Some(get_project_by_code(client, item).await?),
@@ -170,19 +191,35 @@ async fn find_shared_asset_id_by_code_in_workspace(
     Ok(row.map(|row| row.get(0)))
 }
 
-pub async fn bind_shared_asset_to_project(
-    client: &Client,
-    asset_code: &str,
-    project_code: &str,
-    binding_kind: &str,
-    source_kind: Option<&str>,
-    source_event_ids: Option<&Value>,
-    artifact_refs: Option<&Value>,
-    message_refs: Option<&Value>,
-    evidence_span: Option<&Value>,
-    derivation_kind: Option<&str>,
-    schema_version: Option<&str>,
-) -> Result<()> {
+pub struct BindSharedAssetToProjectInput<'a> {
+    pub client: &'a Client,
+    pub asset_code: &'a str,
+    pub project_code: &'a str,
+    pub binding_kind: &'a str,
+    pub source_kind: Option<&'a str>,
+    pub source_event_ids: Option<&'a Value>,
+    pub artifact_refs: Option<&'a Value>,
+    pub message_refs: Option<&'a Value>,
+    pub evidence_span: Option<&'a Value>,
+    pub derivation_kind: Option<&'a str>,
+    pub schema_version: Option<&'a str>,
+}
+
+pub async fn bind_shared_asset_to_project(input: BindSharedAssetToProjectInput<'_>) -> Result<()> {
+    let BindSharedAssetToProjectInput {
+        client,
+        asset_code,
+        project_code,
+        binding_kind,
+        source_kind,
+        source_event_ids,
+        artifact_refs,
+        message_refs,
+        evidence_span,
+        derivation_kind,
+        schema_version,
+    } = input;
+
     let project = get_project_by_code(client, project_code).await?;
     let project_workspace_id = get_project_workspace_id(client, project.project_id).await?;
     let project_workspace = get_workspace_by_id(client, project_workspace_id).await?;

@@ -1,28 +1,55 @@
 use super::*;
 
+pub struct ImportPacketCreateInput<'a> {
+    pub client: &'a Client,
+    pub source_project_code: &'a str,
+    pub target_project_code: &'a str,
+    pub transfer_policy_code: Option<&'a str>,
+    pub requested_by_agent_code: Option<&'a str>,
+    pub status: &'a str,
+    pub summary: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub imported_by_agent_scope: &'a str,
+    pub trust_state: &'a str,
+    pub verification_state: &'a str,
+    pub borrowed_status: &'a str,
+    pub can_promote_after_verification: bool,
+    pub memory_object_ids: &'a [String],
+    pub artifact_refs: &'a [String],
+    pub source_kind: Option<&'a str>,
+    pub source_event_ids: Option<&'a Value>,
+    pub message_refs: Option<&'a Value>,
+    pub evidence_span: Option<&'a Value>,
+    pub derivation_kind: Option<&'a str>,
+    pub schema_version: Option<&'a str>,
+}
+
 pub async fn create_import_packet(
-    client: &Client,
-    source_project_code: &str,
-    target_project_code: &str,
-    transfer_policy_code: Option<&str>,
-    requested_by_agent_code: Option<&str>,
-    status: &str,
-    summary: Option<&str>,
-    reason: Option<&str>,
-    imported_by_agent_scope: &str,
-    trust_state: &str,
-    verification_state: &str,
-    borrowed_status: &str,
-    can_promote_after_verification: bool,
-    memory_object_ids: &[String],
-    artifact_refs: &[String],
-    source_kind: Option<&str>,
-    source_event_ids: Option<&Value>,
-    message_refs: Option<&Value>,
-    evidence_span: Option<&Value>,
-    derivation_kind: Option<&str>,
-    schema_version: Option<&str>,
+    input: ImportPacketCreateInput<'_>,
 ) -> Result<ImportPacketRecord> {
+    let ImportPacketCreateInput {
+        client,
+        source_project_code,
+        target_project_code,
+        transfer_policy_code,
+        requested_by_agent_code,
+        status,
+        summary,
+        reason,
+        imported_by_agent_scope,
+        trust_state,
+        verification_state,
+        borrowed_status,
+        can_promote_after_verification,
+        memory_object_ids,
+        artifact_refs,
+        source_kind,
+        source_event_ids,
+        message_refs,
+        evidence_span,
+        derivation_kind,
+        schema_version,
+    } = input;
     let source = get_project_by_code(client, source_project_code).await?;
     let target = get_project_by_code(client, target_project_code).await?;
     let workspace_id = get_project_workspace_id(client, source.project_id).await?;
@@ -152,18 +179,18 @@ pub async fn create_import_packet(
     };
     validate_import_packet_verification_conflict_check(&verification_check)?;
     let promotion_requested = status == "verified" || borrowed_status == "verified_local_copy";
-    validate_import_packet_writeback_gate(
+    validate_import_packet_writeback_gate(ImportPacketWritebackGateInput {
         client,
         workspace_id,
-        source.project_id,
-        target.project_id,
-        transfer_policy.as_ref().map(|item| item.transfer_policy_id),
+        source_project_id: source.project_id,
+        target_project_id: target.project_id,
+        packet_transfer_policy_id: transfer_policy.as_ref().map(|item| item.transfer_policy_id),
         promotion_requested,
         can_promote_after_verification,
         verification_state,
         trust_state,
-        "import packet create",
-    )
+        packet_label: "import packet create",
+    })
     .await?;
     let stored_evidence_span = augment_import_packet_evidence_span_with_stage2_preflight(
         &evidence_span_value,
@@ -587,18 +614,34 @@ async fn load_import_packet_writeback_policy_set(
     })
 }
 
-async fn validate_import_packet_writeback_gate(
-    client: &Client,
+struct ImportPacketWritebackGateInput<'a> {
+    client: &'a Client,
     workspace_id: Uuid,
     source_project_id: Uuid,
     target_project_id: Uuid,
     packet_transfer_policy_id: Option<Uuid>,
     promotion_requested: bool,
     can_promote_after_verification: bool,
-    verification_state: &str,
-    trust_state: &str,
-    packet_label: &str,
+    verification_state: &'a str,
+    trust_state: &'a str,
+    packet_label: &'a str,
+}
+
+async fn validate_import_packet_writeback_gate(
+    input: ImportPacketWritebackGateInput<'_>,
 ) -> Result<()> {
+    let ImportPacketWritebackGateInput {
+        client,
+        workspace_id,
+        source_project_id,
+        target_project_id,
+        packet_transfer_policy_id,
+        promotion_requested,
+        can_promote_after_verification,
+        verification_state,
+        trust_state,
+        packet_label,
+    } = input;
     if !promotion_requested {
         return Ok(());
     }
@@ -734,18 +777,18 @@ pub async fn update_import_packet(
             .verification_state
             .unwrap_or(current_verification_state.as_str());
         let effective_trust_state = update.trust_state.unwrap_or(current_trust_state.as_str());
-        validate_import_packet_writeback_gate(
+        validate_import_packet_writeback_gate(ImportPacketWritebackGateInput {
             client,
             workspace_id,
             source_project_id,
             target_project_id,
             packet_transfer_policy_id,
             promotion_requested,
-            effective_can_promote,
-            effective_verification_state,
-            effective_trust_state,
-            &format!("import packet {}", update.import_packet_id),
-        )
+            can_promote_after_verification: effective_can_promote,
+            verification_state: effective_verification_state,
+            trust_state: effective_trust_state,
+            packet_label: &format!("import packet {}", update.import_packet_id),
+        })
         .await?;
     }
     let actor_agent_id = match update.actor_agent_code {
@@ -846,16 +889,16 @@ pub async fn update_import_packet(
             "imported_by_agent_scope": update.imported_by_agent_scope,
             "can_promote_after_verification": update.can_promote_after_verification,
         });
-        record_scope_override_event(
+        record_scope_override_event(ScopeOverrideEventInput {
             client,
             workspace_id,
-            "import_packet",
-            update.import_packet_id,
+            entity_kind: "import_packet",
+            entity_id: update.import_packet_id,
             actor_agent_id,
             event_kind,
             reason,
-            &details,
-        )
+            details: &details,
+        })
         .await?;
     }
     match returned_status.as_str() {

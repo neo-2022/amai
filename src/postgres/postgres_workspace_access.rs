@@ -238,16 +238,29 @@ async fn find_agent_role_by_workspace_and_code(
     Ok(row.map(|row| (row.get(0), row.get(1))))
 }
 
-pub async fn ensure_agent(
-    client: &Client,
-    workspace_code: &str,
-    team_code: Option<&str>,
-    role_code: Option<&str>,
-    code: &str,
-    display_name: &str,
-    visibility_scope: &str,
-    status: &str,
-) -> Result<AgentRecord> {
+pub struct EnsureAgentInput<'a> {
+    pub client: &'a Client,
+    pub workspace_code: &'a str,
+    pub team_code: Option<&'a str>,
+    pub role_code: Option<&'a str>,
+    pub code: &'a str,
+    pub display_name: &'a str,
+    pub visibility_scope: &'a str,
+    pub status: &'a str,
+}
+
+pub async fn ensure_agent(input: EnsureAgentInput<'_>) -> Result<AgentRecord> {
+    let EnsureAgentInput {
+        client,
+        workspace_code,
+        team_code,
+        role_code,
+        code,
+        display_name,
+        visibility_scope,
+        status,
+    } = input;
+
     let workspace = get_workspace_by_code(client, workspace_code).await?;
     let team = match team_code {
         Some(item) => find_team_by_workspace_and_code(client, workspace.workspace_id, item).await?,
@@ -343,17 +356,33 @@ pub async fn list_agents(
         .collect())
 }
 
+pub struct EnsureTransferPolicyInput<'a> {
+    pub client: &'a Client,
+    pub workspace_code: &'a str,
+    pub code: &'a str,
+    pub display_name: &'a str,
+    pub default_decision: &'a str,
+    pub allow_cross_project_read: bool,
+    pub allow_import: bool,
+    pub allow_verified_writeback: bool,
+    pub requires_human_approval: bool,
+}
+
 pub async fn ensure_transfer_policy(
-    client: &Client,
-    workspace_code: &str,
-    code: &str,
-    display_name: &str,
-    default_decision: &str,
-    allow_cross_project_read: bool,
-    allow_import: bool,
-    allow_verified_writeback: bool,
-    requires_human_approval: bool,
+    input: EnsureTransferPolicyInput<'_>,
 ) -> Result<TransferPolicyRecord> {
+    let EnsureTransferPolicyInput {
+        client,
+        workspace_code,
+        code,
+        display_name,
+        default_decision,
+        allow_cross_project_read,
+        allow_import,
+        allow_verified_writeback,
+        requires_human_approval,
+    } = input;
+
     let workspace = get_workspace_by_code(client, workspace_code).await?;
     let row = client
         .query_one(
@@ -508,31 +537,61 @@ pub async fn get_transfer_policy(
     Ok(transfer_policy_record_from_row(&row))
 }
 
+pub struct EnsureAccessPolicyInput<'a> {
+    pub client: &'a Client,
+    pub workspace_code: &'a str,
+    pub role_code: Option<&'a str>,
+    pub team_code: Option<&'a str>,
+    pub project_code: Option<&'a str>,
+    pub code: &'a str,
+    pub display_name: &'a str,
+    pub object_class: &'a str,
+    pub scope_type: &'a str,
+    pub precedence: i32,
+    pub can_read: bool,
+    pub can_write: bool,
+    pub can_link: bool,
+    pub can_import: bool,
+    pub can_promote: bool,
+    pub can_share_further: bool,
+    pub can_archive: bool,
+    pub can_delete: bool,
+    pub can_quarantine: bool,
+    pub can_approve_transfer: bool,
+    pub human_override: bool,
+    pub override_reason: Option<&'a str>,
+    pub status: &'a str,
+}
+
 pub async fn ensure_access_policy(
-    client: &Client,
-    workspace_code: &str,
-    role_code: Option<&str>,
-    team_code: Option<&str>,
-    project_code: Option<&str>,
-    code: &str,
-    display_name: &str,
-    object_class: &str,
-    scope_type: &str,
-    precedence: i32,
-    can_read: bool,
-    can_write: bool,
-    can_link: bool,
-    can_import: bool,
-    can_promote: bool,
-    can_share_further: bool,
-    can_archive: bool,
-    can_delete: bool,
-    can_quarantine: bool,
-    can_approve_transfer: bool,
-    human_override: bool,
-    override_reason: Option<&str>,
-    status: &str,
+    input: EnsureAccessPolicyInput<'_>,
 ) -> Result<AccessPolicyRecord> {
+    let EnsureAccessPolicyInput {
+        client,
+        workspace_code,
+        role_code,
+        team_code,
+        project_code,
+        code,
+        display_name,
+        object_class,
+        scope_type,
+        precedence,
+        can_read,
+        can_write,
+        can_link,
+        can_import,
+        can_promote,
+        can_share_further,
+        can_archive,
+        can_delete,
+        can_quarantine,
+        can_approve_transfer,
+        human_override,
+        override_reason,
+        status,
+    } = input;
+
     let workspace = get_workspace_by_code(client, workspace_code).await?;
     let team = match team_code {
         Some(item) => find_team_by_workspace_and_code(client, workspace.workspace_id, item).await?,
@@ -900,16 +959,16 @@ pub(super) async fn ensure_autonomous_quarantine_governor_agent(
 ) -> Result<String> {
     let code = autonomous_quarantine_governor_agent_code(workspace_code);
     let display_name = format!("Amai Autonomous Governor ({workspace_code})");
-    let _ = ensure_agent(
+    let _ = ensure_agent(EnsureAgentInput {
         client,
         workspace_code,
-        None,
-        None,
-        &code,
-        &display_name,
-        "agent_private",
-        "active",
-    )
+        team_code: None,
+        role_code: None,
+        code: &code,
+        display_name: &display_name,
+        visibility_scope: "agent_private",
+        status: "active",
+    })
     .await?;
     Ok(code)
 }

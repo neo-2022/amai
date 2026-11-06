@@ -318,6 +318,7 @@ pub(super) fn build_host_current_thread_control_observe_launch_command(
     Some(shell_join_command(&base_args))
 }
 
+#[cfg(test)]
 pub(crate) fn build_host_current_thread_control_surface_for_thread(
     thread_id: Option<&str>,
 ) -> Value {

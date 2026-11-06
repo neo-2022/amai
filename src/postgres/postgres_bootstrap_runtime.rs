@@ -8,7 +8,26 @@ pub async fn connect_app(cfg: &AppConfig) -> Result<Client> {
     connect(&cfg.app_postgres_dsn).await
 }
 
+/// Защита боевой БД: в тестовой сборке любое подключение к Postgres обязано идти в amai_test.
+/// Прямой `cargo test` с боевым .env иначе создаёт тысячи тестовых проектов в agent_memory_index.
+/// Запуск: scripts/test_isolated.sh <фильтр>. Осознанное исключение: AMAI_ALLOW_NON_ISOLATED_TESTS=1.
+#[cfg(test)]
+fn assert_test_dsn_is_isolated(dsn: &str) {
+    let target = dsn.split('?').next().unwrap_or(dsn);
+    if std::env::var("AMAI_ALLOW_NON_ISOLATED_TESTS").as_deref() != Ok("1")
+        && !target.ends_with("/amai_test")
+    {
+        panic!(
+            "тест отказался подключаться к {}: допускается только БД amai_test. \
+             Запускайте тесты через scripts/test_isolated.sh",
+            safe_postgres_descriptor(dsn)
+        );
+    }
+}
+
 async fn connect(dsn: &str) -> Result<Client> {
+    #[cfg(test)]
+    assert_test_dsn_is_isolated(dsn);
     let config: PostgresConfig = dsn
         .parse()
         .with_context(|| format!("invalid postgres dsn {}", safe_postgres_descriptor(dsn)))?;
@@ -86,11 +105,17 @@ fn postgres_host_label(host: &Host) -> String {
 }
 
 pub async fn bootstrap_schema(client: &Client, cfg: &AppConfig) -> Result<()> {
+    // This lookup index is a performance prerequisite for exact Qdrant→PostgreSQL hydration.
+    // Keep its upgrade path independent from the broad bootstrap-currentness sentinel: an
+    // already-current database must be able to acquire it without replaying all bootstrap DDL.
+    ensure_code_index_hydration_index(client).await?;
     let cache_key = bootstrap_schema_cache_key(cfg);
     if bootstrap_schema_cache_contains(&cache_key)
         && bootstrap_schema_is_current(client).await?
         && app_role_is_current(client, cfg).await?
     {
+        ensure_memory_item_freshness_schema(client).await?;
+        ensure_registered_memory_principals(client).await?;
         return Ok(());
     }
     super::with_postgres_advisory_lock(
@@ -101,10 +126,38 @@ pub async fn bootstrap_schema(client: &Client, cfg: &AppConfig) -> Result<()> {
         || async {
             if !bootstrap_schema_is_current(client).await? {
                 client
+                    .batch_execute("BEGIN")
+                    .await
+                    .context("failed to begin bounded postgres schema bootstrap transaction")?;
+                if let Err(error) = client
+                    .batch_execute(
+                        "SET LOCAL statement_timeout = '300s'; SET LOCAL lock_timeout = '10s';",
+                    )
+                    .await
+                {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    return Err(error)
+                        .context("failed to configure bounded postgres schema bootstrap");
+                }
+                if let Err(error) = client
                     .batch_execute(include_str!("../../sql/000_bootstrap.sql"))
                     .await
-                    .context("failed to apply postgres schema")?;
+                {
+                    let rollback = client.batch_execute("ROLLBACK").await;
+                    if let Err(rollback_error) = rollback {
+                        return Err(error).context(format!(
+                            "failed to apply postgres schema and rollback failed: {rollback_error}"
+                        ));
+                    }
+                    return Err(error).context("failed to apply postgres schema");
+                }
+                client
+                    .batch_execute("COMMIT")
+                    .await
+                    .context("failed to commit postgres schema bootstrap transaction")?;
             }
+            ensure_memory_item_freshness_schema(client).await?;
+            ensure_registered_memory_principals(client).await?;
             if !app_role_is_current(client, cfg).await? {
                 ensure_app_role(client, cfg).await?;
             }
@@ -117,6 +170,284 @@ pub async fn bootstrap_schema(client: &Client, cfg: &AppConfig) -> Result<()> {
         },
     )
     .await
+}
+
+const CODE_INDEX_HYDRATION_INDEX_ADVISORY_LOCK_KEY: i64 = 0x434f4445494e4458;
+
+async fn code_index_hydration_index_is_current(client: &Client) -> Result<bool> {
+    let row = client
+        .query_one(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_index index_meta
+                JOIN pg_class index_class ON index_class.oid = index_meta.indexrelid
+                JOIN pg_am access_method ON access_method.oid = index_class.relam
+                WHERE index_meta.indexrelid = to_regclass('ami.idx_ami_chunks_qdrant_hydration_scope')
+                  AND index_meta.indrelid = to_regclass('ami.code_chunks')
+                  AND index_meta.indisvalid
+                  AND index_meta.indisready
+                  AND NOT index_meta.indisunique
+                  AND index_meta.indnkeyatts = 5
+                  AND index_meta.indnatts = 5
+                  AND access_method.amname = 'btree'
+                  AND ARRAY(
+                      SELECT pg_get_indexdef(index_meta.indexrelid, key_position, true)
+                      FROM generate_series(1, index_meta.indnkeyatts) AS key_position
+                      ORDER BY key_position
+                  ) = ARRAY[
+                      'qdrant_point_id',
+                      'project_id',
+                      'namespace_id',
+                      'document_id',
+                      'qdrant_collection_alias'
+                  ]::text[]
+                  AND pg_get_expr(index_meta.indpred, index_meta.indrelid) = '(qdrant_point_id IS NOT NULL)'
+            )
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to inspect scoped Qdrant hydration index")?;
+    Ok(row.get(0))
+}
+
+async fn ensure_code_index_hydration_index(client: &Client) -> Result<()> {
+    let table_exists: bool = client
+        .query_one("SELECT to_regclass('ami.code_chunks') IS NOT NULL", &[])
+        .await
+        .context("failed to check code chunk table before hydration-index upgrade")?
+        .get(0);
+    // Fresh databases create this index in 000_bootstrap.sql later in the same bootstrap.
+    if !table_exists || code_index_hydration_index_is_current(client).await? {
+        return Ok(());
+    }
+
+    super::with_postgres_advisory_lock(
+        client,
+        CODE_INDEX_HYDRATION_INDEX_ADVISORY_LOCK_KEY,
+        "failed to acquire scoped Qdrant hydration-index upgrade lock",
+        "failed to release scoped Qdrant hydration-index upgrade lock",
+        || async {
+            if code_index_hydration_index_is_current(client).await? {
+                return Ok(());
+            }
+            let index_exists: bool = client
+                .query_one(
+                    "SELECT to_regclass('ami.idx_ami_chunks_qdrant_hydration_scope') IS NOT NULL",
+                    &[],
+                )
+                .await
+                .context("failed to inspect stale scoped Qdrant hydration index")?
+                .get(0);
+            if index_exists {
+                // A failed CONCURRENTLY build can leave an invalid index with this name.
+                // Remove only that non-constraint lookup index, outside any transaction.
+                client
+                    .batch_execute(
+                        "DROP INDEX CONCURRENTLY IF EXISTS ami.idx_ami_chunks_qdrant_hydration_scope",
+                    )
+                    .await
+                    .context("failed to remove invalid or mismatched scoped Qdrant hydration index")?;
+            }
+            client
+                .batch_execute(
+                    "CREATE INDEX CONCURRENTLY idx_ami_chunks_qdrant_hydration_scope ON ami.code_chunks (qdrant_point_id, project_id, namespace_id, document_id, qdrant_collection_alias) WHERE qdrant_point_id IS NOT NULL",
+                )
+                .await
+                .context("failed to create scoped Qdrant hydration index concurrently")?;
+            if !code_index_hydration_index_is_current(client).await? {
+                anyhow::bail!("scoped Qdrant hydration index was created but failed structural validation");
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+const MEMORY_ITEM_FRESHNESS_SCHEMA_ADVISORY_LOCK_KEY: i64 = 0x4d454d4652455348;
+
+/// Idempotently provisions least-privilege principals from the canonical
+/// client-target and memory-principal registries. Existing rows are never overwritten.
+async fn ensure_registered_memory_principals(client: &Client) -> Result<()> {
+    let repo_root = match crate::config::discover_repo_root(None) {
+        Ok(root) => root,
+        Err(_) => return Ok(()),
+    };
+    let manifest_path = repo_root.join("config/client_targets.toml");
+    if !manifest_path.is_file() {
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+    let manifest: toml::Value = toml::from_str(&content)
+        .context("failed to parse config/client_targets.toml for MCP principals")?;
+    let clients = manifest
+        .get("clients")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| anyhow!("config/client_targets.toml is missing [clients]"))?;
+    let workspace_id: Uuid = client
+        .query_opt(
+            "SELECT workspace_id FROM ami.workspaces WHERE code = 'default'",
+            &[],
+        )
+        .await?
+        .ok_or_else(|| anyhow!("default workspace is required to provision MCP memory principals"))?
+        .get(0);
+
+    for (client_key, target) in clients {
+        let configured_code = target
+            .get("agent_code")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let fallback_code = format!("amai-mcp-v1-{client_key}");
+        let code = super::validate_memory_principal_code(configured_code.unwrap_or(&fallback_code))
+            .with_context(|| {
+                format!("invalid MCP principal code registered for client {client_key}")
+            })?;
+        let display_name = target
+            .get("display_name")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Amai MCP {client_key}"));
+        client
+            .execute(
+                r#"
+                INSERT INTO ami.agents (
+                    workspace_id, code, display_name, visibility_scope, status
+                )
+                VALUES ($1, $2, $3, 'agent_private', 'active')
+                ON CONFLICT (code) DO NOTHING
+                "#,
+                &[&workspace_id, &code, &display_name],
+            )
+            .await
+            .with_context(|| format!("failed to provision MCP memory principal {code}"))?;
+    }
+
+    let principal_display_names = manifest
+        .get("memory_principal_display_names")
+        .and_then(toml::Value::as_table);
+    if let Some(principals) = manifest
+        .get("memory_principals")
+        .and_then(toml::Value::as_table)
+    {
+        for (principal_key, value) in principals {
+            let configured_code = value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("memory_principals.{principal_key} must be a non-empty code")
+                })?;
+            let code = super::validate_memory_principal_code(configured_code)
+                .with_context(|| format!("invalid memory_principals.{principal_key} code"))?;
+            let display_name = match principal_display_names
+                .and_then(|names| names.get(principal_key))
+            {
+                Some(value) => value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+                    .ok_or_else(|| {
+                        anyhow!("memory_principal_display_names.{principal_key} must be a non-empty display name")
+                    })?,
+                None => format!("Amai {principal_key} principal"),
+            };
+            client
+                .execute(
+                    r#"
+                    INSERT INTO ami.agents (
+                        workspace_id, code, display_name, visibility_scope, status
+                    )
+                    VALUES ($1, $2, $3, 'agent_private', 'active')
+                    ON CONFLICT (code) DO NOTHING
+                    "#,
+                    &[&workspace_id, &code, &display_name],
+                )
+                .await
+                .with_context(|| {
+                    format!("failed to provision registered memory principal {code}")
+                })?;
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_memory_item_freshness_schema(client: &Client) -> Result<()> {
+    let freshness_tables_exist: bool = client
+        .query_one(
+            "SELECT to_regclass('ami.memory_items') IS NOT NULL AND to_regclass('ami.forgetting_audit_log') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    if !freshness_tables_exist || memory_item_freshness_schema_is_current(client).await? {
+        return Ok(());
+    }
+
+    super::with_postgres_advisory_lock(
+        client,
+        MEMORY_ITEM_FRESHNESS_SCHEMA_ADVISORY_LOCK_KEY,
+        "failed to acquire memory-item freshness migration lock",
+        "failed to release memory-item freshness migration lock",
+        || async {
+            if !memory_item_freshness_schema_is_current(client).await? {
+                client
+                    .batch_execute(include_str!("../../sql/001_memory_item_freshness.sql"))
+                    .await
+                    .context("failed to apply targeted memory-item freshness schema migration")?;
+            }
+            if !memory_item_freshness_schema_is_current(client).await? {
+                anyhow::bail!("memory-item freshness migration did not materialize its complete schema contract");
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+pub(super) async fn memory_item_freshness_schema_is_current(client: &Client) -> Result<bool> {
+    let row = client
+        .query_one(
+            r#"
+            SELECT
+                EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = 'ami'
+                      AND table_name = 'memory_items'
+                      AND column_name = 'freshness_updated_at'
+                      AND is_nullable = 'NO'
+                      AND column_default IS NOT NULL
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint c
+                    JOIN pg_class t ON t.oid = c.conrelid
+                    JOIN pg_namespace n ON n.oid = t.relnamespace
+                    WHERE n.nspname = 'ami'
+                      AND t.relname = 'forgetting_audit_log'
+                      AND c.conname = 'forgetting_audit_log_action_check'
+                      AND pg_get_constraintdef(c.oid) LIKE '%freshness_decay%'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'ami'
+                      AND p.proname = 'touch_memory_item_envelope'
+                      AND pg_get_functiondef(p.oid) LIKE '%freshness_updated_at%'
+                )
+            "#,
+            &[],
+        )
+        .await?;
+    Ok(row.get(0))
 }
 
 fn bootstrap_schema_cache_key(cfg: &AppConfig) -> String {
@@ -168,6 +499,11 @@ pub(super) async fn bootstrap_schema_is_current(client: &Client) -> Result<bool>
                 AND to_regclass('ami.restore_packs') IS NOT NULL
                 AND to_regclass('ami.policy_rules') IS NOT NULL
                 AND to_regclass('ami.quarantine_items') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'memory_cards'
+                      AND column_name = 'strength_updated_at'
+                )
                 AND EXISTS (
                     SELECT 1
                     FROM pg_attribute a
@@ -221,6 +557,263 @@ pub(super) async fn bootstrap_schema_is_current(client: &Client) -> Result<bool>
                 AND to_regclass('ami.observability_snapshots') IS NOT NULL
                 AND to_regclass('ami.task_nodes') IS NOT NULL
                 AND to_regclass('ami.task_events') IS NOT NULL
+                AND to_regclass('ami.task_node_edges') IS NOT NULL
+                AND to_regclass('ami.task_node_edge_events') IS NOT NULL
+                AND to_regclass('ami.evidence_nodes') IS NOT NULL
+                AND to_regclass('ami.evidence_nodes_currentness') IS NOT NULL
+                AND to_regclass('ami.task_evidence_edges') IS NOT NULL
+                AND to_regclass('ami.task_evidence_edges_currentness') IS NOT NULL
+                AND to_regclass('ami.task_evidence_edge_events') IS NOT NULL
+                AND to_regclass('ami.evidence_graph_migrations') IS NOT NULL
+                AND to_regprocedure('ami.capture_evidence_entity(text,uuid,uuid,uuid,uuid)') IS NOT NULL
+                AND to_regprocedure('ami.insert_automatic_task_evidence_edge(uuid,uuid,text,text)') IS NOT NULL
+                AND to_regprocedure('ami.audit_stale_evidence_entity(text,uuid,uuid,uuid,uuid)') IS NOT NULL
+                AND (
+                    SELECT count(*)
+                    FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND NOT trigger_row.tgisinternal
+                      AND trigger_row.tgname = ANY(ARRAY[
+                          'trg_ami_evidence_nodes_auto_link_tasks',
+                          'trg_ami_task_nodes_auto_link_evidence_insert',
+                          'trg_ami_task_nodes_auto_link_evidence_update',
+                          'trg_ami_memory_items_auto_capture_evidence',
+                          'trg_ami_memory_provenance_auto_capture_evidence',
+                          'trg_ami_code_documents_auto_capture_evidence',
+                          'trg_ami_code_symbols_auto_capture_evidence',
+                          'trg_ami_memory_items_audit_evidence_delete',
+                          'trg_ami_memory_provenance_audit_evidence_delete',
+                          'trg_ami_code_documents_audit_evidence_delete',
+                          'trg_ami_code_symbols_audit_evidence_delete'
+                      ])
+                ) = 11
+                AND to_regclass('ami.idx_ami_evidence_nodes_entity_scope') IS NOT NULL
+                AND to_regclass('ami.idx_ami_task_evidence_edges_task_state') IS NOT NULL
+                AND to_regclass('ami.idx_ami_task_evidence_edges_evidence_state') IS NOT NULL
+                AND to_regclass('ami.idx_ami_task_evidence_edge_events_scope_time') IS NOT NULL
+                AND to_regprocedure('ami.evidence_entity_revision(text,uuid,uuid,uuid,uuid)') IS NOT NULL
+                AND to_regprocedure('ami.evidence_node_freshness_state(text,uuid,uuid,uuid,uuid,text)') IS NOT NULL
+                AND to_regprocedure('ami.lock_evidence_entity(text,uuid,uuid,uuid,uuid)') IS NOT NULL
+                AND to_regclass('ami.idx_ami_task_node_edges_scope_identity') IS NOT NULL
+                AND to_regclass('ami.idx_ami_task_node_edges_scope_identity') IS NOT NULL
+                AND to_regclass('ami.idx_ami_task_node_edge_events_scope_time') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND trigger_row.tgname = 'trg_ami_evidence_nodes_validate_reference'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND trigger_row.tgname = 'trg_ami_evidence_nodes_reject_update'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND trigger_row.tgname = 'trg_ami_evidence_nodes_reject_delete'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edges'
+                      AND trigger_row.tgname = 'trg_ami_task_evidence_edges_guard_currentness'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'code_documents'
+                      AND trigger_row.tgname = 'trg_ami_code_documents_auto_capture_evidence'
+                      AND trigger_row.tgdeferrable
+                      AND trigger_row.tginitdeferred
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND constraint_row.conname = 'evidence_nodes_source_event_ids_array'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND constraint_row.conname = 'evidence_nodes_artifact_refs_array'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND constraint_row.conname = 'evidence_nodes_message_refs_array'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'evidence_nodes'
+                      AND constraint_row.conname = 'evidence_nodes_evidence_span_object'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edges'
+                      AND trigger_row.tgname = 'trg_ami_task_evidence_edges_audit_update'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edge_events'
+                      AND trigger_row.tgname = 'trg_ami_task_evidence_edge_events_reject_update'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edge_events'
+                      AND trigger_row.tgname = 'trg_ami_task_evidence_edge_events_reject_delete'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edges'
+                      AND constraint_row.conname = 'task_evidence_edges_task_scope_fkey'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edges'
+                      AND constraint_row.conname = 'task_evidence_edges_evidence_scope_fkey'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_evidence_edge_events'
+                      AND constraint_row.conname = 'task_evidence_edge_events_edge_scope_fkey'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_node_edges'
+                      AND trigger_row.tgname = 'trg_ami_task_node_edges_guard_dependency_cycle'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_node_edge_events'
+                      AND trigger_row.tgname = 'trg_ami_task_node_edge_events_reject_update'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger trigger_row
+                    JOIN pg_class table_row ON table_row.oid = trigger_row.tgrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_node_edge_events'
+                      AND trigger_row.tgname = 'trg_ami_task_node_edge_events_reject_delete'
+                      AND NOT trigger_row.tgisinternal
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_constraint constraint_row
+                    JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = table_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND table_row.relname = 'task_node_edge_events'
+                      AND constraint_row.conname = 'task_node_edge_events_edge_scope_fkey'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'task_node_edge_events'
+                      AND column_name = 'source_event_id' AND is_nullable = 'NO'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'evidence_nodes'
+                      AND column_name = 'entity_revision' AND is_nullable = 'NO'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'task_evidence_edges'
+                      AND column_name = 'expected_entity_revision' AND is_nullable = 'NO'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'task_evidence_edge_events'
+                      AND column_name = 'freshness_state' AND is_nullable = 'NO'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'task_node_edges'
+                      AND column_name = 'edge_kind' AND is_nullable = 'NO'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'ami' AND table_name = 'task_node_edges'
+                      AND column_name = 'evidence_span' AND is_nullable = 'NO'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint c
+                    JOIN pg_class t ON t.oid = c.conrelid
+                    JOIN pg_namespace n ON n.oid = t.relnamespace
+                    WHERE n.nspname = 'ami' AND t.relname = 'task_node_edges'
+                      AND c.conname = 'task_node_edges_source_scope_fkey'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_constraint c
+                    JOIN pg_class t ON t.oid = c.conrelid
+                    JOIN pg_namespace n ON n.oid = t.relnamespace
+                    WHERE n.nspname = 'ami' AND t.relname = 'task_node_edges'
+                      AND c.conname = 'task_node_edges_target_scope_fkey'
+                )
                 AND to_regclass('ami.memory_link_decisions') IS NOT NULL
                 AND to_regclass('ami.pending_link_proposals') IS NOT NULL
                 AND to_regclass('ami.execctl_task_leases') IS NOT NULL
@@ -541,7 +1134,19 @@ pub(super) async fn bootstrap_schema_is_current(client: &Client) -> Result<bool>
         )
         .await
         .context("failed to validate postgres schema bootstrap sentinel")?;
-    Ok(row.get::<_, bool>(0))
+    let schema_current = row.get::<_, bool>(0);
+    if !schema_current {
+        return Ok(false);
+    }
+    let runtime_migrations_current: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-runtime-v2') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-runtime-v3') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-runtime-v4') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-runtime-v5') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-runtime-v6') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-source-revision-v2') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-batch-link-v1') AND EXISTS (SELECT 1 FROM ami.evidence_graph_migrations WHERE migration_key = 'automatic-evidence-indexed-link-v1')",
+            &[],
+        )
+        .await
+        .context("failed to validate automatic evidence graph runtime migrations")?
+        .get(0);
+    Ok(runtime_migrations_current)
 }
 
 pub(super) async fn app_role_is_current(client: &Client, cfg: &AppConfig) -> Result<bool> {
@@ -713,4 +1318,72 @@ pub(super) fn sql_ident(input: &str) -> Result<String> {
 
 pub(super) fn sql_literal(input: &str) -> String {
     format!("'{}'", input.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod isolation_guard_tests {
+    use super::assert_test_dsn_is_isolated;
+
+    #[test]
+    #[should_panic(expected = "amai_test")]
+    fn refuses_production_database() {
+        assert_test_dsn_is_isolated("postgresql://u:p@127.0.0.1:55432/agent_memory_index");
+    }
+
+    #[test]
+    fn allows_isolated_test_database() {
+        assert_test_dsn_is_isolated("postgresql://u:p@127.0.0.1:55432/amai_test");
+        assert_test_dsn_is_isolated("postgresql://u:p@127.0.0.1:55432/amai_test?sslmode=disable");
+    }
+}
+
+#[cfg(test)]
+mod code_index_hydration_index_upgrade_tests {
+    use super::{code_index_hydration_index_is_current, ensure_code_index_hydration_index};
+    use anyhow::{Context, Result};
+
+    #[tokio::test]
+    #[ignore = "requires AMAI_TEST_POSTGRES_DSN pointing only to a disposable amai_test database"]
+    async fn concurrent_upgrade_is_idempotent_and_repairs_a_mismatched_index() -> Result<()> {
+        let dsn = std::env::var("AMAI_TEST_POSTGRES_DSN")
+            .context("AMAI_TEST_POSTGRES_DSN must point to a disposable amai_test database")?;
+        let target = dsn.split('?').next().unwrap_or(&dsn);
+        anyhow::ensure!(
+            target.ends_with("/amai_test"),
+            "refusing to run hydration-index upgrade test outside a database named amai_test"
+        );
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("isolated hydration-index test connection ended: {error}");
+            }
+        });
+
+        client
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS ami CASCADE; CREATE SCHEMA ami; CREATE TABLE ami.code_chunks (qdrant_point_id uuid, project_id uuid, namespace_id uuid, document_id uuid, qdrant_collection_alias text)",
+            )
+            .await?;
+        anyhow::ensure!(!code_index_hydration_index_is_current(&client).await?);
+
+        ensure_code_index_hydration_index(&client).await?;
+        anyhow::ensure!(code_index_hydration_index_is_current(&client).await?);
+        ensure_code_index_hydration_index(&client).await?;
+        anyhow::ensure!(code_index_hydration_index_is_current(&client).await?);
+
+        client
+            .batch_execute("DROP INDEX CONCURRENTLY ami.idx_ami_chunks_qdrant_hydration_scope")
+            .await?;
+        client
+            .batch_execute(
+                "CREATE INDEX idx_ami_chunks_qdrant_hydration_scope ON ami.code_chunks (project_id)",
+            )
+            .await?;
+        anyhow::ensure!(!code_index_hydration_index_is_current(&client).await?);
+
+        ensure_code_index_hydration_index(&client).await?;
+        anyhow::ensure!(code_index_hydration_index_is_current(&client).await?);
+        client.batch_execute("DROP SCHEMA ami CASCADE").await?;
+        Ok(())
+    }
 }

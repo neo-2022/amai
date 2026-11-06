@@ -53,19 +53,19 @@ async fn assert_skill_card_scope(
         .with_context(|| format!("failed to load skill card scope for {skill_card_id}"))?;
     let card_project_code: String = row.get(0);
     let card_namespace_code: String = row.get(1);
-    if let Some(expected) = project_code {
-        if card_project_code != expected {
-            return Err(anyhow!(
-                "skill card {skill_card_id} belongs to project {card_project_code}, not {expected}"
-            ));
-        }
+    if let Some(expected) = project_code
+        && card_project_code != expected
+    {
+        return Err(anyhow!(
+            "skill card {skill_card_id} belongs to project {card_project_code}, not {expected}"
+        ));
     }
-    if let Some(expected) = namespace_code {
-        if card_namespace_code != expected {
-            return Err(anyhow!(
-                "skill card {skill_card_id} belongs to namespace {card_namespace_code}, not {expected}"
-            ));
-        }
+    if let Some(expected) = namespace_code
+        && card_namespace_code != expected
+    {
+        return Err(anyhow!(
+            "skill card {skill_card_id} belongs to namespace {card_namespace_code}, not {expected}"
+        ));
     }
     Ok((row.get(2), row.get(3), row.get(4)))
 }
@@ -829,10 +829,10 @@ pub(super) fn canonical_candidate_class_from_hints(
     has_fact_tuple: bool,
     default_class: &str,
 ) -> String {
-    if let Some(explicit) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
-        if is_candidate_class(explicit) {
-            return explicit.to_string();
-        }
+    if let Some(explicit) = explicit.map(str::trim).filter(|value| !value.is_empty())
+        && is_candidate_class(explicit)
+    {
+        return explicit.to_string();
     }
     if let Some(item_kind) = item_kind {
         match item_kind {
@@ -1897,7 +1897,146 @@ pub(super) fn validate_skill_activity_basis(
     Ok(())
 }
 
-#[cfg(test)]
+/// Authorize a skill card before search output, review payloads, or activity writes.
+/// The MCP caller identity comes from the trusted launcher, never from tool arguments.
+pub async fn skill_card_read_allowed(
+    client: &Client,
+    principal_code: &str,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    skill_card_id: Uuid,
+) -> Result<bool> {
+    let row = client
+        .query_one(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM ami.skill_cards sc
+                JOIN ami.projects p ON p.project_id = sc.project_id
+                JOIN ami.namespaces n ON n.namespace_id = sc.namespace_id
+                JOIN ami.agents caller ON caller.code = $1
+                CROSS JOIN LATERAL (
+                    SELECT
+                        COALESCE(NULLIF(btrim(to_jsonb(sc)->>'skill_scope_type'), ''), '') AS skill_scope_type,
+                        COALESCE(NULLIF(btrim(to_jsonb(sc)->>'skill_owner_scope'), ''), '') AS skill_owner_scope,
+                        COALESCE(NULLIF(btrim(to_jsonb(sc)->>'status'), ''), '') AS status,
+                        COALESCE(NULLIF(btrim(to_jsonb(sc)->>'trust_state'), ''), '') AS trust_state,
+                        COALESCE(NULLIF(btrim(to_jsonb(sc)->>'verification_state'), ''), '') AS verification_state,
+                        COALESCE(
+                            NULLIF(btrim((to_jsonb(sc)->'provenance')->>'owner_agent_id'), ''),
+                            NULLIF(btrim((to_jsonb(sc)->'metadata')->>'owner_agent_id'), '')
+                        ) AS owner_agent_id,
+                        COALESCE(
+                            NULLIF(btrim((to_jsonb(sc)->'provenance')->>'owner_agent_code'), ''),
+                            NULLIF(btrim((to_jsonb(sc)->'metadata')->>'owner_agent_code'), '')
+                        ) AS owner_agent_code,
+                        COALESCE(
+                            NULLIF(btrim((to_jsonb(sc)->'provenance')->>'team_id'), ''),
+                            NULLIF(btrim((to_jsonb(sc)->'metadata')->>'team_id'), '')
+                        ) AS team_id,
+                        COALESCE(
+                            NULLIF(btrim((to_jsonb(sc)->'provenance')->>'team_code'), ''),
+                            NULLIF(btrim((to_jsonb(sc)->'metadata')->>'team_code'), '')
+                        ) AS team_code,
+                        COALESCE(
+                            NULLIF(btrim((to_jsonb(sc)->'provenance')->>'sensitivity_class'), ''),
+                            NULLIF(btrim((to_jsonb(sc)->'metadata')->>'sensitivity_class'), ''),
+                            'internal'
+                        ) AS sensitivity_class,
+                        COALESCE(
+                            (to_jsonb(sc)->'provenance')#>>'{stage2_runtime,policy_and_scope_filter,scope_allowed}',
+                            (to_jsonb(sc)->'metadata')#>>'{stage2_runtime,policy_and_scope_filter,scope_allowed}'
+                        ) AS scope_allowed_text
+                ) skill_policy
+                WHERE sc.skill_card_id = $4
+                  AND sc.project_id = $2
+                  AND sc.namespace_id = $3
+                  AND p.status = 'active'
+                  AND n.project_id = p.project_id
+                  AND caller.status = 'active'
+                  AND caller.workspace_id = p.workspace_id
+                  AND skill_policy.status = 'active'
+                  AND skill_policy.trust_state NOT IN ('quarantined', 'disputed')
+                  AND skill_policy.verification_state <> 'quarantined'
+                  AND skill_policy.skill_scope_type <> 'cross_project_linked'
+                  AND skill_policy.scope_allowed_text IS DISTINCT FROM 'false'
+                  AND (
+                      (skill_policy.skill_owner_scope = 'agent_private'
+                       AND (skill_policy.owner_agent_id = caller.agent_id::text
+                            OR skill_policy.owner_agent_code = caller.code))
+                      OR
+                      (skill_policy.skill_scope_type = 'project_private'
+                       AND skill_policy.skill_owner_scope = 'project')
+                      OR
+                      (skill_policy.skill_scope_type = 'project_shared'
+                       AND skill_policy.skill_owner_scope IN ('project', 'shared_candidate')
+                       AND skill_policy.trust_state = 'verified'
+                       AND skill_policy.verification_state = 'verified')
+                      OR
+                      (skill_policy.skill_scope_type = 'team_shared'
+                       AND skill_policy.skill_owner_scope IN ('team', 'shared_candidate')
+                       AND caller.team_id IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1
+                           FROM ami.teams active_team
+                           WHERE active_team.team_id = caller.team_id
+                             AND active_team.workspace_id = caller.workspace_id
+                             AND active_team.status = 'active'
+                       )
+                       AND (
+                           skill_policy.team_id = caller.team_id::text
+                           OR skill_policy.team_code = (
+                               SELECT caller_team.code
+                               FROM ami.teams caller_team
+                               WHERE caller_team.team_id = caller.team_id
+                           )
+                       )
+                       AND (
+                           (skill_policy.owner_agent_id IS NULL AND skill_policy.owner_agent_code IS NULL)
+                           OR EXISTS (
+                               SELECT 1
+                               FROM ami.agents owner_agent
+                               WHERE owner_agent.status = 'active'
+                                 AND owner_agent.team_id = caller.team_id
+                                 AND (skill_policy.owner_agent_id IS NULL
+                                      OR owner_agent.agent_id::text = skill_policy.owner_agent_id)
+                                 AND (skill_policy.owner_agent_code IS NULL
+                                      OR owner_agent.code = skill_policy.owner_agent_code)
+                           )
+                       )
+                       AND (
+                           skill_policy.skill_owner_scope <> 'shared_candidate'
+                           OR (skill_policy.trust_state = 'verified'
+                               AND skill_policy.verification_state = 'verified')
+                       ))
+                  )
+                  AND (
+                      skill_policy.sensitivity_class IN ('public', 'internal')
+                      OR CASE COALESCE(caller.metadata->>'sensitivity_clearance', 'internal')
+                          WHEN 'public' THEN 0
+                          WHEN 'internal' THEN 1
+                          WHEN 'confidential' THEN 2
+                          WHEN 'restricted' THEN 3
+                          WHEN 'secret' THEN 4
+                          ELSE -1
+                      END >= CASE skill_policy.sensitivity_class
+                          WHEN 'public' THEN 0
+                          WHEN 'internal' THEN 1
+                          WHEN 'confidential' THEN 2
+                          WHEN 'restricted' THEN 3
+                          WHEN 'secret' THEN 4
+                          ELSE 99
+                      END
+                  )
+            )
+            "#,
+            &[&principal_code, &project_id, &namespace_id, &skill_card_id],
+        )
+        .await
+        .context("failed to evaluate skill-card read admission")?;
+    Ok(row.get(0))
+}
+
 pub async fn create_skill_card_candidate(
     client: &Client,
     project_code: &str,
@@ -3746,9 +3885,11 @@ pub async fn build_skill_execution_cards(
     let payload = Value::Array(
         selected
             .into_iter()
-            .map(|(card, _)| {
+            .map(|(card, semantic_similarity)| {
                 json!({
                     "skill_card_id": card.skill_card_id,
+                    "semantic_similarity": semantic_similarity,
+                    "ranking_basis": if query_vector.is_some() { "semantic" } else { "trust_utility" },
                     "project": card.project_code,
                     "namespace": card.namespace_code,
                     "skill_id": card.skill_id,
@@ -3898,6 +4039,22 @@ async fn build_skill_history_payload(client: &Client, skill_card_id: Uuid) -> Re
             })
         })
         .collect())
+}
+
+pub async fn build_skill_review_payload_for_scope(
+    client: &Client,
+    skill_card_id: Uuid,
+    project_code: &str,
+    namespace_code: &str,
+) -> Result<Value> {
+    assert_skill_card_scope(
+        client,
+        skill_card_id,
+        Some(project_code),
+        Some(namespace_code),
+    )
+    .await?;
+    build_skill_review_payload(client, skill_card_id).await
 }
 
 pub async fn build_skill_review_payload(client: &Client, skill_card_id: Uuid) -> Result<Value> {
