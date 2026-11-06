@@ -29,6 +29,7 @@ enum MemoryCommand {
     Search(SearchArgs),
     Details(DetailsArgs),
     Save(SaveArgs),
+    Forget(ForgetArgs),
     Mcp(McpArgs),
 }
 
@@ -104,6 +105,20 @@ struct SaveArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+struct ForgetArgs {
+    #[arg(value_name = "MEMORY_CARD_ID")]
+    memory_card_id: String,
+    #[arg(long, num_args = 0..=1, value_name = "PROJECT")]
+    project: Option<Option<String>>,
+    #[arg(long)]
+    repo_root: Option<PathBuf>,
+    #[arg(long, default_value = "continuity")]
+    namespace: String,
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
 struct McpArgs {
     #[arg(trailing_var_arg = true)]
     passthrough: Vec<String>,
@@ -152,6 +167,7 @@ async fn main() -> Result<()> {
         Some(MemoryCommand::Search(args)) => run_search(&paths, &args).await?,
         Some(MemoryCommand::Details(args)) => run_details(&args)?,
         Some(MemoryCommand::Save(args)) => run_save(&paths, &args).await?,
+        Some(MemoryCommand::Forget(args)) => run_forget(&paths, &args).await?,
         Some(MemoryCommand::Mcp(args)) => run_mcp(&paths, &args)?,
         None => print_bridge_help(),
     }
@@ -377,6 +393,24 @@ async fn run_save(paths: &BridgePaths, args: &SaveArgs) -> Result<()> {
     result
 }
 
+async fn run_forget(paths: &BridgePaths, args: &ForgetArgs) -> Result<()> {
+    let resolved = resolve_project(paths, args.project.clone(), args.repo_root.clone()).await?;
+    let mut command = paths.amai_command()?;
+    command
+        .arg("memory")
+        .arg("forget-card")
+        .arg("--project")
+        .arg(&resolved.project_code)
+        .arg("--namespace")
+        .arg(&args.namespace)
+        .arg("--memory-card-id")
+        .arg(&args.memory_card_id);
+    if let Some(reason) = args.reason.as_deref() {
+        command.arg("--reason").arg(reason);
+    }
+    run_inheriting(command).context("Amai memory forget failed")
+}
+
 fn run_mcp(paths: &BridgePaths, args: &McpArgs) -> Result<()> {
     let mut command = paths.amai_command()?;
     command.arg("mcp").arg("serve");
@@ -470,22 +504,16 @@ where
         .collect::<Vec<_>>();
     if let Some((_, code)) = candidates
         .iter()
-        .filter_map(|(code, repo_root)| {
-            working_dir
-                .starts_with(repo_root)
-                .then(|| (repo_root.as_os_str().len(), code.clone()))
-        })
+        .filter(|&(_code, repo_root)| working_dir.starts_with(repo_root))
+        .map(|(code, repo_root)| (repo_root.as_os_str().len(), code.clone()))
         .max_by_key(|(length, _)| *length)
     {
         return Some(code);
     }
     let descendant_matches = candidates
         .iter()
-        .filter_map(|(code, repo_root)| {
-            repo_root
-                .starts_with(working_dir)
-                .then(|| (repo_root.as_os_str().len(), code.clone()))
-        })
+        .filter(|&(_code, repo_root)| repo_root.starts_with(working_dir))
+        .map(|(code, repo_root)| (repo_root.as_os_str().len(), code.clone()))
         .collect::<Vec<_>>();
     if descendant_matches.len() == 1 {
         return descendant_matches.into_iter().next().map(|(_, code)| code);
@@ -946,6 +974,9 @@ fn print_bridge_help() {
     );
     println!("- memory details <номер>");
     println!("- memory save --title ... [--what ... --why ... --impact ...]");
+    println!(
+        "- memory forget <memory-card-id> [--project [code]] [--namespace continuity] [--reason ...]"
+    );
     println!("- memory mcp");
 }
 
@@ -959,7 +990,7 @@ fn now_epoch_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BridgePaths, Cli, append_whole_cycle_observed_args, build_search_hits,
+        BridgePaths, Cli, MemoryCommand, append_whole_cycle_observed_args, build_search_hits,
         decision_trace_summary, excluded_reason_line, included_reason_line, is_amai_root,
         match_project_code_by_repo_roots, render_save_details,
     };
@@ -1140,6 +1171,32 @@ mod tests {
             ("project_b", "/tmp/amai/project-b"),
         ];
         assert!(match_project_code_by_repo_roots(working_dir, candidates).is_none());
+    }
+
+    #[test]
+    fn forget_cli_accepts_card_scope_and_reason() {
+        let cli = Cli::try_parse_from([
+            "memory",
+            "forget",
+            "00000000-0000-4000-8000-000000000001",
+            "--project",
+            "amai",
+            "--namespace",
+            "continuity",
+            "--reason",
+            "obsolete fact",
+        ])
+        .expect("memory forget should accept a scoped card ID and reason");
+        let Cli {
+            command: Some(MemoryCommand::Forget(args)),
+        } = cli
+        else {
+            panic!("expected memory forget command");
+        };
+        assert_eq!(args.memory_card_id, "00000000-0000-4000-8000-000000000001");
+        assert_eq!(args.project, Some(Some("amai".to_string())));
+        assert_eq!(args.namespace, "continuity");
+        assert_eq!(args.reason.as_deref(), Some("obsolete fact"));
     }
 
     #[test]

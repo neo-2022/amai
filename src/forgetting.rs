@@ -6,7 +6,17 @@ use uuid::Uuid;
 
 use crate::cli::ForgettingJobKind;
 
-fn forgetting_protected_predicate_sql(alias: &str) -> String {
+#[path = "episode_summarizer.rs"]
+mod episode_summarizer;
+
+#[path = "memory_item_freshness.rs"]
+mod memory_item_freshness;
+
+pub(crate) fn protected_memory_card_predicate_sql(alias: &str) -> String {
+    format!("{alias}.derivation_kind IN ('raw_capture', 'operator_write', 'verified_write_back')")
+}
+
+pub(crate) fn forgetting_protected_predicate_sql(alias: &str) -> String {
     format!(
         "(
             {alias}.derivation_kind IN ('raw_capture', 'operator_write', 'verified_write_back')
@@ -237,6 +247,8 @@ pub struct ForgettingJobReport {
     pub actions: Vec<ForgettingAction>,
     pub immutable_protected_count: i64,
     pub safety_invariant: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summarization: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -930,7 +942,29 @@ pub async fn cohort_risk(
     project_code: &str,
     namespace_code: &str,
 ) -> Result<LifecycleCohortRiskReport> {
-    refresh_lifecycle_transition_stats(client).await?;
+    cohort_risk_impl(client, project_code, namespace_code, true).await
+}
+
+pub(crate) async fn cohort_risk_without_refresh(
+    client: &Client,
+    project_code: &str,
+    namespace_code: &str,
+) -> Result<LifecycleCohortRiskReport> {
+    cohort_risk_impl(client, project_code, namespace_code, false).await
+}
+
+async fn cohort_risk_impl(
+    client: &Client,
+    project_code: &str,
+    namespace_code: &str,
+    refresh_transition_stats: bool,
+) -> Result<LifecycleCohortRiskReport> {
+    if refresh_transition_stats {
+        refresh_lifecycle_transition_stats(client).await?;
+    }
+    // Cohort risk is calculated from lifecycle_transition_events_v1, not the
+    // lifecycle_transition_stats_v1 materialized view. Callers that already
+    // manage materialized-view freshness must not rebuild it for each scope.
     let rows = client
         .query(
             r#"
@@ -1076,7 +1110,7 @@ pub async fn cohort_risk(
         contract_version: "lifecycle-cohort-risk-v1".to_string(),
         project_code: project_code.to_string(),
         namespace_code: namespace_code.to_string(),
-        refreshed_transition_stats: true,
+        refreshed_transition_stats: refresh_transition_stats,
         model_kind: "cohort-separated-empirical-markov-hazard-v1".to_string(),
         smoothing_alpha: 1.0,
         rows,
@@ -1088,11 +1122,34 @@ pub async fn policy_simulate(
     project_code: &str,
     namespace_code: &str,
 ) -> Result<LifecyclePolicySimulationReport> {
-    let cohort_risk = cohort_risk(client, project_code, namespace_code).await?;
+    policy_simulate_impl(client, project_code, namespace_code, true).await
+}
+
+pub(crate) async fn policy_simulate_without_refresh(
+    client: &Client,
+    project_code: &str,
+    namespace_code: &str,
+) -> Result<LifecyclePolicySimulationReport> {
+    policy_simulate_impl(client, project_code, namespace_code, false).await
+}
+
+async fn policy_simulate_impl(
+    client: &Client,
+    project_code: &str,
+    namespace_code: &str,
+    refresh_transition_stats: bool,
+) -> Result<LifecyclePolicySimulationReport> {
+    let cohort_risk = cohort_risk_impl(
+        client,
+        project_code,
+        namespace_code,
+        refresh_transition_stats,
+    )
+    .await?;
     let rows: Vec<LifecyclePolicySimulationRow> = cohort_risk
         .rows
         .iter()
-        .map(|row| lifecycle_policy_simulation_row(row))
+        .map(lifecycle_policy_simulation_row)
         .collect();
     let measured_validation = lifecycle_policy_simulation_validation(&rows);
     Ok(LifecyclePolicySimulationReport {
@@ -1478,11 +1535,18 @@ pub async fn run_forgetting_job(
     freshness_threshold: f64,
     stale_days: i64,
 ) -> Result<ForgettingJobReport> {
+    let mut summarization = None;
     let actions = match job_kind {
         ForgettingJobKind::DeDuplication | ForgettingJobKind::Compaction => {
             dedup_identical_items(client, project_code, namespace_code).await?
         }
-        ForgettingJobKind::Summarization => Vec::new(),
+        ForgettingJobKind::Summarization => {
+            let report =
+                episode_summarizer::run_episode_summarization(client, project_code, namespace_code)
+                    .await?;
+            summarization = Some(serde_json::to_value(report)?);
+            Vec::new()
+        }
         ForgettingJobKind::Pruning => {
             let mut actions =
                 prune_expired_items(client, project_code, namespace_code, now_epoch_ms).await?;
@@ -1527,7 +1591,20 @@ pub async fn run_forgetting_job(
         actions,
         immutable_protected_count: immutable_count,
         safety_invariant: "raw_capture/operator_write/verified_write_back, durable/legal_hold, and decay_policy=retain_forever items are never pruned, revalidated, compacted, or archived by automated forgetting".to_string(),
+        summarization,
     })
+}
+
+/// Выполняет пакетное суммирование готовых эпизодов во всех подходящих пространствах памяти.
+pub async fn run_episode_summarization_sweep(client: &Client) -> Result<serde_json::Value> {
+    let report = episode_summarizer::run_episode_summarization_for_pending_scopes(client).await?;
+    Ok(serde_json::to_value(report)?)
+}
+
+/// Обновляет freshness score записей и переводит протухшие current-записи в pending_review.
+pub async fn run_memory_item_freshness_decay_sweep(client: &Client) -> Result<serde_json::Value> {
+    let report = memory_item_freshness::run_memory_item_freshness_decay_pass(client).await?;
+    Ok(serde_json::to_value(report)?)
 }
 
 #[cfg(test)]

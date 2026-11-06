@@ -1,0 +1,36 @@
+contract_version = "memory-item-freshness-v1"
+minimum_item_age_hours = 36
+minimum_decay_interval_hours = 6
+minimum_score_delta = 0.002
+minimum_freshness_score = 0.0
+pending_review_threshold = 0.05
+batch_limit = 2000
+eligible_retention_classes = ["standard", "ephemeral"]
+review_retention_classes = ["standard", "ephemeral"]
+eligible_truth_states = ["raw", "proposed", "current", "verified", "conflicted"]
+eligible_lifecycle_states = ["hot", "closed"]
+eligible_visibility_scopes = ["agent_private", "team_shared", "project_shared", "cross_project_linked", "org_global"]
+excluded_item_kinds = ["quarantine"]
+protected_derivation_kinds = ["raw_capture", "operator_write", "verified_write_back"]
+protected_retention_classes = ["durable", "legal_hold"]
+protected_decay_policies = ["retain_forever"]
+
+[[decay_policies]]
+code = "none"
+enabled = false
+half_life_days = 0.0
+
+[[decay_policies]]
+code = "standard"
+enabled = true
+half_life_days = 90.0
+
+[[decay_policies]]
+code = "aggressive"
+enabled = true
+half_life_days = 30.0
+
+[[decay_policies]]
+code = "retain_forever"
+enabled = false
+half_life_days = 0.0

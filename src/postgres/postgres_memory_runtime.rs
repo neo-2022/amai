@@ -572,16 +572,132 @@ pub(super) fn augment_memory_item_metadata_with_stage2_runtime(
             fallback
         }
     };
-    object.insert(
-        "stage2_runtime".to_string(),
-        json!({
-            "candidate_class": candidate.candidate_class,
-            "source_kind": candidate.source_kind,
-            "source_basis_status": candidate.source_basis_status,
-            "hot_path_write_eligible": candidate.hot_path_write_eligible,
-            "background_consolidation_recommended": candidate.background_consolidation_recommended,
-        }),
+    let stage2_runtime = object
+        .entry("stage2_runtime".to_string())
+        .or_insert_with(|| json!({}));
+    if !stage2_runtime.is_object() {
+        let previous_stage2_runtime = stage2_runtime.clone();
+        *stage2_runtime = json!({"source_stage2_runtime": previous_stage2_runtime});
+    }
+    stage2_runtime["candidate_class"] = json!(candidate.candidate_class);
+    stage2_runtime["source_kind"] = json!(candidate.source_kind);
+    stage2_runtime["source_basis_status"] = json!(candidate.source_basis_status);
+    stage2_runtime["hot_path_write_eligible"] = json!(candidate.hot_path_write_eligible);
+    stage2_runtime["background_consolidation_recommended"] =
+        json!(candidate.background_consolidation_recommended);
+    Value::Object(object)
+}
+
+pub(super) fn augment_memory_item_metadata_with_policy_scope_filter(
+    metadata: &Value,
+    scope_filter: &MemoryItemPolicyScopeFilter,
+    verification_check: &MemoryItemVerificationConflictCheck,
+) -> Value {
+    let mut object = match metadata {
+        Value::Object(map) => map.clone(),
+        _ => {
+            let mut fallback = serde_json::Map::new();
+            fallback.insert("user_metadata".to_string(), metadata.clone());
+            fallback
+        }
+    };
+    let stage2_runtime = object
+        .entry("stage2_runtime".to_string())
+        .or_insert_with(|| json!({}));
+    if !stage2_runtime.is_object() {
+        let previous_stage2_runtime = stage2_runtime.clone();
+        *stage2_runtime = json!({"source_stage2_runtime": previous_stage2_runtime});
+    }
+    let mut policy = stage2_runtime
+        .get("policy_and_scope_filter")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    policy.insert(
+        "visibility_scope".to_string(),
+        json!(scope_filter.visibility_scope),
     );
+    policy.insert(
+        "sensitivity_class".to_string(),
+        json!(scope_filter.sensitivity_class),
+    );
+    policy.insert(
+        "workspace_code".to_string(),
+        json!(scope_filter.workspace_code),
+    );
+    policy.insert("project_code".to_string(), json!(scope_filter.project_code));
+    policy.insert(
+        "namespace_code".to_string(),
+        json!(scope_filter.namespace_code),
+    );
+    policy.insert(
+        "owner_agent_required".to_string(),
+        json!(scope_filter.owner_agent_required),
+    );
+    policy.insert(
+        "owner_agent_present".to_string(),
+        json!(scope_filter.owner_agent_present),
+    );
+    policy.insert(
+        "private_contour_violation".to_string(),
+        json!(scope_filter.private_contour_violation),
+    );
+    policy.insert(
+        "quarantine_contour_violation".to_string(),
+        json!(scope_filter.quarantine_contour_violation),
+    );
+    policy.insert(
+        "cross_project_basis_present".to_string(),
+        json!(scope_filter.cross_project_basis_present),
+    );
+    policy.insert(
+        "source_project_bound".to_string(),
+        json!(scope_filter.source_project_bound),
+    );
+    policy.insert(
+        "import_packet_present".to_string(),
+        json!(scope_filter.import_packet_present),
+    );
+    policy.insert(
+        "import_packet_found".to_string(),
+        json!(scope_filter.import_packet_found),
+    );
+    policy.insert(
+        "import_packet_source_matches".to_string(),
+        json!(scope_filter.import_packet_source_matches),
+    );
+    policy.insert(
+        "import_packet_target_matches".to_string(),
+        json!(scope_filter.import_packet_target_matches),
+    );
+    policy.insert(
+        "import_packet_status".to_string(),
+        json!(scope_filter.import_packet_status),
+    );
+    policy.insert(
+        "controlled_transfer_required".to_string(),
+        json!(scope_filter.controlled_transfer_required),
+    );
+    policy.insert(
+        "controlled_transfer_valid".to_string(),
+        json!(scope_filter.controlled_transfer_valid),
+    );
+    policy.insert(
+        "scope_allowed".to_string(),
+        json!(scope_filter.scope_allowed),
+    );
+    stage2_runtime["policy_and_scope_filter"] = Value::Object(policy);
+    stage2_runtime["verification_conflict_check"] = json!({
+        "evidence_present": verification_check.evidence_present,
+        "current_truth_conflict": verification_check.current_truth_conflict,
+        "poisoned_detected": verification_check.poisoned_detected,
+        "private_contour_violation": verification_check.private_contour_violation,
+        "truth_state": verification_check.truth_state,
+        "trust_state": verification_check.trust_state,
+        "verification_state": verification_check.verification_state,
+        "superseded_by_memory_item_id": verification_check.superseded_by_memory_item_id,
+        "write_allowed": verification_check.write_allowed,
+    });
     Value::Object(object)
 }
 
@@ -1232,6 +1348,54 @@ pub async fn supersede_memory_card(
     Ok(())
 }
 
+/// Учёт использования: карточка, попавшая в выдачу, усиливается (strength → 1 по насыщению)
+/// и получает +1 к access_count. Ошибка не должна ломать retrieval — вызывающий код её игнорирует.
+pub async fn touch_memory_cards_access(client: &Client, memory_card_ids: &[Uuid]) -> Result<u64> {
+    if memory_card_ids.is_empty() {
+        return Ok(0);
+    }
+    let touched = client
+        .execute(
+            r#"
+            UPDATE ami.memory_cards
+            SET access_count = access_count + 1,
+                last_accessed_at = now(),
+                strength = LEAST(1.0, strength + (1.0 - strength) * 0.25),
+                strength_updated_at = now()
+            WHERE memory_card_id = ANY($1)
+            "#,
+            &[&memory_card_ids],
+        )
+        .await
+        .context("failed to touch memory card access")?;
+    Ok(touched)
+}
+
+/// Пакетный учёт использования сырых записей (memory_items), попавших в выдачу.
+pub async fn touch_memory_items_access(client: &Client, memory_item_ids: &[Uuid]) -> Result<u64> {
+    if memory_item_ids.is_empty() {
+        return Ok(0);
+    }
+    client
+        .execute(
+            r#"
+            UPDATE ami.memory_items
+            SET access_count = access_count + 1,
+                last_accessed_at = now()
+            WHERE memory_item_id = ANY($1)
+            "#,
+            &[&memory_item_ids],
+        )
+        .await
+        .context("failed to touch memory item access")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryCardTransitionCause<'a> {
+    pub reason: &'a str,
+    pub source: &'a str,
+}
+
 pub async fn update_memory_card_truth_state(
     client: &Client,
     memory_card_id: Uuid,
@@ -1239,6 +1403,52 @@ pub async fn update_memory_card_truth_state(
     verification_state: Option<&str>,
     status: Option<&str>,
     last_verified_at_epoch_ms: Option<i64>,
+) -> Result<()> {
+    update_memory_card_truth_state_with_transition(
+        client,
+        memory_card_id,
+        truth_state,
+        verification_state,
+        status,
+        last_verified_at_epoch_ms,
+        MemoryCardTransitionCause {
+            reason: "state_update",
+            source: "memory_card_update",
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub async fn update_memory_card_truth_state_with_reason(
+    client: &Client,
+    memory_card_id: Uuid,
+    truth_state: Option<&str>,
+    verification_state: Option<&str>,
+    status: Option<&str>,
+    last_verified_at_epoch_ms: Option<i64>,
+    cause: MemoryCardTransitionCause<'_>,
+) -> Result<()> {
+    update_memory_card_truth_state_with_transition(
+        client,
+        memory_card_id,
+        truth_state,
+        verification_state,
+        status,
+        last_verified_at_epoch_ms,
+        cause,
+    )
+    .await
+}
+
+async fn update_memory_card_truth_state_with_transition(
+    client: &Client,
+    memory_card_id: Uuid,
+    truth_state: Option<&str>,
+    verification_state: Option<&str>,
+    status: Option<&str>,
+    last_verified_at_epoch_ms: Option<i64>,
+    cause: MemoryCardTransitionCause<'_>,
 ) -> Result<()> {
     let state = fetch_memory_card_state(client, memory_card_id).await?;
     validate_memory_card_runtime_states(
@@ -1305,8 +1515,8 @@ pub async fn update_memory_card_truth_state(
             Some(effective_verification_state),
             Some(&state.status),
             Some(effective_status),
-            Some("state_update"),
-            Some("memory_card_update"),
+            Some(cause.reason),
+            Some(cause.source),
             Some(now_epoch_ms),
             terminal_truth_window_close_epoch_ms.or(Some(now_epoch_ms)),
         )
@@ -1316,7 +1526,7 @@ pub async fn update_memory_card_truth_state(
 }
 
 pub async fn create_memory_item(
-    client: &Client,
+    client: &mut Client,
     project_code: &str,
     namespace_code: &str,
     record: &MemoryItemInsert<'_>,
@@ -1396,9 +1606,119 @@ pub async fn create_memory_item(
     } else {
         project.visibility_scope.clone()
     };
-    let stored_metadata =
+    if let Some(source_policy) = record.metadata.get("auto_extract_source_policy") {
+        let source_scope = source_policy
+            .get("visibility_scope")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("auto-extract source policy is missing visibility_scope"))?;
+        if record.import_packet_id.is_none() && source_scope != project.visibility_scope {
+            anyhow::bail!(
+                "auto-extract refused visibility-scope change from {source_scope} to {} without a controlled import packet",
+                project.visibility_scope
+            );
+        }
+        let source_sensitivity = source_policy
+            .get("sensitivity_class")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("auto-extract source policy is missing sensitivity_class"))?;
+        if record.sensitivity_class != Some(source_sensitivity) {
+            anyhow::bail!("auto-extract refused sensitivity-class change from source policy");
+        }
+        let source_owner_code = source_policy
+            .get("owner_agent_code")
+            .and_then(Value::as_str);
+        if source_owner_code != record.owner_agent_code {
+            anyhow::bail!("auto-extract refused owner-agent change from source policy");
+        }
+        let source_project_code = source_policy
+            .get("source_project_code")
+            .and_then(Value::as_str);
+        if source_project_code != record.source_project_code {
+            anyhow::bail!("auto-extract refused source-project change from source policy");
+        }
+        let source_import_packet_id = source_policy
+            .get("import_packet_id")
+            .and_then(Value::as_str)
+            .map(Uuid::parse_str)
+            .transpose()
+            .context("auto-extract source policy contains invalid import_packet_id")?;
+        if source_import_packet_id != record.import_packet_id {
+            anyhow::bail!("auto-extract refused import-packet change from source policy");
+        }
+        let source_owner_id = source_policy
+            .get("owner_agent_id")
+            .and_then(Value::as_str)
+            .map(Uuid::parse_str)
+            .transpose()
+            .context("auto-extract source policy contains invalid owner_agent_id")?;
+        if source_owner_id != owner_agent_id {
+            anyhow::bail!("auto-extract refused owner-agent ID change from source policy");
+        }
+        let source_identity_key = source_policy.get("identity_key").and_then(Value::as_str);
+        if source_identity_key != record.identity_key {
+            anyhow::bail!("auto-extract refused identity-key change from source policy");
+        }
+        for (field, source_value, record_value) in [
+            (
+                "truth_state",
+                source_policy.get("truth_state").and_then(Value::as_str),
+                record.truth_state,
+            ),
+            (
+                "trust_state",
+                source_policy.get("trust_state").and_then(Value::as_str),
+                record.trust_state,
+            ),
+            (
+                "verification_state",
+                source_policy
+                    .get("verification_state")
+                    .and_then(Value::as_str),
+                record.verification_state,
+            ),
+            (
+                "lifecycle_state",
+                source_policy.get("lifecycle_state").and_then(Value::as_str),
+                record.lifecycle_state,
+            ),
+        ] {
+            if source_value != record_value {
+                anyhow::bail!("auto-extract refused {field} change from source policy");
+            }
+        }
+        let source_artifact_refs: Vec<String> = serde_json::from_value(
+            source_policy
+                .get("artifact_refs")
+                .cloned()
+                .ok_or_else(|| anyhow!("auto-extract source policy is missing artifact_refs"))?,
+        )
+        .context("auto-extract source policy contains malformed artifact_refs")?;
+        if source_artifact_refs.as_slice() != record.artifact_refs {
+            anyhow::bail!("auto-extract refused artifact-ref change from source policy");
+        }
+        let source_message_refs: Vec<String> = serde_json::from_value(
+            source_policy
+                .get("message_refs")
+                .cloned()
+                .ok_or_else(|| anyhow!("auto-extract source policy is missing message_refs"))?,
+        )
+        .context("auto-extract source policy contains malformed message_refs")?;
+        if source_message_refs.as_slice() != record.message_refs {
+            anyhow::bail!("auto-extract refused message-ref change from source policy");
+        }
+    }
+    let candidate_metadata =
         augment_memory_item_metadata_with_stage2_runtime(record.metadata, &candidate);
-    client
+    let stored_metadata = augment_memory_item_metadata_with_policy_scope_filter(
+        &candidate_metadata,
+        &scope_filter,
+        &verification_check,
+    );
+    let transaction = client
+        .transaction()
+        .await
+        .context("failed to begin atomic memory-item write transaction")?;
+    transaction
         .execute(
             r#"
             INSERT INTO ami.memory_raw_events(
@@ -1482,7 +1802,7 @@ pub async fn create_memory_item(
                 raw_memory_event_id
             )
         })?;
-    let row = client
+    let row = transaction
         .query_one(
             r#"
             INSERT INTO ami.memory_items(
@@ -1673,7 +1993,7 @@ pub async fn create_memory_item(
         "write_pipeline": write_pipeline,
     });
     if let Some(source_kind) = candidate.source_kind.as_deref() {
-        client
+        transaction
             .execute(
                 r#"
                 INSERT INTO ami.memory_provenance(
@@ -1726,7 +2046,7 @@ pub async fn create_memory_item(
                 )
             })?;
     }
-    client
+    transaction
         .execute(
             r#"
             INSERT INTO ami.memory_provenance(
@@ -1781,7 +2101,7 @@ pub async fn create_memory_item(
                 memory_item.memory_item_id
             )
         })?;
-    client
+    transaction
         .execute(
             r#"
             INSERT INTO ami.memory_provenance(
@@ -1844,7 +2164,7 @@ pub async fn create_memory_item(
         ),
     ];
     for (subject, delivery_kind) in outbox_subjects {
-        client
+        transaction
             .execute(
                 r#"
                 INSERT INTO ami.memory_write_outbox(
@@ -1891,6 +2211,10 @@ pub async fn create_memory_item(
                 )
             })?;
     }
+    transaction
+        .commit()
+        .await
+        .context("failed to commit atomic memory-item write transaction")?;
     Ok(memory_item)
 }
 
@@ -2592,6 +2916,20 @@ pub async fn task_graph_restore_projection_counts(
                     FROM ami.task_events te
                     WHERE te.project_id = $1
                       AND te.namespace_id = $2
+                ),
+                'sql_edges_total', (
+                    SELECT count(*)::bigint
+                    FROM ami.task_node_edges edge
+                    WHERE edge.project_id = $1
+                      AND edge.namespace_id = $2
+                      AND edge.edge_state IN ('active', 'proposed')
+                      AND edge.trust_state <> 'quarantined'
+                ),
+                'all_sql_edges_total', (
+                    SELECT count(*)::bigint
+                    FROM ami.task_node_edges edge
+                    WHERE edge.project_id = $1
+                      AND edge.namespace_id = $2
                 )
             )
             FROM ami.task_nodes
@@ -3374,13 +3712,29 @@ pub async fn list_memory_relation_edges_for_cards(
     memory_card_ids: &[Uuid],
     at_epoch_ms: Option<i64>,
     limit: i64,
+    principal_code: &str,
 ) -> Result<Vec<MemoryRelationEdgeRecord>> {
     if memory_card_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let rows = client
-        .query(
-            r#"
+    let sql = r#"
+WITH request AS (
+    SELECT
+        $1::uuid AS project_id,
+        $2::uuid AS namespace_id,
+        $4::bigint AS at_epoch_ms,
+        $6::text AS principal_code
+),
+authorized_cards AS (
+    SELECT mc.memory_card_id
+    FROM ami.memory_cards mc
+    JOIN ami.projects p ON p.project_id = mc.project_id
+    JOIN ami.namespaces n ON n.namespace_id = mc.namespace_id
+    CROSS JOIN request
+    MEMORY_CARD_POLICY_LATERAL_SQL
+    WHERE MEMORY_CARD_READ_ADMISSION_PREDICATE
+)
+
             SELECT
                 mre.memory_relation_edge_id,
                 p.code,
@@ -3402,6 +3756,8 @@ pub async fn list_memory_relation_edges_for_cards(
                 mre.valid_to_epoch_ms,
                 to_char(mre.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
             FROM ami.memory_relation_edges mre
+JOIN authorized_cards authorized_source ON authorized_source.memory_card_id = mre.source_memory_card_id
+JOIN authorized_cards authorized_target ON authorized_target.memory_card_id = mre.target_memory_card_id
             JOIN ami.projects p ON p.project_id = mre.project_id
             JOIN ami.namespaces n ON n.namespace_id = mre.namespace_id
             WHERE mre.project_id = $1
@@ -3419,13 +3775,26 @@ pub async fn list_memory_relation_edges_for_cards(
               )
             ORDER BY mre.created_at DESC
             LIMIT $5
-            "#,
+            "#;
+    let sql = sql
+        .replace(
+            "MEMORY_CARD_POLICY_LATERAL_SQL",
+            MEMORY_CARD_POLICY_LATERAL_SQL,
+        )
+        .replace(
+            "MEMORY_CARD_READ_ADMISSION_PREDICATE",
+            MEMORY_CARD_READ_ADMISSION_PREDICATE,
+        );
+    let rows = client
+        .query(
+            &sql,
             &[
                 &project_id,
                 &namespace_id,
                 &memory_card_ids,
                 &at_epoch_ms,
                 &limit,
+                &principal_code,
             ],
         )
         .await?;
@@ -3528,15 +3897,15 @@ pub async fn apply_memory_card_update(
                 last_verified_at_epoch_ms,
             )
             .await?;
-            let _ = create_memory_relation_edge(
+            let _ = create_memory_relation_edge(CreateMemoryRelationEdgeInput {
                 client,
                 project_code,
                 namespace_code,
-                new_card.memory_card_id,
-                old_card_id,
-                "supersedes",
-                Some("active"),
-                &json!({
+                source_memory_card_id: new_card.memory_card_id,
+                target_memory_card_id: old_card_id,
+                relation_type: "supersedes",
+                relation_state: Some("active"),
+                evidence: &json!({
                     "reason": "knowledge_update",
                     "supersession_reason": supersession_reason,
                     "fact_subject": fact_subject,
@@ -3544,11 +3913,11 @@ pub async fn apply_memory_card_update(
                     "new_fact_object": fact_object,
                     "old_fact_object": old_fact_object,
                 }),
-                Some("memory_card_update"),
-                None,
-                Some(&json!([format!("memory-card:{}", new_card.memory_card_id)])),
-                None,
-                Some(&json!({
+                source_kind: Some("memory_card_update"),
+                source_event_ids: None,
+                artifact_refs: Some(&json!([format!("memory-card:{}", new_card.memory_card_id)])),
+                message_refs: None,
+                evidence_span: Some(&json!({
                     "reason": "knowledge_update",
                     "supersession_reason": supersession_reason,
                     "new_memory_card_id": new_card.memory_card_id,
@@ -3558,12 +3927,12 @@ pub async fn apply_memory_card_update(
                     "new_fact_object": fact_object,
                     "old_fact_object": old_fact_object,
                 })),
-                Some("merge"),
-                Some("memory-relation-edge-envelope-v1"),
-                observed_at_epoch_ms.or(recorded_at_epoch_ms),
-                observed_at_epoch_ms.or(recorded_at_epoch_ms),
-                None,
-            )
+                derivation_kind: Some("merge"),
+                schema_version: Some("memory-relation-edge-envelope-v1"),
+                recorded_at_epoch_ms: observed_at_epoch_ms.or(recorded_at_epoch_ms),
+                valid_from_epoch_ms: observed_at_epoch_ms.or(recorded_at_epoch_ms),
+                valid_to_epoch_ms: None,
+            })
             .await?;
         }
     }

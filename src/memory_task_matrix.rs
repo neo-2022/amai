@@ -469,18 +469,19 @@ async fn run_core_read_task(
     temp_root: &Path,
 ) -> Result<Value> {
     ensure_namespace(db, cfg, project, display_name, &task.namespace, temp_root).await?;
-    run_core_handoff_fast(
+    run_core_handoff_fast(CoreHandoffFastArgs {
         db,
         project,
-        &task.namespace,
-        task.headline.as_deref().unwrap_or("Core memory read"),
-        task.next_step
+        namespace: &task.namespace,
+        headline: task.headline.as_deref().unwrap_or("Core memory read"),
+        next_step: task
+            .next_step
             .as_deref()
             .unwrap_or("Answer from core memory without archival lookup."),
-        &task.details_lines,
-        task.agent_scope.as_deref(),
+        details_lines: &task.details_lines,
+        agent_scope: task.agent_scope.as_deref(),
         temp_root,
-    )
+    })
     .await?;
     let restore =
         run_restore_json(db, project, &task.namespace, task.agent_scope.as_deref()).await?;
@@ -509,18 +510,19 @@ async fn run_core_write_task(
     temp_root: &Path,
 ) -> Result<Value> {
     ensure_namespace(db, cfg, project, display_name, &task.namespace, temp_root).await?;
-    run_core_handoff_fast(
+    run_core_handoff_fast(CoreHandoffFastArgs {
         db,
         project,
-        &task.namespace,
-        task.headline.as_deref().unwrap_or("Core memory write"),
-        task.next_step
+        namespace: &task.namespace,
+        headline: task.headline.as_deref().unwrap_or("Core memory write"),
+        next_step: task
+            .next_step
             .as_deref()
             .unwrap_or("Persist the new fact into core memory."),
-        &task.details_lines,
-        task.agent_scope.as_deref(),
+        details_lines: &task.details_lines,
+        agent_scope: task.agent_scope.as_deref(),
         temp_root,
-    )
+    })
     .await?;
     let restore =
         run_restore_json(db, project, &task.namespace, task.agent_scope.as_deref()).await?;
@@ -548,35 +550,39 @@ async fn run_core_update_task(
     temp_root: &Path,
 ) -> Result<Value> {
     ensure_namespace(db, cfg, project, display_name, &task.namespace, temp_root).await?;
-    run_core_handoff_fast(
+    run_core_handoff_fast(CoreHandoffFastArgs {
         db,
         project,
-        &task.namespace,
-        task.headline
+        namespace: &task.namespace,
+        headline: task
+            .headline
             .as_deref()
             .unwrap_or("Core memory update before"),
-        task.next_step
+        next_step: task
+            .next_step
             .as_deref()
             .unwrap_or("This is the stale core-memory version."),
-        &task.details_lines,
-        task.agent_scope.as_deref(),
+        details_lines: &task.details_lines,
+        agent_scope: task.agent_scope.as_deref(),
         temp_root,
-    )
+    })
     .await?;
-    run_core_handoff_fast(
+    run_core_handoff_fast(CoreHandoffFastArgs {
         db,
         project,
-        &task.namespace,
-        task.updated_headline
+        namespace: &task.namespace,
+        headline: task
+            .updated_headline
             .as_deref()
             .unwrap_or("Core memory update after"),
-        task.updated_next_step
+        next_step: task
+            .updated_next_step
             .as_deref()
             .unwrap_or("This is the current core-memory version."),
-        &task.updated_details_lines,
-        task.agent_scope.as_deref(),
+        details_lines: &task.updated_details_lines,
+        agent_scope: task.agent_scope.as_deref(),
         temp_root,
-    )
+    })
     .await?;
     let restore =
         run_restore_json(db, project, &task.namespace, task.agent_scope.as_deref()).await?;
@@ -617,18 +623,19 @@ async fn run_core_scope_isolation_task(
         .isolated_agent_scope
         .as_deref()
         .ok_or_else(|| anyhow!("core scope isolation task requires isolated_agent_scope"))?;
-    run_core_handoff_fast(
+    run_core_handoff_fast(CoreHandoffFastArgs {
         db,
         project,
-        &task.namespace,
-        task.headline.as_deref().unwrap_or("Core scope isolation"),
-        task.next_step
+        namespace: &task.namespace,
+        headline: task.headline.as_deref().unwrap_or("Core scope isolation"),
+        next_step: task
+            .next_step
             .as_deref()
             .unwrap_or("Owner scope should recover this fact."),
-        &task.details_lines,
-        Some(owner_scope),
+        details_lines: &task.details_lines,
+        agent_scope: Some(owner_scope),
         temp_root,
-    )
+    })
     .await?;
     let owner_restore = run_restore_json(db, project, &task.namespace, Some(owner_scope)).await?;
     let owner_ok = value_contains(
@@ -910,16 +917,28 @@ fn ensure_project_repo_root(temp_root: &Path, project: &str) -> Result<PathBuf> 
     Ok(repo_root)
 }
 
-async fn run_core_handoff_fast(
-    db: &mut tokio_postgres::Client,
-    project: &str,
-    namespace: &str,
-    headline: &str,
-    next_step: &str,
-    details_lines: &[String],
-    agent_scope: Option<&str>,
-    temp_root: &Path,
-) -> Result<()> {
+struct CoreHandoffFastArgs<'a> {
+    db: &'a mut tokio_postgres::Client,
+    project: &'a str,
+    namespace: &'a str,
+    headline: &'a str,
+    next_step: &'a str,
+    details_lines: &'a [String],
+    agent_scope: Option<&'a str>,
+    temp_root: &'a Path,
+}
+
+async fn run_core_handoff_fast(args: CoreHandoffFastArgs<'_>) -> Result<()> {
+    let CoreHandoffFastArgs {
+        db,
+        project,
+        namespace,
+        headline,
+        next_step,
+        details_lines,
+        agent_scope,
+        temp_root,
+    } = args;
     let details = render_lines(details_lines);
     let project_record = postgres::get_project_by_code(db, project).await?;
     let namespace_record =

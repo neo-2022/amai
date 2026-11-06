@@ -105,6 +105,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ObserveCommand,
     },
+    #[command(hide = true)]
+    Maintenance {
+        #[command(subcommand)]
+        command: MaintenanceCommand,
+    },
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
@@ -220,7 +225,7 @@ pub enum SharedAssetCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum SkillCommand {
-    CreateCandidate(SkillCreateCandidateArgs),
+    CreateCandidate(Box<SkillCreateCandidateArgs>),
     AddEvidence(SkillAddEvidenceArgs),
     GetEvidence(SkillGetEvidenceArgs),
     RecordTriggerMatch(SkillRecordTriggerMatchArgs),
@@ -257,7 +262,7 @@ pub enum TransferPolicyCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ImportPacketCommand {
-    Create(ImportPacketCreateArgs),
+    Create(Box<ImportPacketCreateArgs>),
     Get(ImportPacketGetArgs),
     Update(ImportPacketUpdateArgs),
     List(ImportPacketListArgs),
@@ -266,7 +271,7 @@ pub enum ImportPacketCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MemoryCommand {
-    CreateItem(MemoryItemCreateArgs),
+    CreateItem(Box<MemoryItemCreateArgs>),
     GetItem(MemoryItemGetArgs),
     UpdateItem(MemoryItemUpdateArgs),
     CreateProvenance(MemoryProvenanceCreateArgs),
@@ -280,10 +285,15 @@ pub enum MemoryCommand {
     GetTaskNode(TaskNodeGetArgs),
     CreateTaskEvent(TaskEventCreateArgs),
     GetTaskEvent(TaskEventGetArgs),
+    CreateTaskNodeEdge(TaskNodeEdgeCreateArgs),
+    TransitionTaskNodeEdge(TaskNodeEdgeTransitionArgs),
+    TraverseTaskNodeDependencies(TaskNodeDependencyTraversalArgs),
+    GetTaskNodeEdge(TaskNodeEdgeGetArgs),
     CreateCard(MemoryCardCreateArgs),
     GetCard(MemoryCardGetArgs),
     ListCards(MemoryCardListArgs),
     SupersedeCard(MemoryCardSupersedeArgs),
+    ForgetCard(MemoryCardForgetArgs),
     UpdateCardTruthState(MemoryCardUpdateTruthStateArgs),
     ApplyCardUpdate(MemoryCardApplyUpdateArgs),
     CreateEdge(MemoryEdgeCreateArgs),
@@ -306,6 +316,10 @@ pub enum MemoryCommand {
     CreateRetrievalTrace(RetrievalTraceCreateArgs),
     GetRetrievalTrace(RetrievalTraceGetArgs),
     Consolidate(ConsolidateArgs),
+    /// Консолидация смысловых карточек: затухание, слияние дублей, архив слабого.
+    ConsolidateCards,
+    /// Архивировать старые «исторические» узлы графа задач (dry-run без --apply).
+    ArchiveStaleTasks(ArchiveStaleTasksArgs),
     RunJob(ForgettingJobRunArgs),
     Prune(PruneArgs),
     ArchiveCold(ArchiveColdArgs),
@@ -624,6 +638,110 @@ pub struct TaskEventGetArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct TaskNodeEdgeCreateArgs {
+    #[arg(long)]
+    pub project: String,
+    #[arg(long, default_value = "continuity")]
+    pub namespace: String,
+    #[arg(long = "source-task-node-id")]
+    pub source_task_node_id: String,
+    #[arg(long = "target-task-node-id")]
+    pub target_task_node_id: String,
+    #[arg(long = "edge-kind")]
+    pub edge_kind: String,
+    #[arg(long = "edge-state")]
+    pub edge_state: Option<String>,
+    #[arg(long = "trust-state")]
+    pub trust_state: Option<String>,
+    #[arg(long = "validity-basis")]
+    pub validity_basis: Option<String>,
+    #[arg(long)]
+    pub score: Option<f64>,
+    #[arg(long = "evidence-json", default_value = "{}")]
+    pub evidence_json: String,
+    #[arg(long = "source-kind")]
+    pub source_kind: Option<String>,
+    #[arg(long = "source-event-ids-json", default_value = "[]")]
+    pub source_event_ids_json: String,
+    #[arg(long = "artifact-refs-json", default_value = "[]")]
+    pub artifact_refs_json: String,
+    #[arg(long = "message-refs-json", default_value = "[]")]
+    pub message_refs_json: String,
+    #[arg(long = "evidence-span-json", default_value = "{}")]
+    pub evidence_span_json: String,
+    #[arg(long = "derivation-kind", default_value = "operator_write")]
+    pub derivation_kind: String,
+    #[arg(long = "schema-version", default_value = "task-node-edge-envelope-v1")]
+    pub schema_version: String,
+    #[arg(long = "recorded-at-epoch-ms")]
+    pub recorded_at_epoch_ms: Option<i64>,
+    #[arg(long = "valid-from-epoch-ms")]
+    pub valid_from_epoch_ms: Option<i64>,
+    #[arg(long = "valid-to-epoch-ms")]
+    pub valid_to_epoch_ms: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskNodeEdgeTransitionArgs {
+    #[arg(long)]
+    pub project: String,
+    #[arg(long, default_value = "continuity")]
+    pub namespace: String,
+    #[arg(long = "task-node-edge-id")]
+    pub task_node_edge_id: String,
+    #[arg(long = "expected-edge-state")]
+    pub expected_edge_state: String,
+    #[arg(long = "next-edge-state")]
+    pub next_edge_state: String,
+    #[arg(long = "expected-trust-state")]
+    pub expected_trust_state: String,
+    #[arg(long = "next-trust-state")]
+    pub next_trust_state: String,
+    #[arg(long = "source-event-id")]
+    pub source_event_id: String,
+    #[arg(long = "source-kind")]
+    pub source_kind: String,
+    #[arg(long = "evidence-json", default_value = "{}")]
+    pub evidence_json: String,
+    #[arg(long = "source-event-ids-json", default_value = "[]")]
+    pub source_event_ids_json: String,
+    #[arg(long = "artifact-refs-json", default_value = "[]")]
+    pub artifact_refs_json: String,
+    #[arg(long = "message-refs-json", default_value = "[]")]
+    pub message_refs_json: String,
+    #[arg(long = "evidence-span-json", default_value = "{}")]
+    pub evidence_span_json: String,
+    #[arg(long = "derivation-kind", default_value = "operator_write")]
+    pub derivation_kind: String,
+    #[arg(long = "schema-version", default_value = "task-node-edge-event-v1")]
+    pub schema_version: String,
+    #[arg(long = "recorded-at-epoch-ms")]
+    pub recorded_at_epoch_ms: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskNodeDependencyTraversalArgs {
+    #[arg(long)]
+    pub project: String,
+    #[arg(long, default_value = "continuity")]
+    pub namespace: String,
+    #[arg(long = "start-task-node-id", required = true, value_delimiter = ',')]
+    pub start_task_node_ids: Vec<String>,
+    #[arg(long, default_value_t = 4)]
+    pub max_depth: usize,
+    #[arg(long, default_value_t = 64)]
+    pub max_nodes: usize,
+    #[arg(long, default_value_t = 128)]
+    pub max_edges: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskNodeEdgeGetArgs {
+    #[arg(long = "task-node-edge-id")]
+    pub task_node_edge_id: String,
+}
+
+#[derive(Debug, Args)]
 pub struct MemoryCardCreateArgs {
     #[arg(long)]
     pub project: String,
@@ -693,6 +811,18 @@ pub struct MemoryCardSupersedeArgs {
     pub valid_to_epoch_ms: Option<i64>,
     #[arg(long = "last-verified-at-epoch-ms")]
     pub last_verified_at_epoch_ms: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCardForgetArgs {
+    #[arg(long)]
+    pub project: String,
+    #[arg(long, default_value = "continuity")]
+    pub namespace: String,
+    #[arg(long = "memory-card-id")]
+    pub memory_card_id: String,
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -778,6 +908,11 @@ pub enum VerifyCommand {
     Hostile(VerifyHostileArgs),
     Mcp(Box<VerifyMcpArgs>),
     WorkflowTrace(Box<VerifyWorkflowTraceArgs>),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MaintenanceCommand {
+    Serve,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2506,6 +2641,15 @@ pub struct RetrievalTraceGetArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ArchiveStaleTasksArgs {
+    /// Реально применить; без флага только подсчёт кандидатов.
+    #[arg(long)]
+    pub apply: bool,
+    #[arg(long, default_value_t = 500)]
+    pub limit: i64,
+}
+
+#[derive(Debug, Args)]
 pub struct ConsolidateArgs {
     #[arg(long)]
     pub project: String,
@@ -2719,6 +2863,8 @@ pub struct IndexProjectArgs {
         help = "Preserve existing namespace documents; delete only paths absent from the current index set"
     )]
     pub preserve_namespace_documents: bool,
+    #[arg(skip)]
+    pub incremental: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -3239,6 +3385,8 @@ pub struct McpConfigArgs {
     #[arg(long)]
     pub cwd: Option<PathBuf>,
     #[arg(long)]
+    pub project_root: Option<PathBuf>,
+    #[arg(long)]
     pub output: Option<PathBuf>,
 }
 
@@ -3266,6 +3414,9 @@ pub struct BootstrapOnboardingArgs {
     pub skip_release_build: bool,
     #[arg(long, default_value_t = false)]
     pub skip_stack: bool,
+    /// Install only client artifacts; skip host stack, autostart and memory-bridge setup.
+    #[arg(long, default_value_t = false)]
+    pub client_only: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -3286,6 +3437,10 @@ pub struct BootstrapDisconnectArgs {
     pub output: Option<PathBuf>,
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+    #[arg(long)]
+    pub workspace_root: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    pub client_wide: bool,
     #[arg(long, default_value_t = true)]
     pub purge_empty_file: bool,
 }
@@ -3340,6 +3495,34 @@ mod tests {
             panic!("expected memory create-card command");
         };
         assert_eq!(args.derivation_kind.as_deref(), Some("operator_write"));
+    }
+
+    #[test]
+    fn memory_forget_card_cli_requires_project_and_card_id() {
+        let cli = Cli::try_parse_from([
+            "amai",
+            "memory",
+            "forget-card",
+            "--project",
+            "amai",
+            "--namespace",
+            "continuity",
+            "--memory-card-id",
+            "00000000-0000-4000-8000-000000000001",
+            "--reason",
+            "obsolete fact",
+        ])
+        .expect("memory forget-card should parse the scoped retraction contract");
+        let Command::Memory { command } = cli.command else {
+            panic!("expected memory command");
+        };
+        let MemoryCommand::ForgetCard(args) = command else {
+            panic!("expected memory forget-card command");
+        };
+        assert_eq!(args.project, "amai");
+        assert_eq!(args.namespace, "continuity");
+        assert_eq!(args.memory_card_id, "00000000-0000-4000-8000-000000000001");
+        assert_eq!(args.reason.as_deref(), Some("obsolete fact"));
     }
 
     #[test]

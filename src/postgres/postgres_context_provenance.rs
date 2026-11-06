@@ -7,7 +7,6 @@ pub(crate) enum RestorePackCreateErrorPhase {
     OutcomeUnknownAfterWrite,
 }
 
-#[derive(Debug)]
 pub(crate) struct RestorePackCreateError {
     pub(crate) phase: RestorePackCreateErrorPhase,
     pub(crate) project_code: String,
@@ -15,6 +14,20 @@ pub(crate) struct RestorePackCreateError {
     pub(crate) pack_kind: String,
     pub(crate) source_snapshot_id: Option<Uuid>,
     pub(crate) error: Error,
+}
+
+impl std::fmt::Debug for RestorePackCreateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RestorePackCreateError")
+            .field("phase", &self.phase)
+            .field("project_code", &self.project_code)
+            .field("namespace_code", &self.namespace_code)
+            .field("pack_kind", &self.pack_kind)
+            .field("source_snapshot_id", &self.source_snapshot_id)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 impl RestorePackCreateError {
@@ -68,16 +81,30 @@ fn restore_pack_source_snapshot_advisory_lock_key(
     i64::from_be_bytes(bytes)
 }
 
+struct RestorePackCanonicalContentInput<'a> {
+    existing: &'a RestorePackRecord,
+    record: &'a RestorePackInsert<'a>,
+    source_event_ids: &'a Value,
+    artifact_refs: &'a Value,
+    message_refs: &'a Value,
+    stored_evidence_span: &'a Value,
+    derivation_kind: &'a str,
+    schema_version: &'a str,
+}
+
 fn ensure_existing_restore_pack_matches_incoming(
-    existing: &RestorePackRecord,
-    record: &RestorePackInsert<'_>,
-    source_event_ids: &Value,
-    artifact_refs: &Value,
-    message_refs: &Value,
-    stored_evidence_span: &Value,
-    derivation_kind: &str,
-    schema_version: &str,
+    input: RestorePackCanonicalContentInput<'_>,
 ) -> Result<()> {
+    let RestorePackCanonicalContentInput {
+        existing,
+        record,
+        source_event_ids,
+        artifact_refs,
+        message_refs,
+        stored_evidence_span,
+        derivation_kind,
+        schema_version,
+    } = input;
     let incoming_source_kind = record.source_kind.map(ToOwned::to_owned);
     let incoming_headline = record.headline.map(ToOwned::to_owned);
     let incoming_summary = record.summary.map(ToOwned::to_owned);
@@ -176,20 +203,38 @@ fn forced_restore_pack_create_error_for_tests(
     }
 }
 
-async fn create_restore_pack_row(
-    client: &Client,
+struct RestorePackRowInsertInput<'a> {
+    client: &'a Client,
     workspace_id: Uuid,
-    workspace_code: &str,
-    project: &ProjectRecord,
-    namespace: &NamespaceRecord,
-    record: &RestorePackInsert<'_>,
-    source_event_ids: &Value,
-    artifact_refs: &Value,
-    message_refs: &Value,
-    stored_evidence_span: &Value,
-    derivation_kind: &str,
-    schema_version: &str,
+    workspace_code: &'a str,
+    project: &'a ProjectRecord,
+    namespace: &'a NamespaceRecord,
+    record: &'a RestorePackInsert<'a>,
+    source_event_ids: &'a Value,
+    artifact_refs: &'a Value,
+    message_refs: &'a Value,
+    stored_evidence_span: &'a Value,
+    derivation_kind: &'a str,
+    schema_version: &'a str,
+}
+
+async fn create_restore_pack_row(
+    input: RestorePackRowInsertInput<'_>,
 ) -> Result<RestorePackRecord> {
+    let RestorePackRowInsertInput {
+        client,
+        workspace_id,
+        workspace_code,
+        project,
+        namespace,
+        record,
+        source_event_ids,
+        artifact_refs,
+        message_refs,
+        stored_evidence_span,
+        derivation_kind,
+        schema_version,
+    } = input;
     let row = client
         .query_one(
             r#"
@@ -1282,16 +1327,16 @@ pub(crate) async fn create_restore_pack_detailed(
                 {
                     let existing_record = restore_pack_record_from_row(&existing_row);
                     validate_restore_pack_record_source_identity(&existing_record)?;
-                    ensure_existing_restore_pack_matches_incoming(
-                        &existing_record,
+                    ensure_existing_restore_pack_matches_incoming(RestorePackCanonicalContentInput {
+                        existing: &existing_record,
                         record,
-                        &source_event_ids,
-                        &artifact_refs,
-                        &message_refs,
-                        &stored_evidence_span,
+                        source_event_ids: &source_event_ids,
+                        artifact_refs: &artifact_refs,
+                        message_refs: &message_refs,
+                        stored_evidence_span: &stored_evidence_span,
                         derivation_kind,
                         schema_version,
-                    )?;
+                    })?;
                     return Ok(existing_record);
                 }
                 #[cfg(test)]
@@ -1306,20 +1351,20 @@ pub(crate) async fn create_restore_pack_detailed(
                 }
                 #[cfg(test)]
                 maybe_delay_restore_pack_create_after_lookup_for_tests().await;
-                let row = create_restore_pack_row(
+                let row = create_restore_pack_row(RestorePackRowInsertInput {
                     client,
                     workspace_id,
-                    &workspace.code,
-                    &project,
-                    &namespace,
+                    workspace_code: &workspace.code,
+                    project: &project,
+                    namespace: &namespace,
                     record,
-                    &source_event_ids,
-                    &artifact_refs,
-                    &message_refs,
-                    &stored_evidence_span,
+                    source_event_ids: &source_event_ids,
+                    artifact_refs: &artifact_refs,
+                    message_refs: &message_refs,
+                    stored_evidence_span: &stored_evidence_span,
                     derivation_kind,
                     schema_version,
-                )
+                })
                 .await?;
                 #[cfg(test)]
                 if let Some(forced_error) = forced_restore_pack_create_error_for_tests(
@@ -1370,20 +1415,20 @@ pub(crate) async fn create_restore_pack_detailed(
     ) {
         return Err(forced_error);
     }
-    let row = create_restore_pack_row(
+    let row = create_restore_pack_row(RestorePackRowInsertInput {
         client,
         workspace_id,
-        &workspace.code,
-        &project,
-        &namespace,
+        workspace_code: &workspace.code,
+        project: &project,
+        namespace: &namespace,
         record,
-        &source_event_ids,
-        &artifact_refs,
-        &message_refs,
-        &stored_evidence_span,
+        source_event_ids: &source_event_ids,
+        artifact_refs: &artifact_refs,
+        message_refs: &message_refs,
+        stored_evidence_span: &stored_evidence_span,
         derivation_kind,
         schema_version,
-    )
+    })
     .await
     .map_err(|error| {
         RestorePackCreateError::before_write(

@@ -173,26 +173,51 @@ fn augment_memory_relation_edge_evidence_span_with_stage2_preflight(
     Value::Object(object)
 }
 
+pub struct CreateMemoryRelationEdgeInput<'a> {
+    pub client: &'a Client,
+    pub project_code: &'a str,
+    pub namespace_code: &'a str,
+    pub source_memory_card_id: Uuid,
+    pub target_memory_card_id: Uuid,
+    pub relation_type: &'a str,
+    pub relation_state: Option<&'a str>,
+    pub evidence: &'a Value,
+    pub source_kind: Option<&'a str>,
+    pub source_event_ids: Option<&'a Value>,
+    pub artifact_refs: Option<&'a Value>,
+    pub message_refs: Option<&'a Value>,
+    pub evidence_span: Option<&'a Value>,
+    pub derivation_kind: Option<&'a str>,
+    pub schema_version: Option<&'a str>,
+    pub recorded_at_epoch_ms: Option<i64>,
+    pub valid_from_epoch_ms: Option<i64>,
+    pub valid_to_epoch_ms: Option<i64>,
+}
+
 pub async fn create_memory_relation_edge(
-    client: &Client,
-    project_code: &str,
-    namespace_code: &str,
-    source_memory_card_id: Uuid,
-    target_memory_card_id: Uuid,
-    relation_type: &str,
-    relation_state: Option<&str>,
-    evidence: &Value,
-    source_kind: Option<&str>,
-    source_event_ids: Option<&Value>,
-    artifact_refs: Option<&Value>,
-    message_refs: Option<&Value>,
-    evidence_span: Option<&Value>,
-    derivation_kind: Option<&str>,
-    schema_version: Option<&str>,
-    recorded_at_epoch_ms: Option<i64>,
-    valid_from_epoch_ms: Option<i64>,
-    valid_to_epoch_ms: Option<i64>,
+    input: CreateMemoryRelationEdgeInput<'_>,
 ) -> Result<MemoryRelationEdgeRecord> {
+    let CreateMemoryRelationEdgeInput {
+        client,
+        project_code,
+        namespace_code,
+        source_memory_card_id,
+        target_memory_card_id,
+        relation_type,
+        relation_state,
+        evidence,
+        source_kind,
+        source_event_ids,
+        artifact_refs,
+        message_refs,
+        evidence_span,
+        derivation_kind,
+        schema_version,
+        recorded_at_epoch_ms,
+        valid_from_epoch_ms,
+        valid_to_epoch_ms,
+    } = input;
+
     let (_workspace_id, project, namespace) =
         resolve_scope_ids(client, project_code, namespace_code).await?;
     let source_event_ids = source_event_ids.cloned().unwrap_or_else(|| json!([]));

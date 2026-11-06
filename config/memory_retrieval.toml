@@ -1,0 +1,5 @@
+# Runtime source of truth for MCP memory-card retrieval evidence and fusion policy.
+# These initial values are operational defaults, not a benchmark-grade precision claim.
+policy_version = "memory-retrieval-policy-v1"
+minimum_semantic_similarity = 0.80
+semantic_preferred_fraction = 0.33

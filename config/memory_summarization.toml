@@ -1,0 +1,18 @@
+summary_version = "extractive-digest-v1"
+metadata_grouping_keys = ["episode_id", "conversation_id", "session_id", "thread_id"]
+eligible_item_kinds = ["task", "fact", "policy", "skill", "artifact", "restore_pack"]
+eligible_truth_states = ["current", "verified"]
+eligible_verification_states = ["verified", "proposed", "unverified"]
+eligible_lifecycle_states = ["hot", "closed"]
+# memory_cards retrieval currently has no sensitivity-level filter; summaries are limited to public source records.
+eligible_sensitivity_classes = ["public"]
+eligible_visibility_scopes = ["project_shared", "team_shared", "agent_private"]
+min_source_items = 3
+min_episode_age_days = 1
+max_groups_per_run = 25
+max_scopes_per_run = 25
+max_source_items_per_episode = 1000
+max_digest_items = 24
+max_item_text_chars = 600
+max_summary_chars = 10000
+max_provenance_values = 5000

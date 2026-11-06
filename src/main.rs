@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod artifact_cleanup;
+mod atomic_file;
 mod auto_memory_synthesizer;
 mod benchmark_matrix;
 mod benchmark_measured_approval;
@@ -14,6 +15,7 @@ mod codex_threads;
 mod cold_benchmark;
 mod compatibility;
 mod config;
+mod consolidator;
 mod continuity;
 mod dashboard;
 mod dashboard_assets;
@@ -29,10 +31,12 @@ mod forgetting;
 mod hardware_telemetry;
 mod indexer;
 mod language;
+mod maintenance;
 mod mcp;
 mod mcp_errors;
 mod mcp_task_matrix;
 mod memory_task_matrix;
+mod memory_vectors;
 mod nats;
 mod observability_policy;
 mod observe;
@@ -46,6 +50,7 @@ mod retrieval_science;
 mod s3;
 mod status;
 mod syntax;
+mod task_graph_hygiene;
 mod thread_binding;
 mod token_budget;
 mod verify;
@@ -157,6 +162,10 @@ async fn main() -> Result<()> {
                 }
                 BenchmarkCommand::ExternalMemoryRun(args) => {
                     let cfg = config::AppConfig::from_env()?;
+                    external_benchmark::ensure_external_memory_benchmark_target_isolated(
+                        &cfg.postgres_dsn,
+                        &args.project,
+                    )?;
                     let db = postgres::connect_admin(&cfg).await?;
                     external_benchmark::run_external_memory_benchmark_amai(
                         &cfg,
@@ -456,16 +465,16 @@ async fn main() -> Result<()> {
             let db = postgres::connect_admin(&cfg).await?;
             match command {
                 AgentCommand::Ensure(args) => {
-                    let agent = postgres::ensure_agent(
-                        &db,
-                        &args.workspace,
-                        args.team.as_deref(),
-                        args.role.as_deref(),
-                        &args.code,
-                        &args.display_name,
-                        &args.visibility_scope,
-                        &args.status,
-                    )
+                    let agent = postgres::ensure_agent(postgres::EnsureAgentInput {
+                        client: &db,
+                        workspace_code: &args.workspace,
+                        team_code: args.team.as_deref(),
+                        role_code: args.role.as_deref(),
+                        code: &args.code,
+                        display_name: &args.display_name,
+                        visibility_scope: &args.visibility_scope,
+                        status: &args.status,
+                    })
                     .await?;
                     println!(
                         "agent ensured: {} :: {} :: {} :: {} :: team={} :: role={} :: {} :: {}",
@@ -554,32 +563,33 @@ async fn main() -> Result<()> {
             let db = postgres::connect_admin(&cfg).await?;
             match command {
                 AccessPolicyCommand::Ensure(args) => {
-                    let policy = postgres::ensure_access_policy(
-                        &db,
-                        &args.workspace,
-                        args.role.as_deref(),
-                        args.team.as_deref(),
-                        args.project.as_deref(),
-                        &args.code,
-                        &args.display_name,
-                        &args.object_class,
-                        &args.scope_type,
-                        args.precedence,
-                        args.can_read,
-                        args.can_write,
-                        args.can_link,
-                        args.can_import,
-                        args.can_promote,
-                        args.can_share_further,
-                        args.can_archive,
-                        args.can_delete,
-                        args.can_quarantine,
-                        args.can_approve_transfer,
-                        args.human_override,
-                        args.override_reason.as_deref(),
-                        &args.status,
-                    )
-                    .await?;
+                    let policy =
+                        postgres::ensure_access_policy(postgres::EnsureAccessPolicyInput {
+                            client: &db,
+                            workspace_code: &args.workspace,
+                            role_code: args.role.as_deref(),
+                            team_code: args.team.as_deref(),
+                            project_code: args.project.as_deref(),
+                            code: &args.code,
+                            display_name: &args.display_name,
+                            object_class: &args.object_class,
+                            scope_type: &args.scope_type,
+                            precedence: args.precedence,
+                            can_read: args.can_read,
+                            can_write: args.can_write,
+                            can_link: args.can_link,
+                            can_import: args.can_import,
+                            can_promote: args.can_promote,
+                            can_share_further: args.can_share_further,
+                            can_archive: args.can_archive,
+                            can_delete: args.can_delete,
+                            can_quarantine: args.can_quarantine,
+                            can_approve_transfer: args.can_approve_transfer,
+                            human_override: args.human_override,
+                            override_reason: args.override_reason.as_deref(),
+                            status: &args.status,
+                        })
+                        .await?;
                     println!(
                         "access policy ensured: {} :: {} :: {} :: {} :: {} :: {} :: role={} :: team={} :: project={} :: precedence={} :: read={} :: write={} :: link={} :: import={} :: promote={} :: share={} :: archive={} :: delete={} :: quarantine={} :: approve={} :: override={} :: reason={} :: {}",
                         policy.workspace_code,
@@ -676,24 +686,24 @@ async fn main() -> Result<()> {
                         .transpose()
                         .context("invalid --evidence-span-json for shared asset ensure")?
                         .unwrap_or_else(|| serde_json::json!({}));
-                    let asset = postgres::ensure_shared_asset(
-                        &db,
-                        &args.workspace,
-                        &args.code,
-                        &args.display_name,
-                        &args.asset_kind,
-                        args.source_project.as_deref(),
-                        args.transfer_policy.as_deref(),
-                        &args.visibility_scope,
-                        &args.status,
-                        args.source_kind.as_deref(),
-                        Some(&source_event_ids_json),
-                        Some(&artifact_refs_json),
-                        Some(&message_refs_json),
-                        Some(&evidence_span),
-                        Some(&args.derivation_kind),
-                        Some(&args.schema_version),
-                    )
+                    let asset = postgres::ensure_shared_asset(postgres::EnsureSharedAssetInput {
+                        client: &db,
+                        workspace_code: &args.workspace,
+                        code: &args.code,
+                        display_name: &args.display_name,
+                        asset_kind: &args.asset_kind,
+                        source_project_code: args.source_project.as_deref(),
+                        transfer_policy_code: args.transfer_policy.as_deref(),
+                        visibility_scope: &args.visibility_scope,
+                        status: &args.status,
+                        source_kind: args.source_kind.as_deref(),
+                        source_event_ids: Some(&source_event_ids_json),
+                        artifact_refs: Some(&artifact_refs_json),
+                        message_refs: Some(&message_refs_json),
+                        evidence_span: Some(&evidence_span),
+                        derivation_kind: Some(&args.derivation_kind),
+                        schema_version: Some(&args.schema_version),
+                    })
                     .await?;
                     if args.json {
                         println!("{}", serde_json::to_string(&asset)?);
@@ -724,17 +734,19 @@ async fn main() -> Result<()> {
                         .context("invalid --evidence-span-json for shared asset bind")?
                         .unwrap_or_else(|| serde_json::json!({}));
                     postgres::bind_shared_asset_to_project(
-                        &db,
-                        &args.asset,
-                        &args.project,
-                        &args.binding_kind,
-                        args.source_kind.as_deref(),
-                        Some(&source_event_ids_json),
-                        Some(&artifact_refs_json),
-                        Some(&message_refs_json),
-                        Some(&evidence_span),
-                        Some(&args.derivation_kind),
-                        Some(&args.schema_version),
+                        postgres::BindSharedAssetToProjectInput {
+                            client: &db,
+                            asset_code: &args.asset,
+                            project_code: &args.project,
+                            binding_kind: &args.binding_kind,
+                            source_kind: args.source_kind.as_deref(),
+                            source_event_ids: Some(&source_event_ids_json),
+                            artifact_refs: Some(&artifact_refs_json),
+                            message_refs: Some(&message_refs_json),
+                            evidence_span: Some(&evidence_span),
+                            derivation_kind: Some(&args.derivation_kind),
+                            schema_version: Some(&args.schema_version),
+                        },
                     )
                     .await?;
                     if args.json {
@@ -1307,19 +1319,19 @@ async fn main() -> Result<()> {
             let db = postgres::connect_admin(&cfg).await?;
             match command {
                 RelationCommand::Add(args) => {
-                    postgres::add_relation(
-                        &db,
-                        &args.source,
-                        &args.target,
-                        &args.relation_type,
-                        args.project_link_type.as_deref(),
-                        &args.shared_contour,
-                        &args.visibility_scope,
-                        &args.relation_status,
-                        args.requires_approval,
-                        args.transfer_policy.as_deref(),
-                        &args.access_mode,
-                    )
+                    postgres::add_relation(postgres::AddRelationInput {
+                        client: &db,
+                        source_code: &args.source,
+                        target_code: &args.target,
+                        relation_type: &args.relation_type,
+                        project_link_type: args.project_link_type.as_deref(),
+                        shared_contour: &args.shared_contour,
+                        visibility_scope: &args.visibility_scope,
+                        relation_status: &args.relation_status,
+                        requires_approval: args.requires_approval,
+                        transfer_policy_code: args.transfer_policy.as_deref(),
+                        access_mode: &args.access_mode,
+                    })
                     .await?;
                     println!(
                         "relation ensured: {} -> {} [{} / {} / {} / {}]",
@@ -1362,18 +1374,19 @@ async fn main() -> Result<()> {
             let db = postgres::connect_admin(&cfg).await?;
             match command {
                 TransferPolicyCommand::Ensure(args) => {
-                    let policy = postgres::ensure_transfer_policy(
-                        &db,
-                        &args.workspace,
-                        &args.code,
-                        &args.display_name,
-                        &args.default_decision,
-                        args.allow_cross_project_read,
-                        args.allow_import,
-                        args.allow_verified_writeback,
-                        args.effective_requires_human_approval(),
-                    )
-                    .await?;
+                    let policy =
+                        postgres::ensure_transfer_policy(postgres::EnsureTransferPolicyInput {
+                            client: &db,
+                            workspace_code: &args.workspace,
+                            code: &args.code,
+                            display_name: &args.display_name,
+                            default_decision: &args.default_decision,
+                            allow_cross_project_read: args.allow_cross_project_read,
+                            allow_import: args.allow_import,
+                            allow_verified_writeback: args.allow_verified_writeback,
+                            requires_human_approval: args.effective_requires_human_approval(),
+                        })
+                        .await?;
                     println!(
                         "transfer policy ensured: {} :: {} :: {} :: {} :: {} :: read={} :: import={} :: verify={} :: approval={}",
                         policy.workspace_code,
@@ -1440,30 +1453,31 @@ async fn main() -> Result<()> {
                         .transpose()
                         .context("invalid --evidence-span-json for import packet")?
                         .unwrap_or_else(|| serde_json::json!({}));
-                    let packet = postgres::create_import_packet(
-                        &db,
-                        &args.source_project,
-                        &args.target_project,
-                        args.transfer_policy.as_deref(),
-                        args.requested_by_agent.as_deref(),
-                        &args.status,
-                        args.summary.as_deref(),
-                        args.reason.as_deref(),
-                        &args.imported_by_agent_scope,
-                        &args.trust_state,
-                        &args.verification_state,
-                        &args.borrowed_status,
-                        args.can_promote_after_verification,
-                        &args.memory_object_ids,
-                        &args.artifact_refs,
-                        args.source_kind.as_deref(),
-                        Some(&source_event_ids_json),
-                        Some(&message_refs_json),
-                        Some(&evidence_span),
-                        Some(&args.derivation_kind),
-                        Some(&args.schema_version),
-                    )
-                    .await?;
+                    let packet =
+                        postgres::create_import_packet(postgres::ImportPacketCreateInput {
+                            client: &db,
+                            source_project_code: &args.source_project,
+                            target_project_code: &args.target_project,
+                            transfer_policy_code: args.transfer_policy.as_deref(),
+                            requested_by_agent_code: args.requested_by_agent.as_deref(),
+                            status: &args.status,
+                            summary: args.summary.as_deref(),
+                            reason: args.reason.as_deref(),
+                            imported_by_agent_scope: &args.imported_by_agent_scope,
+                            trust_state: &args.trust_state,
+                            verification_state: &args.verification_state,
+                            borrowed_status: &args.borrowed_status,
+                            can_promote_after_verification: args.can_promote_after_verification,
+                            memory_object_ids: &args.memory_object_ids,
+                            artifact_refs: &args.artifact_refs,
+                            source_kind: args.source_kind.as_deref(),
+                            source_event_ids: Some(&source_event_ids_json),
+                            message_refs: Some(&message_refs_json),
+                            evidence_span: Some(&evidence_span),
+                            derivation_kind: Some(&args.derivation_kind),
+                            schema_version: Some(&args.schema_version),
+                        })
+                        .await?;
                     if args.json {
                         println!("{}", serde_json::to_string(&packet)?);
                     } else {
@@ -1609,7 +1623,7 @@ async fn main() -> Result<()> {
         }
         Command::Memory { command } => {
             let cfg = config::AppConfig::from_env()?;
-            let db = postgres::connect_admin(&cfg).await?;
+            let mut db = postgres::connect_admin(&cfg).await?;
             match command {
                 MemoryCommand::CreateItem(args) => {
                     let import_packet_id = args
@@ -1635,7 +1649,7 @@ async fn main() -> Result<()> {
                     let metadata = serde_json::from_str::<serde_json::Value>(&args.metadata_json)
                         .context("invalid --metadata-json for memory item")?;
                     let item = postgres::create_memory_item(
-                        &db,
+                        &mut db,
                         &args.project,
                         &args.namespace,
                         &postgres::MemoryItemInsert {
@@ -1893,7 +1907,7 @@ async fn main() -> Result<()> {
                 }
                 MemoryCommand::AutoExtract(args) => {
                     let result = auto_memory_synthesizer::run_auto_extract(
-                        &db,
+                        &mut db,
                         &args.project,
                         &args.namespace,
                         args.limit,
@@ -2062,6 +2076,158 @@ async fn main() -> Result<()> {
                     let task_event = postgres::get_task_event(&db, task_event_id).await?;
                     println!("{}", serde_json::to_string(&task_event)?);
                 }
+                MemoryCommand::CreateTaskNodeEdge(args) => {
+                    let source_task_node_id =
+                        Uuid::parse_str(&args.source_task_node_id).map_err(|error| {
+                            anyhow::anyhow!(
+                                "invalid source_task_node_id {}: {}",
+                                args.source_task_node_id,
+                                error
+                            )
+                        })?;
+                    let target_task_node_id =
+                        Uuid::parse_str(&args.target_task_node_id).map_err(|error| {
+                            anyhow::anyhow!(
+                                "invalid target_task_node_id {}: {}",
+                                args.target_task_node_id,
+                                error
+                            )
+                        })?;
+                    let evidence = serde_json::from_str::<serde_json::Value>(&args.evidence_json)
+                        .context("invalid --evidence-json for task-node edge")?;
+                    let source_event_ids =
+                        serde_json::from_str::<serde_json::Value>(&args.source_event_ids_json)
+                            .context("invalid --source-event-ids-json for task-node edge")?;
+                    let artifact_refs =
+                        serde_json::from_str::<serde_json::Value>(&args.artifact_refs_json)
+                            .context("invalid --artifact-refs-json for task-node edge")?;
+                    let message_refs =
+                        serde_json::from_str::<serde_json::Value>(&args.message_refs_json)
+                            .context("invalid --message-refs-json for task-node edge")?;
+                    let evidence_span =
+                        serde_json::from_str::<serde_json::Value>(&args.evidence_span_json)
+                            .context("invalid --evidence-span-json for task-node edge")?;
+                    let edge = postgres::create_task_node_edge(
+                        &db,
+                        &args.project,
+                        &args.namespace,
+                        &postgres::TaskNodeEdgeInsert {
+                            source_task_node_id,
+                            target_task_node_id,
+                            edge_kind: &args.edge_kind,
+                            edge_state: args.edge_state.as_deref(),
+                            trust_state: args.trust_state.as_deref(),
+                            validity_basis: args.validity_basis.as_deref(),
+                            score: args.score,
+                            evidence: &evidence,
+                            source_kind: args.source_kind.as_deref(),
+                            source_event_ids: Some(&source_event_ids),
+                            artifact_refs: Some(&artifact_refs),
+                            message_refs: Some(&message_refs),
+                            evidence_span: Some(&evidence_span),
+                            derivation_kind: Some(&args.derivation_kind),
+                            schema_version: Some(&args.schema_version),
+                            recorded_at_epoch_ms: args.recorded_at_epoch_ms,
+                            valid_from_epoch_ms: args.valid_from_epoch_ms,
+                            valid_to_epoch_ms: args.valid_to_epoch_ms,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string(&edge)?);
+                }
+                MemoryCommand::TransitionTaskNodeEdge(args) => {
+                    let task_node_edge_id =
+                        Uuid::parse_str(&args.task_node_edge_id).map_err(|error| {
+                            anyhow::anyhow!(
+                                "invalid task_node_edge_id {}: {}",
+                                args.task_node_edge_id,
+                                error
+                            )
+                        })?;
+                    let evidence =
+                        serde_json::from_str::<serde_json::Value>(&args.evidence_json)
+                            .context("invalid --evidence-json for task-node edge transition")?;
+                    let source_event_ids =
+                        serde_json::from_str::<serde_json::Value>(&args.source_event_ids_json)
+                            .context(
+                                "invalid --source-event-ids-json for task-node edge transition",
+                            )?;
+                    let artifact_refs =
+                        serde_json::from_str::<serde_json::Value>(&args.artifact_refs_json)
+                            .context(
+                                "invalid --artifact-refs-json for task-node edge transition",
+                            )?;
+                    let message_refs =
+                        serde_json::from_str::<serde_json::Value>(&args.message_refs_json)
+                            .context("invalid --message-refs-json for task-node edge transition")?;
+                    let evidence_span =
+                        serde_json::from_str::<serde_json::Value>(&args.evidence_span_json)
+                            .context(
+                                "invalid --evidence-span-json for task-node edge transition",
+                            )?;
+                    let edge = postgres::transition_task_node_edge(
+                        &db,
+                        &args.project,
+                        &args.namespace,
+                        &postgres::TaskNodeEdgeTransition {
+                            task_node_edge_id,
+                            expected_edge_state: &args.expected_edge_state,
+                            next_edge_state: &args.next_edge_state,
+                            expected_trust_state: &args.expected_trust_state,
+                            next_trust_state: &args.next_trust_state,
+                            source_event_id: &args.source_event_id,
+                            source_kind: &args.source_kind,
+                            evidence: &evidence,
+                            source_event_ids: &source_event_ids,
+                            artifact_refs: &artifact_refs,
+                            message_refs: &message_refs,
+                            evidence_span: &evidence_span,
+                            derivation_kind: &args.derivation_kind,
+                            schema_version: &args.schema_version,
+                            recorded_at_epoch_ms: args.recorded_at_epoch_ms,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string(&edge)?);
+                }
+                MemoryCommand::TraverseTaskNodeDependencies(args) => {
+                    let start_task_node_ids = args
+                        .start_task_node_ids
+                        .iter()
+                        .map(|value| {
+                            Uuid::parse_str(value).map_err(|error| {
+                                anyhow::anyhow!("invalid start_task_node_id {}: {}", value, error)
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let project = postgres::get_project_by_code(&db, &args.project).await?;
+                    let namespace =
+                        postgres::get_namespace_by_code(&db, project.project_id, &args.namespace)
+                            .await?;
+                    let traversal = postgres::traverse_task_node_dependencies(
+                        &db,
+                        project.project_id,
+                        namespace.namespace_id,
+                        &start_task_node_ids,
+                        args.max_depth,
+                        args.max_nodes,
+                        args.max_edges,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string(&traversal)?);
+                }
+                MemoryCommand::GetTaskNodeEdge(args) => {
+                    let task_node_edge_id =
+                        Uuid::parse_str(&args.task_node_edge_id).map_err(|error| {
+                            anyhow::anyhow!(
+                                "invalid task_node_edge_id {}: {}",
+                                args.task_node_edge_id,
+                                error
+                            )
+                        })?;
+                    let edge = postgres::get_task_node_edge(&db, task_node_edge_id).await?;
+                    println!("{}", serde_json::to_string(&edge)?);
+                }
                 MemoryCommand::CreateCard(args) => {
                     let mut provenance =
                         serde_json::from_str::<serde_json::Value>(&args.provenance_json)
@@ -2152,6 +2318,41 @@ async fn main() -> Result<()> {
                     println!(
                         "memory card superseded: {} -> {}",
                         memory_card_id, superseded_by
+                    );
+                }
+                MemoryCommand::ForgetCard(args) => {
+                    let memory_card_id =
+                        Uuid::parse_str(&args.memory_card_id).map_err(|error| {
+                            anyhow::anyhow!(
+                                "invalid memory_card_id {}: {}",
+                                args.memory_card_id,
+                                error
+                            )
+                        })?;
+                    let principal_code = postgres::configured_cli_memory_principal_code()?;
+                    let reason = postgres::forget_memory_card_with_admission(
+                        &db,
+                        &principal_code,
+                        &args.project,
+                        &args.namespace,
+                        memory_card_id,
+                        args.reason.as_deref(),
+                        postgres::MemoryCardForgetSource::Cli,
+                    )
+                    .await?;
+                    if let Err(error) = memory_vectors::drop_inactive_card_points(&cfg, &db).await {
+                        eprintln!("memory forget: vector cleanup deferred: {error:#}");
+                    }
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "memory_card_id": memory_card_id,
+                            "project": args.project,
+                            "namespace": args.namespace,
+                            "truth_state": "retracted",
+                            "status": "inactive",
+                            "reason": reason,
+                        })
                     );
                 }
                 MemoryCommand::UpdateCardTruthState(args) => {
@@ -2574,24 +2775,26 @@ async fn main() -> Result<()> {
                         .context("invalid --evidence-span-json for memory relation edge")?
                         .unwrap_or_else(|| serde_json::json!({}));
                     let relation = postgres::create_memory_relation_edge(
-                        &db,
-                        &args.project,
-                        &args.namespace,
-                        source_memory_card_id,
-                        target_memory_card_id,
-                        &args.relation_type,
-                        Some(&args.relation_state),
-                        &evidence,
-                        args.source_kind.as_deref(),
-                        Some(&source_event_ids_json),
-                        Some(&artifact_refs_json),
-                        Some(&message_refs_json),
-                        Some(&evidence_span),
-                        Some(&args.derivation_kind),
-                        Some(&args.schema_version),
-                        args.recorded_at_epoch_ms,
-                        args.valid_from_epoch_ms,
-                        args.valid_to_epoch_ms,
+                        postgres::CreateMemoryRelationEdgeInput {
+                            client: &db,
+                            project_code: &args.project,
+                            namespace_code: &args.namespace,
+                            source_memory_card_id,
+                            target_memory_card_id,
+                            relation_type: &args.relation_type,
+                            relation_state: Some(&args.relation_state),
+                            evidence: &evidence,
+                            source_kind: args.source_kind.as_deref(),
+                            source_event_ids: Some(&source_event_ids_json),
+                            artifact_refs: Some(&artifact_refs_json),
+                            message_refs: Some(&message_refs_json),
+                            evidence_span: Some(&evidence_span),
+                            derivation_kind: Some(&args.derivation_kind),
+                            schema_version: Some(&args.schema_version),
+                            recorded_at_epoch_ms: args.recorded_at_epoch_ms,
+                            valid_from_epoch_ms: args.valid_from_epoch_ms,
+                            valid_to_epoch_ms: args.valid_to_epoch_ms,
+                        },
                     )
                     .await?;
                     println!(
@@ -2638,6 +2841,7 @@ async fn main() -> Result<()> {
                         &memory_card_ids,
                         args.at_epoch_ms,
                         args.limit,
+                        &postgres::ensure_cli_memory_principal(&db).await?,
                     )
                     .await?;
                     println!("{}", serde_json::to_string(&relations)?);
@@ -2897,6 +3101,18 @@ async fn main() -> Result<()> {
                             .await?;
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 }
+                MemoryCommand::ArchiveStaleTasks(args) => {
+                    let report = task_graph_hygiene::archive_stale_historical_nodes(
+                        &db, args.limit, args.apply,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                MemoryCommand::ConsolidateCards => {
+                    postgres::bootstrap_schema(&db, &cfg).await?;
+                    let report = consolidator::run_consolidation_pass(&db).await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
                 MemoryCommand::RunJob(args) => {
                     let now_ms = args.now_epoch_ms.unwrap_or_else(|| {
                         std::time::SystemTime::now()
@@ -3153,6 +3369,12 @@ async fn main() -> Result<()> {
             }
             VerifyCommand::WorkflowTrace(args) => {
                 workflow_trace::run_workflow_trace_verifier(&args)?;
+            }
+        },
+        Command::Maintenance { command } => match command {
+            cli::MaintenanceCommand::Serve => {
+                let cfg = config::AppConfig::from_env()?;
+                maintenance::serve(&cfg).await?;
             }
         },
         Command::Observe { command } => match command {
