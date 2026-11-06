@@ -3,7 +3,10 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
-dsn="$(grep '^AMI_POSTGRES_DSN=' "${repo_root}/.env" | cut -d= -f2-)"
+source "${repo_root}/scripts/load_env.sh"
+source "${repo_root}/scripts/isolate_proof_environment.sh"
+"${repo_root}/scripts/prepare_isolated_test_fixtures.sh"
+dsn="${AMI_POSTGRES_DSN}"
 project_code="handoff_state_side_effect_bounded_soak_$(date +%s%N)"
 project_root="$(mktemp -d)"
 namespace_code="continuity"

@@ -4,6 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source ./scripts/load_env.sh
 
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
+
 proof_id="$(date +%s%N)"
 source_kind="live_context_pack"
 context_pack_raw="/tmp/amai-proof-token-tool-overhead-autosync.json"
@@ -29,7 +33,7 @@ WHERE context_pack_id = '$context_pack_id'::uuid;
 trap cleanup EXIT
 
 ./target/release/amai context pack \
-  --project art \
+  --project project_alpha \
   --query "tool overhead autosync proof ${proof_id}" \
   --retrieval-mode local_strict \
   --token-source-kind "$source_kind" >"$context_pack_raw"

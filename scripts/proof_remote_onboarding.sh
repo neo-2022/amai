@@ -15,6 +15,15 @@ trap 'rm -rf "$tmp_home"' EXIT
 orig_home="${HOME:-}"
 orig_cargo_home="${CARGO_HOME:-${orig_home}/.cargo}"
 orig_rustup_home="${RUSTUP_HOME:-${orig_home}/.rustup}"
+orig_python3="${orig_home}/.graphify-venv/bin/python3"
+if [[ ! -x "${orig_python3}" ]]; then
+  orig_python3="$(type -a -p python3 | awk -v wrapper="${orig_home}/.local/bin/python3" '$0 != wrapper { print; exit }')"
+fi
+if [[ -z "${orig_python3}" || ! -x "${orig_python3}" ]]; then
+  echo "proof_remote_onboarding: no Python interpreter independent of HOME was found" >&2
+  exit 1
+fi
+orig_python_bin="$(dirname "${orig_python3}")"
 export HOME="$tmp_home"
 export CARGO_HOME="$orig_cargo_home"
 export RUSTUP_HOME="$orig_rustup_home"
@@ -61,7 +70,9 @@ echo "fake ssh: unsupported command: ${remote_command}" >&2
 exit 1
 EOF
 chmod +x "${fake_bin}/ssh"
-export PATH="${fake_bin}:${PATH}"
+# The host's ~/.local/bin/python3 wrapper resolves ~/.graphify-venv via HOME.
+# Keep the original interpreter ahead of that wrapper after HOME is redirected.
+export PATH="${fake_bin}:${orig_python_bin}:${PATH}"
 
 snapshot_file() {
   local path="$1"
@@ -202,7 +213,7 @@ run_remote_onboarding() {
 
 run_remote_onboarding "vscode" "${repo_root}/.vscode/mcp.json"
 grep -q '"command": "ssh"' "${repo_root}/.vscode/mcp.json"
-grep -q "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh" "${repo_root}/.vscode/mcp.json"
+grep -q "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-vscode' ./scripts/run_mcp_stdio.sh" "${repo_root}/.vscode/mcp.json"
 test -f .github/instructions/amai-continuity-startup.instructions.md
 assert_contains_all .github/instructions/amai-continuity-startup.instructions.md \
   'AMAI MANAGED STARTUP INSTRUCTIONS v2' \
@@ -216,7 +227,7 @@ fi
 
 run_remote_onboarding "cursor" "${HOME}/.cursor/mcp.json"
 grep -q '"command": "ssh"' "${HOME}/.cursor/mcp.json"
-grep -q "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh" "${HOME}/.cursor/mcp.json"
+grep -q "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-cursor' ./scripts/run_mcp_stdio.sh" "${HOME}/.cursor/mcp.json"
 test -f .cursor/rules/amai-continuity-startup.mdc
 assert_contains_all .cursor/rules/amai-continuity-startup.mdc \
   'AMAI MANAGED STARTUP INSTRUCTIONS v2' \
@@ -230,7 +241,7 @@ fi
 
 run_remote_onboarding "codex" "${HOME}/.codex/config.toml"
 grep -q 'command = "ssh"' "${HOME}/.codex/config.toml"
-grep -q "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh" "${HOME}/.codex/config.toml"
+grep -q "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-codex' ./scripts/run_mcp_stdio.sh" "${HOME}/.codex/config.toml"
 test -f AGENTS.md
 assert_contains_all AGENTS.md \
   'AMAI MANAGED STARTUP INSTRUCTIONS v2' \
@@ -245,7 +256,7 @@ restore_file_from_snapshot "AGENTS.md" "AGENTS.md"
 
 run_remote_onboarding "claude-code" "${repo_root}/.mcp.json"
 grep -q '"command": "ssh"' "${repo_root}/.mcp.json"
-grep -q "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh" "${repo_root}/.mcp.json"
+grep -q "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-claude-code' ./scripts/run_mcp_stdio.sh" "${repo_root}/.mcp.json"
 test -f CLAUDE.md
 assert_contains_all CLAUDE.md \
   'AMAI MANAGED STARTUP INSTRUCTIONS v2' \
@@ -259,7 +270,7 @@ fi
 
 run_remote_onboarding "hermes" "${HOME}/.hermes/config.yaml"
 grep -q "command: 'ssh'" "${HOME}/.hermes/config.yaml"
-grep -q "cd ''/srv/amai'' && ./scripts/run_mcp_stdio.sh" "${HOME}/.hermes/config.yaml"
+grep -q "cd ''/srv/amai'' && AMAI_AGENT_CODE=''amai-mcp-v1-hermes'' ./scripts/run_mcp_stdio.sh" "${HOME}/.hermes/config.yaml"
 test -f .hermes.md
 assert_hermes_compact_startup .hermes.md 4000
 ./scripts/disconnect_local.sh --client hermes >/dev/null
@@ -281,7 +292,7 @@ EOF
 seed_temp_home_openclaw_cli
 PATH="${OPENCLAW_PROOF_PATH:-${PATH}}" run_remote_onboarding "openclaw" "${HOME}/.openclaw/openclaw.json"
 grep -q '"command": "ssh"' "${HOME}/.openclaw/openclaw.json"
-grep -q "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh" "${HOME}/.openclaw/openclaw.json"
+grep -q "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-openclaw' ./scripts/run_mcp_stdio.sh" "${HOME}/.openclaw/openclaw.json"
 grep -q '"gateway"' "${HOME}/.openclaw/openclaw.json"
 test -f .openclaw/AGENTS.md
 assert_contains_all .openclaw/AGENTS.md \

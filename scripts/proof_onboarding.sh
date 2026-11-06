@@ -71,6 +71,7 @@ jq -e '.startup_contract.startup_execution_gate_enforcement.required_action_kind
 jq -e '.startup_contract.startup_execution_gate_enforcement.no_silent_drop_field == "no_silent_drop"' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.startup_execution_gate_enforcement.must_follow_true_blocks_unrelated_work == true' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.startup_execution_gate_enforcement.required_action_kind_resume_required_value == "resume_required_return_task"' "${startup_contract}" >/dev/null
+jq -e '.startup_contract.startup_execution_gate_enforcement.required_task_set_nonempty_when_resume_required == true' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.runtime_state_artifact.inspection_fallback_cli.command == "continuity startup-state"' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.runtime_state_artifact.startup_execution_gate_field == "startup_execution_gate"' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.required_summary_fields | index("required_task_set") != null' "${startup_contract}" >/dev/null

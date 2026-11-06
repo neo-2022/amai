@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tier-1 auto-startup proof for Kimi Code.
+# Isolated Kimi Code hook integration proof. Synthetic SessionStart is not real-client Tier-1 evidence.
 # Follows the OpenCode proof pattern: a clean temporary project is registered in
 # Amai, runtime state is seeded via the canonical continuity startup, then
 # onboarding materializes the Kimi Code client artifacts into the current repo.
@@ -14,31 +14,28 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+source "${AMAI_PROOF_REPO_ROOT}/scripts/load_env.sh"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 
 kimi_home_tmp="$(mktemp -d /tmp/amai-proof-kimi-home-XXXXXX)"
 temp_repo="$(mktemp -d /tmp/amai-proof-kimi-repo-XXXXXX)"
 client="kimi-code"
 project_code="proof_auto_start_kimi_$(date +%s%N)"
 export KIMI_CODE_HOME="${kimi_home_tmp}"
+export AMAI_INSTALL_STATE_PATH="${kimi_home_tmp}/install_state.json"
+export AMAI_CLIENT_LIFECYCLE_HOME="${kimi_home_tmp}/client-lifecycle"
+export XDG_STATE_HOME="${kimi_home_tmp}/.local/state"
 
-config_path="${repo_root}/.kimi-code/mcp.json"
-agents_md="${repo_root}/AGENTS.md"
-agents_backup=""
+config_path="${temp_repo}/.kimi-code/mcp.json"
+agents_md="${temp_repo}/AGENTS.md"
 
 cleanup() {
   rm -rf "${kimi_home_tmp}" "${temp_repo}"
-  rm -f "${config_path}"
-  rmdir "${repo_root}/.kimi-code" 2>/dev/null || true
-  if [ -n "${agents_backup}" ] && [ -f "${agents_backup}" ]; then
-    mv "${agents_backup}" "${agents_md}"
-  fi
 }
 trap cleanup EXIT
-
-if [ -f "${agents_md}" ]; then
-  agents_backup="$(mktemp /tmp/amai-proof-kimi-agents-XXXXXX)"
-  cp "${agents_md}" "${agents_backup}"
-fi
 
 # Register a clean temporary project for the auto-start check.
 cargo run --release --quiet -- project register \
@@ -64,7 +61,7 @@ cargo run --release --quiet -- continuity handoff \
   --namespace continuity \
   --json >/dev/null
 
-./scripts/onboard_local.sh --client "${client}" --yes --skip-stack --skip-release-build >/dev/null
+cargo run --release --quiet -- bootstrap onboarding --client "${client}" --workspace-root "${temp_repo}" --yes --skip-stack --skip-release-build --client-only >/dev/null
 
 # 1. MCP config for Kimi Code is materialized and carries the amai server.
 test -f "${config_path}"
@@ -92,7 +89,7 @@ grep -q 'continuity_startup.sh' scripts/kimi_code_session_start_hook.sh
 # 4. Hook really executes the canonical startup when fed a Kimi SessionStart
 #    payload (observation-only: always exits 0).
 rm -f "${temp_repo}/.amai/continuity/project-chat-startup-state.json"
-printf '{"session_id":"kimi-proof-session-001","source":"startup","model":"kimi-code/k3"}' \
+printf '{"session_id":"kimi-proof-session-001","cwd":"%s","source":"startup","model":"kimi-code/k3"}' "${temp_repo}" \
   | ./scripts/kimi_code_session_start_hook.sh
 
 startup_bundle="$(mktemp)"

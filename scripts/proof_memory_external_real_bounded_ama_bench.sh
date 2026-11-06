@@ -3,11 +3,43 @@ set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/scripts/load_env.sh"
+
+# Все runtime-корпусы и trace-записи этого proof обязаны оставаться в amai_bench.
+# Переносим имя БД, сохраняя схему подключения и query-параметры DSN.
+dsn_for_database() {
+  local dsn="$1"
+  local query=""
+  if [[ "$dsn" == *\?* ]]; then
+    query="?${dsn#*\?}"
+    dsn="${dsn%%\?*}"
+  fi
+  [[ "$dsn" == */* ]] || return 1
+  printf '%s/amai_bench%s' "${dsn%/*}" "$query"
+}
+
+export AMI_POSTGRES_DSN="$(dsn_for_database "$AMI_POSTGRES_DSN")"
+export AMI_APP_POSTGRES_DSN="$(dsn_for_database "${AMI_APP_POSTGRES_DSN:-$AMI_POSTGRES_DSN}")"
+export AMI_PG_DB="amai_bench"
+case "$AMI_POSTGRES_DSN" in
+  */amai_bench|*/amai_bench\?*) ;;
+  *) echo "FAIL: external-memory benchmark must use the amai_bench database" >&2; exit 2 ;;
+esac
 
 LIMIT="${AMAI_EXTERNAL_MEMORY_REAL_LIMIT:-3}"
 BENCH="ama_bench"
 DATASET="ama_bench_manual"
 NAMESPACE="external_memory_real_bounded_ama_bench"
+PROJECT="benchrt_external_memory_real_bounded_ama_bench"
+RUNTIME_ROOT="$REPO_ROOT/state/external-benchmarks/runtime/$NAMESPACE/repo"
+registered_root="$(psql "$AMI_POSTGRES_DSN" -X -tA -v ON_ERROR_STOP=1 -c "SELECT repo_root FROM ami.projects WHERE code = '$PROJECT'")"
+namespace_count="$(psql "$AMI_POSTGRES_DSN" -X -tA -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM ami.projects p JOIN ami.namespaces n USING(project_id) WHERE p.code = '$PROJECT' AND n.code = '$NAMESPACE'")"
+if [[ "$registered_root" != "$RUNTIME_ROOT" || "$namespace_count" != "1" ]]; then
+  echo "FAIL: amai_bench runtime project/namespace is missing or points outside the dedicated runtime root" >&2
+  exit 2
+fi
+echo "Benchmark database=amai_bench project=$PROJECT namespace=$NAMESPACE"
+
 OUT_DIR="$REPO_ROOT/tmp/external-memory-real-bounded/$DATASET"
 CASES="$OUT_DIR/cases.jsonl"
 REQUESTS="$OUT_DIR/requests.jsonl"
@@ -45,7 +77,7 @@ jq -e --argjson limit "$LIMIT" '
 cargo run --quiet -- benchmark external-memory-run \
   --requests "$REQUESTS" \
   --predictions "$PREDICTIONS" \
-  --project amai \
+  --project "$PROJECT" \
   --namespace "$NAMESPACE" \
   --status "$STATUS"
 

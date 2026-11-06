@@ -8,6 +8,11 @@ set -euo pipefail
 # project, and checks that the runtime state artifact is produced.
 
 cd "$(dirname "$0")/.."
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+source "${AMAI_PROOF_REPO_ROOT}/scripts/load_env.sh"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 export PATH="${HOME}/.cargo/bin:/usr/bin:/bin"
 
 cargo build --release --quiet

@@ -3,7 +3,10 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
-dsn="$(grep '^AMI_POSTGRES_DSN=' "${repo_root}/.env" | cut -d= -f2-)"
+source "${repo_root}/scripts/load_env.sh"
+source "${repo_root}/scripts/isolate_proof_environment.sh"
+"${repo_root}/scripts/prepare_isolated_test_fixtures.sh"
+dsn="${AMI_POSTGRES_DSN}"
 suffix="$$"
 workspace_code="scope_stage1_${suffix}"
 team_code="core_${suffix}"

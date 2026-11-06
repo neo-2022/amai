@@ -4,8 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${REPO_ROOT}/scripts/load_env.sh"
+source "${REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 
 cd "${REPO_ROOT}"
+# Materialize compatibility metadata inside amai_test; schema-only bootstrap is not enough
+# for the stack-drift guard exercised by `verify memory-matrix`.
+cargo run --quiet -- bootstrap stack >/dev/null
 ./scripts/benchmark_contamination_preflight.sh
 
 assert_memory_statistics_integrity() {

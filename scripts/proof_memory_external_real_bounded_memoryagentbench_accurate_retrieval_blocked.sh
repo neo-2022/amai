@@ -4,6 +4,7 @@ trap 'echo "Proof failed at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/scripts/prepare_external_memory_bench_target.sh"
 
 require_command() {
   local cmd="$1"
@@ -27,6 +28,8 @@ LIMIT="${AMAI_EXTERNAL_MEMORY_REAL_LIMIT:-3}"
 BENCH="memoryagentbench"
 DATASET="memoryagentbench_accurate_retrieval"
 NAMESPACE="external_memory_real_bounded_memoryagentbench_accurate_retrieval"
+prepare_external_memory_bench_target "$REPO_ROOT" "$NAMESPACE"
+PROJECT="$AMAI_EXTERNAL_MEMORY_BENCH_PROJECT"
 OUT_DIR="$REPO_ROOT/tmp/external-memory-real-bounded/$DATASET"
 CASES="$OUT_DIR/cases.jsonl"
 REQUESTS="$OUT_DIR/requests.jsonl"
@@ -66,7 +69,7 @@ jq -e --argjson limit "$LIMIT" '
 "$AMAI_BIN" benchmark external-memory-run \
   --requests "$REQUESTS" \
   --predictions "$PREDICTIONS" \
-  --project amai \
+  --project "$PROJECT" \
   --namespace "$NAMESPACE" \
   --status "$STATUS"
 

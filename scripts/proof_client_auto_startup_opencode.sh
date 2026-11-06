@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tier-1 auto-startup proof for OpenCode.
+# Isolated OpenCode integration proof. Synthetic setup verifies materialization; it is not real-client Tier-1 evidence.
 # Uses a clean temporary project so the proof is not blocked by the state of the
 # Amai project itself. Onboards OpenCode, verifies the managed MCP config, the
 # AGENTS.md startup block and the .opencode/plugins/amai-continuity.js session
@@ -9,27 +9,14 @@ set -euo pipefail
 # state artifact is produced with consistent gate semantics.
 
 cd "$(dirname "$0")/.."
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+source "${AMAI_PROOF_REPO_ROOT}/scripts/load_env.sh"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 export PATH="${HOME}/.cargo/bin:/usr/bin:/bin"
 
 cargo build --release --quiet
-
-snapshot_state() {
-  local path="$1"
-  if [[ -e "${path}" ]]; then
-    cp -r "${path}" "${temp_home}/$(basename "${path}").snapshot" 2>/dev/null || true
-  fi
-}
-
-restore_state() {
-  local path="$1"
-  local snap="${temp_home}/$(basename "${path}").snapshot"
-  if [[ -e "${snap}" ]]; then
-    rm -rf "${path}"
-    cp -r "${snap}" "${path}" 2>/dev/null || true
-  else
-    rm -rf "${path}"
-  fi
-}
 
 host_home="${HOME}"
 RUSTUP_HOME="${RUSTUP_HOME:-${host_home}/.rustup}"
@@ -42,18 +29,13 @@ client="opencode"
 project_code="proof_auto_start_${client}_$(date +%s%N)"
 export HOME="${temp_home}"
 export AMAI_INSTALL_STATE_PATH="${temp_home}/install_state.json"
+export AMAI_CLIENT_LIFECYCLE_HOME="${temp_home}/client-lifecycle"
+export XDG_STATE_HOME="${temp_home}/.local/state"
 
 cleanup() {
-  restore_state "opencode.json"
-  restore_state "AGENTS.md"
-  restore_state ".opencode/plugins/amai-continuity.js"
   rm -rf "${temp_home}" "${temp_repo}"
 }
 trap cleanup EXIT
-
-snapshot_state "opencode.json"
-snapshot_state "AGENTS.md"
-snapshot_state ".opencode/plugins/amai-continuity.js"
 
 # Register a clean temporary project for the auto-start check.
 cargo run --release --quiet -- project register \
@@ -79,25 +61,25 @@ cargo run --release --quiet -- continuity handoff \
   --namespace continuity \
   --json >/dev/null
 
-./scripts/onboard_local.sh --client opencode --yes --skip-stack --skip-release-build >/dev/null
+cargo run --release --quiet -- bootstrap onboarding --client opencode --workspace-root "${temp_repo}" --yes --skip-stack --skip-release-build --client-only >/dev/null
 
 # 1. MCP config for OpenCode is materialized and carries the amai server.
-test -f opencode.json
-grep -q '"amai"' opencode.json
-grep -q 'run_mcp_stdio.sh' opencode.json
-grep -q '"mcp"' opencode.json
+test -f "${temp_repo}/opencode.json"
+grep -q '"amai"' "${temp_repo}/opencode.json"
+grep -q 'run_mcp_stdio.sh' "${temp_repo}/opencode.json"
+grep -q '"mcp"' "${temp_repo}/opencode.json"
 
 # 2. Managed startup block is embedded in the project AGENTS.md.
-test -f AGENTS.md
-grep -q 'AMAI MANAGED STARTUP INSTRUCTIONS v2' AGENTS.md
-grep -q 'amai_continuity_startup' AGENTS.md
+test -f "${temp_repo}/AGENTS.md"
+grep -q 'AMAI MANAGED STARTUP INSTRUCTIONS v2' "${temp_repo}/AGENTS.md"
+grep -q 'amai_continuity_startup' "${temp_repo}/AGENTS.md"
 
 # 3. OpenCode session hook plugin is materialized and binds session.created to
 #    the canonical continuity startup with the exact OpenCode session ID.
-test -f .opencode/plugins/amai-continuity.js
-grep -q 'session.created' .opencode/plugins/amai-continuity.js
-grep -q 'AMAI_PLATFORM_THREAD_ID: sessionID' .opencode/plugins/amai-continuity.js
-grep -q 'continuity_startup.sh' .opencode/plugins/amai-continuity.js
+test -f "${temp_repo}/.opencode/plugins/amai-continuity.js"
+grep -q 'session.created' "${temp_repo}/.opencode/plugins/amai-continuity.js"
+grep -q 'AMAI_PLATFORM_THREAD_ID: sessionID' "${temp_repo}/.opencode/plugins/amai-continuity.js"
+grep -q 'continuity_startup.sh' "${temp_repo}/.opencode/plugins/amai-continuity.js"
 
 rm -f "${temp_repo}/.amai/continuity/project-chat-startup-state.json"
 

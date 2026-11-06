@@ -3,6 +3,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source ./scripts/load_env.sh
+source ./scripts/isolate_proof_environment.sh
+./scripts/prepare_isolated_test_fixtures.sh
 
 step() {
   echo "[proof_skill_production_grade] $*"
@@ -88,7 +90,7 @@ fi
 
 ## Runtime authorization: cross-project scope rejection
 step "runtime stack is healthy; running cross-project auth negative path"
-project_code="amai"
+project_code="project_alpha"
 suffix="$(amai_unique_suffix)"
 ns_a="proof-skill-pg-${suffix}-a"
 ns_b="proof-skill-pg-${suffix}-b"

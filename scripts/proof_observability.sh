@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# These proofs share the amai_test database with parallel agents. Serialize the
+# complete proof window with test_isolated.sh so migrations, fixtures, deadlock
+# counters and cleanup from different worklines cannot overlap. Nested proof
+# helpers inherit the lock-held marker and do not deadlock on a second flock.
+if [[ "${AMAI_TEST_ISOLATED_LOCK_HELD:-0}" != "1" ]]; then
+  export AMAI_TEST_ISOLATED_LOCK_HELD=1
+  exec flock --exclusive "${TMPDIR:-/tmp}/amai-test-isolated.lock" "$0" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 source ./scripts/load_env.sh
+
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 
 mkdir -p tmp
 

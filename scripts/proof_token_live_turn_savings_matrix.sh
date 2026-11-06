@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Never mutate the user's real Codex state database during a proof. Work on a temporary copy.
+AMAI_PROOF_ORIGINAL_HOME="${HOME}"
+AMAI_PROOF_TEMP_HOME="$(mktemp -d "${TMPDIR:-/tmp}/amai-proof-home.XXXXXX")"
+mkdir -p "${AMAI_PROOF_TEMP_HOME}/.codex"
+AMAI_PROOF_SOURCE_STATE="${AMAI_PROOF_ORIGINAL_HOME}/.codex/state_5.sqlite"
+if [[ ! -f "${AMAI_PROOF_SOURCE_STATE}" ]]; then
+  echo "proof_token_live_turn_savings_matrix: missing source Codex state database; refusing to create a fake fixture" >&2
+  rm -rf "${AMAI_PROOF_TEMP_HOME}"
+  exit 2
+fi
+sqlite3 "${AMAI_PROOF_SOURCE_STATE}" ".backup '${AMAI_PROOF_TEMP_HOME}/.codex/state_5.sqlite'"
+export HOME="${AMAI_PROOF_TEMP_HOME}"
+trap 'rm -rf "${AMAI_PROOF_TEMP_HOME}"' EXIT
+
 cd "$(dirname "$0")/.."
 source ./scripts/load_env.sh
+
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 
 if [[ ! -x ./target/release/amai ]]; then
   cargo build --release --quiet

@@ -7,6 +7,10 @@ cd "${repo_root}"
 
 source ./scripts/load_env.sh
 
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
+
 cargo run --quiet -- bootstrap stack >/dev/null
 
 psql "${AMI_APP_POSTGRES_DSN}" -At -F $'\t' -c "SELECT count(*) FROM ami.projects;" >/dev/null

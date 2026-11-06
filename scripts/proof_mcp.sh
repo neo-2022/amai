@@ -3,6 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source "./scripts/stage2_fixture_roots.sh"
+source "./scripts/load_env.sh"
+source "./scripts/isolate_proof_environment.sh"
+./scripts/prepare_isolated_test_fixtures.sh
 stage2_prepare_fixture_roots "$PWD"
 
 # This proof intentionally exercises continuity/MCP flows on reusable fixture

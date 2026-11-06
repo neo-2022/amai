@@ -4,8 +4,10 @@ trap 'echo "proof_memory_external_local_gemma_judge_live_balanced.sh failed at l
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/scripts/prepare_external_memory_bench_target.sh"
 
 DATASET="longmemeval_s_cleaned"
+NAMESPACE="external_memory_local_gemma_live_balanced_longmemeval"
 RAW_DATASET="${AMAI_LONGMEMEVAL_RAW_DATASET:-$REPO_ROOT/state/external-benchmarks/datasets/${DATASET}.json}"
 OUT_ROOT="${AMAI_LOCAL_JUDGE_BALANCED_OUT_DIR:-$REPO_ROOT/tmp/external-memory-local-gemma-live-balanced/$DATASET}"
 SOURCE="$OUT_ROOT/source-balanced.json"
@@ -78,11 +80,12 @@ jq -s -e --argjson question_types "$QUESTION_TYPES_JSON" '
   and ([.[].metadata.question_type] | sort) == ($question_types | sort)
 ' "$PREPARED/cases.jsonl" >/dev/null
 
+prepare_external_memory_bench_target "$REPO_ROOT" "$NAMESPACE"
 cargo run --quiet -- benchmark external-memory-run \
   --requests "$PREPARED/requests.jsonl" \
   --predictions "$PREPARED/predictions.jsonl" \
-  --project amai \
-  --namespace external_memory_local_gemma_live_balanced_longmemeval \
+  --project "$AMAI_EXTERNAL_MEMORY_BENCH_PROJECT" \
+  --namespace "$NAMESPACE" \
   --status "$PREPARED/status.json"
 
 jq -e '

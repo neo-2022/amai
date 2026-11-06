@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${REPO_ROOT}/scripts/load_env.sh"
+source "${REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 
 cd "${REPO_ROOT}"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Awarnings"
@@ -35,6 +37,10 @@ PY
 }
 
 suffix="$(amai_unique_suffix)"
+# Keep fixture roots outside the repository's canonical project registry paths.
+# The test DB can retain old proof projects; mktemp prevents a stale registration
+# from aliasing a later run's private/shared project root.
+proof_root_base="$(mktemp -d "${TMPDIR:-/tmp}/amai-stage6-manual.${suffix}.XXXXXX")"
 workspace_code="stage6_manual_ws_${suffix}"
 other_workspace_code="stage6_manual_ws_other_${suffix}"
 private_project="stage6_private_${suffix}"
@@ -48,12 +54,12 @@ private_agent_b="stage6_agent_b_${suffix}"
 transfer_policy_code="stage6_transfer_${suffix}"
 access_policy_code="stage6_access_${suffix}"
 shared_asset_code="stage6_org_global_asset_${suffix}"
-private_root="${REPO_ROOT}/tmp/stage6_manual/private_${suffix}"
-shared_root="${REPO_ROOT}/tmp/stage6_manual/shared_${suffix}"
-linked_source_root="${REPO_ROOT}/tmp/stage6_manual/linked_source_${suffix}"
-linked_target_root="${REPO_ROOT}/tmp/stage6_manual/linked_target_${suffix}"
-unrelated_root="${REPO_ROOT}/tmp/stage6_manual/unrelated_${suffix}"
-other_workspace_root="${REPO_ROOT}/tmp/stage6_manual/other_workspace_${suffix}"
+private_root="${proof_root_base}/private"
+shared_root="${proof_root_base}/shared"
+linked_source_root="${proof_root_base}/linked_source"
+linked_target_root="${proof_root_base}/linked_target"
+unrelated_root="${proof_root_base}/unrelated"
+other_workspace_root="${proof_root_base}/other_workspace"
 
 mkdir -p \
   "${private_root}" \

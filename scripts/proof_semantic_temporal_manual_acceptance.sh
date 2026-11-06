@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 source ./scripts/stage2_fixture_roots.sh
 stage2_prepare_fixture_roots "$PWD"
 source ./scripts/load_env.sh
+source ./scripts/isolate_proof_environment.sh
+"${REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Awarnings"
 export CARGO_TERM_COLOR=never
 

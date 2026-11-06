@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source ./scripts/load_env.sh
 
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+
 step() {
   echo "[proof_forgetting_consolidation] $*"
 }
@@ -766,13 +769,53 @@ assert_task_events_append_only_guard() {
   [[ "${delete_error}" == *"ami.task_events is append-only"* ]] || fail "task_events delete was not rejected by append-only guard"
 }
 
-project_code="amai"
-suffix="$(amai_unique_suffix)"
-namespace_code="proof-forgetting-${suffix}"
-dsn="$(grep '^AMI_POSTGRES_DSN=' "$(dirname "$0")/../.env" | cut -d= -f2-)"
+# Proofs must never write to the live agent_memory_index database. Route every CLI
+# and direct SQL operation to amai_test and use isolated vector names if a helper touches Qdrant.
+source_db_dsn="${AMI_POSTGRES_DSN:-$(grep '^AMI_POSTGRES_DSN=' "$(dirname "$0")/../.env" | cut -d= -f2-)}"
+source_app_dsn="${AMI_APP_POSTGRES_DSN:-$source_db_dsn}"
+postgres_endpoint="${source_db_dsn%%\?*}"
+postgres_query=""
+if [[ "${source_db_dsn}" == *\?* ]]; then postgres_query="?${source_db_dsn#*\?}"; fi
+app_postgres_endpoint="${source_app_dsn%%\?*}"
+app_postgres_query=""
+if [[ "${source_app_dsn}" == *\?* ]]; then app_postgres_query="?${source_app_dsn#*\?}"; fi
+export AMI_PG_DB="amai_test"
+export AMI_POSTGRES_DSN="${postgres_endpoint%/*}/amai_test${postgres_query}"
+export AMI_APP_POSTGRES_DSN="${app_postgres_endpoint%/*}/amai_test${app_postgres_query}"
+export AMI_QDRANT_COLLECTION_CODE="${AMI_QDRANT_COLLECTION_CODE%_test}_test"
+export AMI_QDRANT_ALIAS_CODE="${AMI_QDRANT_ALIAS_CODE%_test}_test"
+export AMI_QDRANT_COLLECTION_MEMORY="${AMI_QDRANT_COLLECTION_MEMORY%_test}_test"
+export AMI_QDRANT_ALIAS_MEMORY="${AMI_QDRANT_ALIAS_MEMORY%_test}_test"
+dsn="${AMI_POSTGRES_DSN}"
+case "${dsn}" in
+  */amai_test|*/amai_test\?*) ;;
+  *) fail "refusing to run proof outside amai_test" ;;
+esac
+case "${dsn}" in
+  *agent_memory_index*) fail "refusing to use production database for proof" ;;
+esac
 
-step "bootstrap stack"
-./scripts/bootstrap_stack.sh >/dev/null
+suffix="$(amai_unique_suffix)"
+project_code="proof-forgetting-${suffix}"
+workspace_code="proof-forgetting-ws-${suffix}"
+namespace_code="proof-forgetting-${suffix}"
+isolated_repo_root="/tmp/amai-proof-repos/${project_code}"
+
+# Bootstrap only the isolated schema and fixtures; never start or migrate the live stack.
+step "prepare isolated test database amai_test"
+./scripts/prepare_isolated_test_fixtures.sh
+mkdir -p "${isolated_repo_root}"
+step "prepare isolated project ${project_code}"
+cargo run --quiet -- workspace ensure \
+  --code "${workspace_code}" \
+  --display-name "Isolated forgetting proof ${suffix}" >/dev/null
+cargo run --quiet -- project register \
+  --code "${project_code}" \
+  --display-name "Isolated forgetting proof ${suffix}" \
+  --repo-root "${isolated_repo_root}" \
+  --default-branch main \
+  --workspace "${workspace_code}" \
+  --visibility-scope project_shared >/dev/null
 
 step "ensure namespace ${namespace_code}"
 cargo run --quiet -- namespace ensure \
@@ -1211,16 +1254,111 @@ compaction_job_kind="$(printf '%s' "${compaction_job_output}" | jq -r '.job_kind
 [[ "${compaction_job_kind}" == "compaction_job" ]] || fail "unexpected compaction job kind: ${compaction_job_kind}"
 step "compaction_job surfaced (pass)"
 
-step "verify summarization_job surface is materialized"
+# ────────────────────────────────────────────────────────────────────────
+# 10. Materialized, traceable episode summaries (fixtures stay in this namespace)
+# ────────────────────────────────────────────────────────────────────────
+step "create three eligible episode source items for summarization proof"
+summary_episode_key="proof-summary-episode-${suffix}"
+psql "${dsn}" -v ON_ERROR_STOP=1 \
+  -v project_code="${project_code}" \
+  -v namespace_code="${namespace_code}" \
+  -v episode_key="${summary_episode_key}" \
+  -v suffix="${suffix}" <<'SQL'
+INSERT INTO ami.memory_items(
+    workspace_id, project_id, namespace_id, visibility_scope,
+    item_kind, title, summary, body, sensitivity_class,
+    truth_state, trust_state, verification_state, lifecycle_state,
+    source_event_ids, artifact_refs, message_refs, evidence_span,
+    derivation_kind, observed_at_epoch_ms, recorded_at_epoch_ms,
+    valid_from_epoch_ms, object_version, causation_id, correlation_id,
+    utility_score, freshness_score, retention_class, decay_policy,
+    consolidation_status, metadata, created_at
+)
+SELECT
+    w.workspace_id, p.project_id, n.namespace_id, p.visibility_scope,
+    'task',
+    'Proof episode item ' || source_index,
+    'Proof episode summary ' || source_index,
+    'Proof episode body content ' || source_index,
+    'public',
+    'current', 'verified', 'verified', 'hot',
+    jsonb_build_array('proof-summary-event-' || :'suffix' || '-' || source_index),
+    '[]'::jsonb, '[]'::jsonb, '{}'::jsonb,
+    'operator_write', 1000, 1000, 1000, 1,
+    'proof-summary-cause-' || :'suffix' || '-' || source_index,
+    'proof-summary-correlation-' || :'suffix' || '-' || source_index,
+    0.7, 0.9, 'durable', 'retain_forever', 'active',
+    jsonb_build_object(
+        'session_id', :'episode_key',
+        'source_kind', 'proof_forgetting_consolidation'
+    ),
+    now() - interval '2 days'
+FROM ami.projects p
+JOIN ami.workspaces w ON w.workspace_id = p.workspace_id
+JOIN ami.namespaces n ON n.project_id = p.project_id
+CROSS JOIN generate_series(1, 3) AS source_index
+WHERE p.code = :'project_code'
+  AND n.code = :'namespace_code';
+SQL
+
+step "verify summarization_job executes the configured episode summarizer"
 summarization_job_output="$(cargo run --quiet -- memory run-job \
   --project "${project_code}" \
   --namespace "${namespace_code}" \
   --job-kind summarization_job)"
 summarization_job_kind="$(printf '%s' "${summarization_job_output}" | jq -r '.job_kind')"
-summarization_job_actions="$(printf '%s' "${summarization_job_output}" | jq '.action_count')"
+summarization_job_contract="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.contract_version // empty')"
+summarization_job_algorithm="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.algorithm // empty')"
+summarization_job_version="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.summary_version // empty')"
+summarization_job_lock="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.lock_acquired // false')"
+summarization_created="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.summaries_created // 0')"
+summarization_source_count="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.source_items_summarized // 0')"
+summarization_card_id="$(printf '%s' "${summarization_job_output}" | jq -r '.summarization.summary_card_ids[0] // empty')"
 [[ "${summarization_job_kind}" == "summarization_job" ]] || fail "unexpected summarization job kind: ${summarization_job_kind}"
-[[ "${summarization_job_actions}" == "0" ]] || fail "summarization_job should currently be explicit no-op, got actions: ${summarization_job_actions}"
-step "summarization_job surfaced as explicit no-op (pass)"
+[[ "${summarization_job_contract}" == "episode-summarization-v1" ]] || fail "missing episode summarization report contract: ${summarization_job_contract}"
+[[ "${summarization_job_algorithm}" == "deterministic_extractive_digest" ]] || fail "unexpected episode summarization algorithm: ${summarization_job_algorithm}"
+[[ -n "${summarization_job_version}" ]] || fail "missing configured episode summary version"
+[[ "${summarization_job_lock}" == "true" ]] || fail "summarization_job did not acquire its scope lock"
+[[ "${summarization_created}" == "1" ]] || fail "summarization_job must create exactly one episode summary, got: ${summarization_created}"
+[[ "${summarization_source_count}" == "3" ]] || fail "summarization_job must cite three source items, got: ${summarization_source_count}"
+[[ -n "${summarization_card_id}" ]] || fail "summarization_job did not return the created summary card id"
+
+summary_card_state="$(psql "${dsn}" -tA -v ON_ERROR_STOP=1 -c "
+  SELECT derivation_kind || ':' || truth_state || ':' || verification_state || ':' || status
+         || ':' || jsonb_array_length(provenance->'source_memory_item_ids')
+  FROM ami.memory_cards
+  WHERE memory_card_id = '${summarization_card_id}'
+    AND provenance->>'source_kind' = 'memory_episode_summarization'
+    AND provenance->>'episode_group_key' = 'metadata:session_id:${summary_episode_key}'
+")"
+[[ "${summary_card_state}" == "summary:current:raw:active:3" ]] || fail "unexpected summary card state/provenance: ${summary_card_state}"
+summary_source_integrity="$(psql "${dsn}" -tA -v ON_ERROR_STOP=1 -c "
+  SELECT COUNT(*)
+  FROM ami.memory_items mi
+  JOIN ami.projects p USING(project_id)
+  JOIN ami.namespaces n USING(namespace_id)
+  WHERE p.code = '${project_code}'
+    AND n.code = '${namespace_code}'
+    AND mi.metadata->>'session_id' = '${summary_episode_key}'
+    AND mi.truth_state = 'current'
+    AND mi.consolidation_status = 'active'
+    AND mi.retention_class = 'durable'
+    AND mi.decay_policy = 'retain_forever'
+    AND mi.superseded_by_memory_item_id IS NULL
+")"
+[[ "${summary_source_integrity}" == "3" ]] || fail "summarization mutated protected source items: ${summary_source_integrity} remain intact"
+step "episode summary is active, provenance-complete, and source-preserving (pass)"
+
+step "verify repeated summarization does not create duplicates"
+summarization_repeat_output="$(cargo run --quiet -- memory run-job \
+  --project "${project_code}" \
+  --namespace "${namespace_code}" \
+  --job-kind summarization_job)"
+summarization_repeat_created="$(printf '%s' "${summarization_repeat_output}" | jq -r '.summarization.summaries_created // -1')"
+summarization_repeat_refreshed="$(printf '%s' "${summarization_repeat_output}" | jq -r '.summarization.summaries_refreshed // -1')"
+[[ "${summarization_repeat_created}" == "0" ]] || fail "idempotent summarization created duplicates: ${summarization_repeat_created}"
+[[ "${summarization_repeat_refreshed}" == "0" ]] || fail "unchanged summary was refreshed unnecessarily: ${summarization_repeat_refreshed}"
+step "episode summarization is idempotent (pass)"
 
 # ────────────────────────────────────────────────────────────────────────
 # 11. Stale knowledge doesn't resurface: pruned items excluded from live DB query

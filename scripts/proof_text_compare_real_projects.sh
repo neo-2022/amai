@@ -2,6 +2,12 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_root}"
+AMAI_PROOF_REPO_ROOT="${repo_root}"
+
+source "${AMAI_PROOF_REPO_ROOT}/scripts/load_env.sh"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 art_repo_root="$(cd "${repo_root}/../Art" && pwd)"
 cases_file="${repo_root}/fixtures/real_project_text_compare_cases.jsonl"
 art_project_code="art"

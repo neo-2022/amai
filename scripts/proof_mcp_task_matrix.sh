@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# These proofs share the amai_test database with parallel agents. Serialize the
+# complete proof window with test_isolated.sh so migrations, fixtures, deadlock
+# counters and cleanup from different worklines cannot overlap. Nested proof
+# helpers inherit the lock-held marker and do not deadlock on a second flock.
+if [[ "${AMAI_TEST_ISOLATED_LOCK_HELD:-0}" != "1" ]]; then
+  export AMAI_TEST_ISOLATED_LOCK_HELD=1
+  exec flock --exclusive "${TMPDIR:-/tmp}/amai-test-isolated.lock" "$0" "$@"
+fi
+
 cd "$(dirname "$0")/.."
 source "./scripts/stage2_fixture_roots.sh"
 stage2_prepare_fixture_roots "$PWD"
 source "./scripts/load_env.sh"
+
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -157,6 +170,10 @@ SQL
 
 ./scripts/benchmark_contamination_preflight.sh --strict-heavy
 ./scripts/bootstrap_stack.sh
+# bootstrap_stack.sh loads .env in its child shell; initialize the edge cache using
+# this proof process's isolated AMAI_EDGE_CACHE_PATH as well, or a fresh cache DB can
+# exist without its schema when the MCP context-pack lane first attempts a read.
+cargo run --release --quiet -- bootstrap stack
 
 psql "$AMI_POSTGRES_DSN" <<'SQL' >/dev/null
 DELETE FROM ami.observability_snapshots
@@ -288,7 +305,11 @@ printf '%s\n' "$universe_output" | jq -e '.mcp_task_matrix.measured_approval.sta
 observe_output="$(cargo run --release --quiet -- observe snapshot)"
 second_live_candidate_run_id="$(printf '%s\n' "$live_output_second" | jq -r '.mcp_task_matrix.statistics.candidate_run_id')"
 printf '%s\n' "$observe_output" | jq -e '.latest_mcp_task_matrix.mcp_task_matrix.matrix == "live_mcpbench_local"' >/dev/null
-printf '%s\n' "$observe_output" | jq -e '._observability.scope_project_code == "amai" and ._observability.scope_namespace_code == "observe"' >/dev/null
+# The top-level observe snapshot follows the active working line, which may belong to
+# another project. Keep the namespace contract strict without assuming the operator's
+# current project is always `amai` during an isolated proof run.
+printf '%s\n' "$observe_output" | jq -e '._observability.scope_project_code | type == "string" and length > 0' >/dev/null
+printf '%s\n' "$observe_output" | jq -e '._observability.scope_namespace_code == "observe"' >/dev/null
 printf '%s\n' "$observe_output" | jq -e --arg run_id "$second_live_candidate_run_id" '.latest_mcp_task_matrix._observability.source_event_id == $run_id' >/dev/null
 printf '%s\n' "$observe_output" | jq -e '.latest_mcp_task_matrix._observability.scope_project_code == "amai"' >/dev/null
 printf '%s\n' "$observe_output" | jq -e '.latest_mcp_task_matrix._observability.scope_namespace_code == "live_mcpbench_local"' >/dev/null
@@ -308,7 +329,41 @@ printf '%s\n' "$observe_output" | jq -e '
 printf '%s\n' "$observe_output" | jq -e '.latest_mcp_task_matrix_raw_latest.mcp_task_matrix.matrix == "mcp_universe_local"' >/dev/null
 printf '%s\n' "$observe_output" | jq -e '.latest_mcp_task_matrix_raw_latest.mcp_task_matrix.measured_approval.state == "blocked_statistics_incomplete"' >/dev/null
 
-mcp_verify_output="$(cargo run --release --quiet -- verify mcp \
+# Seed a current, isolated working line in the synthetic project's own scope before
+# verify mcp invokes the mandatory continuity-startup tool. The checked-in fixture
+# runtime artifact is intentionally historical and can carry a stale contract hash;
+# the fresh handoff plus startup materializes an auditable current artifact instead
+# of weakening the authoritative runtime audit.
+proof_agent_scope="mcp::proof::task-matrix-$(cat /proc/sys/kernel/random/uuid)"
+proof_handoff_details="${tmp_dir}/mcp-verify-continuity-seed.md"
+# continuity handoff writes its local artifact under AMAI_REPO_ROOT. Point that
+# variable at a valid temporary Amai root so this synthetic proof cannot overwrite
+# state/continuity-imports/<project>/live-handoff.md in the shared operator worktree.
+proof_amai_repo_root="${tmp_dir}/amai-repo-root"
+mkdir -p "${proof_amai_repo_root}/scripts"
+ln -s "${AMAI_PROOF_REPO_ROOT}/Cargo.toml" "${proof_amai_repo_root}/Cargo.toml"
+ln -s "${AMAI_PROOF_REPO_ROOT}/compose.yaml" "${proof_amai_repo_root}/compose.yaml"
+ln -s "${AMAI_PROOF_REPO_ROOT}/scripts/run_mcp_stdio.sh" "${proof_amai_repo_root}/scripts/run_mcp_stdio.sh"
+ln -s "${AMAI_PROOF_REPO_ROOT}/config" "${proof_amai_repo_root}/config"
+printf '%s\n' "Synthetic MCP verification seed for the isolated task-matrix proof." >"${proof_handoff_details}"
+(
+  # Run from the synthetic project root and override Amai's local repo root so
+  # continuity artifacts are materialized only under the temporary proof root.
+  cd "${AMAI_STAGE2_PROJECT_ALPHA_ROOT}"
+  AMAI_REPO_ROOT="${proof_amai_repo_root}" AMAI_AGENT_SCOPE="${proof_agent_scope}" "${AMAI_PROOF_REPO_ROOT}/target/release/amai" continuity handoff \
+    --project project_alpha \
+    --namespace continuity \
+    --headline "MCP task-matrix verification seed" \
+    --next-step "Materialize current continuity runtime state before the MCP verification contract." \
+    --details-file "${proof_handoff_details}" >/dev/null
+  AMAI_REPO_ROOT="${proof_amai_repo_root}" AMAI_AGENT_SCOPE="${proof_agent_scope}" "${AMAI_PROOF_REPO_ROOT}/target/release/amai" continuity startup \
+    --project project_alpha \
+    --repo-root "${AMAI_STAGE2_PROJECT_ALPHA_ROOT}" \
+    --namespace continuity \
+    --json >/dev/null
+)
+
+mcp_verify_output="$(AMAI_REPO_ROOT="${proof_amai_repo_root}" AMAI_AGENT_SCOPE="${proof_agent_scope}" cargo run --release --quiet -- verify mcp \
   --project project_alpha \
   --namespace review \
   --query "shared_runtime_marker" \

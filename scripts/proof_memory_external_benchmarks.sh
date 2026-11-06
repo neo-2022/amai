@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/scripts/prepare_external_memory_bench_target.sh"
 
 validate_memory_manifest() {
   local manifest="$1"
@@ -68,6 +69,7 @@ echo "== Amai external memory benchmarks: preflight =="
 cargo run -- benchmark external-check
 cargo run -- benchmark external-datasets
 
+if [[ "${AMAI_EXTERNAL_BENCH_SMOKE_ONLY:-0}" != "1" ]]; then
 echo "== Download datasets (LongMemEval, MemoryAgentBench, LoCoMo) =="
 cargo run -- benchmark external-download --dataset longmemeval_oracle
 cargo run -- benchmark external-download --dataset longmemeval_s_cleaned
@@ -127,6 +129,10 @@ validate_memory_manifest \
 echo "== AMA-Bench status =="
 echo "AMA-Bench normalized cases and bounded runtime+baseline-score evidence are materialized from the manual HF dataset install; full dataset runtime and benchmark-grade maturity remain separate gaps."
 
+else
+  echo "== Smoke-only mode: skip full dataset downloads, adapters and manifests; run the synthetic runtime+score proof =="
+fi
+
 echo "== Synthetic runtime + baseline score smoke =="
 SMOKE_DIR="$REPO_ROOT/tmp/external-memory-smoke"
 SMOKE_CASES="$SMOKE_DIR/cases.jsonl"
@@ -141,14 +147,15 @@ cat >"$SMOKE_CASES" <<'JSONL'
 {"bench":"longmemeval","dataset":"synthetic_external_memory_smoke","case_id":"smoke-001","question":"How long is Alice's commute to the office?","context":"Session 1\nAlice said her commute to the office usually takes 42 minutes each way.","answer":"42 minutes each way","metadata":{"proof_scope":"synthetic_runtime_score_smoke"}}
 JSONL
 cat >"$SMOKE_REQUESTS" <<'JSONL'
-{"case_id":"smoke-001","question":"How long is Alice's commute to the office?","context":"Session 1\nAlice said her commute to the office usually takes 42 minutes each way.","prompt":"Context:\nSession 1\nAlice said her commute to the office usually takes 42 minutes each way.\n\nQuestion: How long is Alice's commute to the office?\nAnswer:"}
+{"bench":"longmemeval","dataset":"synthetic_external_memory_smoke","case_id":"smoke-001","question":"How long is Alice's commute to the office?","context":"Session 1\nAlice said her commute to the office usually takes 42 minutes each way.","prompt":"Context:\nSession 1\nAlice said her commute to the office usually takes 42 minutes each way.\n\nQuestion: How long is Alice's commute to the office?\nAnswer:"}
 JSONL
 
+prepare_external_memory_bench_target "$REPO_ROOT" "external_memory_smoke"
 cargo run -- benchmark external-memory-run \
   --requests "$SMOKE_REQUESTS" \
   --predictions "$SMOKE_PREDICTIONS" \
-  --project amai \
-  --namespace external_memory_smoke \
+  --project "$AMAI_EXTERNAL_MEMORY_BENCH_PROJECT" \
+  --namespace "external_memory_smoke" \
   --status "$SMOKE_STATUS"
 cargo run -- benchmark external-memory-score \
   --cases "$SMOKE_CASES" \

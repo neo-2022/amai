@@ -143,6 +143,7 @@ assert_startup_contract() {
     .startup_contract.startup_execution_gate_enforcement.required_action_kind_field == "required_action_kind_when_resume_required" and
     .startup_contract.startup_execution_gate_enforcement.no_silent_drop_field == "no_silent_drop" and
     .startup_contract.startup_execution_gate_enforcement.required_action_kind_resume_required_value == "resume_required_return_task" and
+    .startup_contract.startup_execution_gate_enforcement.required_task_set_nonempty_when_resume_required == true and
     .startup_contract.runtime_state_artifact.inspection_fallback_cli.command == "continuity startup-state" and
     .startup_contract.runtime_state_artifact.inspection_fallback_cli.shell_command == "./scripts/continuity_startup_state.sh" and
     (.startup_contract.required_summary_fields | index("required_task_set") != null) and

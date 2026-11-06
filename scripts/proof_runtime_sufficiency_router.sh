@@ -4,6 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source ./scripts/load_env.sh
 
+AMAI_PROOF_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
+"${AMAI_PROOF_REPO_ROOT}/scripts/prepare_isolated_test_fixtures.sh"
+
 ./scripts/proof_stage2_setup.sh >/tmp/amai-proof-runtime-sufficiency-router-setup.log
 
 dsn="${AMI_POSTGRES_DSN}"

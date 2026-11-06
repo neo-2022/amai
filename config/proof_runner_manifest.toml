@@ -1,0 +1,7 @@
+# Canonical Amai proof manifest.
+# Intentionally contains zero enabled entrypoints. Do not enable a test until its
+# exact source-tree hash, endpoint profile, side-effect declaration, architect review,
+# security/Council gate, and owner authorization are recorded.
+schema_version = 1
+
+[entrypoints]
