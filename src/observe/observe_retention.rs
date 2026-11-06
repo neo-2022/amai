@@ -166,10 +166,10 @@ pub(super) fn collect_artifact_cleanup_summary(
     if !apply {
         let mut current =
             artifact_cleanup::run_cleanup(repo_root, false, auto_only, limit, aggressive, target)?;
-        if let Some(last_apply) = existing_last_apply {
-            if let Some(object) = current["artifact_cleanup"].as_object_mut() {
-                object.insert("last_apply".to_string(), last_apply);
-            }
+        if let Some(last_apply) = existing_last_apply
+            && let Some(object) = current["artifact_cleanup"].as_object_mut()
+        {
+            object.insert("last_apply".to_string(), last_apply);
         }
         return Ok(current);
     }
@@ -193,10 +193,10 @@ pub(super) fn collect_artifact_cleanup_summary(
     } else {
         existing_last_apply.unwrap_or(Value::Null)
     };
-    if let Some(object) = current["artifact_cleanup"].as_object_mut() {
-        if !last_apply.is_null() {
-            object.insert("last_apply".to_string(), last_apply);
-        }
+    if let Some(object) = current["artifact_cleanup"].as_object_mut()
+        && !last_apply.is_null()
+    {
+        object.insert("last_apply".to_string(), last_apply);
     }
     Ok(current)
 }

@@ -16,6 +16,8 @@ pub(super) const DASHBOARD_EXACT_CLIENT_LIMITS_SHARED_CACHE_VERSION: &str =
 pub(super) const DASHBOARD_TOKEN_EVENTS_SHARED_CACHE_RELATIVE_PATH: &str =
     "state/token_budget/dashboard_token_events_cache.json";
 pub(super) const DASHBOARD_TOKEN_EVENTS_SHARED_CACHE_VERSION: &str =
+    "dashboard-token-events-cache-v4";
+pub(super) const DASHBOARD_TOKEN_EVENTS_SHARED_CACHE_LEGACY_VERSION: &str =
     "dashboard-token-events-cache-v2";
 pub(super) const DASHBOARD_TOKEN_EVENTS_INVALIDATION_SHARED_CACHE_RELATIVE_PATH: &str =
     "state/token_budget/dashboard_token_events_invalidation.json";
@@ -24,7 +26,7 @@ pub(super) const DASHBOARD_TOKEN_EVENTS_INVALIDATION_SHARED_CACHE_VERSION: &str 
 pub(super) const DASHBOARD_CURRENT_SESSION_EVENTS_SHARED_CACHE_RELATIVE_PATH: &str =
     "state/token_budget/dashboard_current_session_events_cache.json";
 pub(super) const DASHBOARD_CURRENT_SESSION_EVENTS_SHARED_CACHE_VERSION: &str =
-    "dashboard-current-session-events-cache-v2";
+    "dashboard-current-session-events-cache-v3";
 pub(super) const CONTINUITY_RESTORE_OBSERVED_DEDUPE_SHARED_CACHE_RELATIVE_PATH: &str =
     "state/token_budget/continuity_restore_observed_dedupe.json";
 pub(super) const CONTINUITY_RESTORE_OBSERVED_DEDUPE_SHARED_CACHE_VERSION: &str =

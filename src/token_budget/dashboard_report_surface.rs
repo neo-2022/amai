@@ -28,21 +28,40 @@ pub(super) fn build_dashboard_current_session_statement_preview(
     )
 }
 
+pub(super) struct DashboardReadOnlyStatementSurfaceInput<'a> {
+    pub(super) profile: &'a ResolvedProfile,
+    pub(super) contract: &'a TokenBudgetContractConfig,
+    pub(super) rollout_observations: &'a [codex_threads::RolloutAssistantGenerationObservation],
+    pub(super) current_session_summary: &'a Value,
+    pub(super) session_events: &'a [TokenBudgetEvent],
+    pub(super) current_session_assistant_scope: Option<&'a AssistantGenerationScopeObservation>,
+    pub(super) rolling_window_summary: &'a Value,
+    pub(super) rolling_window_events: &'a [TokenBudgetEvent],
+    pub(super) rolling_window_assistant_scope: Option<&'a AssistantGenerationScopeObservation>,
+    pub(super) lifetime_summary: &'a Value,
+    pub(super) lifetime_events: &'a [TokenBudgetEvent],
+    pub(super) lifetime_assistant_scope: Option<&'a AssistantGenerationScopeObservation>,
+    pub(super) client_budget_target_percent: u64,
+}
+
 pub(super) fn build_dashboard_read_only_statement_surfaces(
-    profile: &ResolvedProfile,
-    contract: &TokenBudgetContractConfig,
-    rollout_observations: &[codex_threads::RolloutAssistantGenerationObservation],
-    current_session_summary: &Value,
-    session_events: &[TokenBudgetEvent],
-    current_session_assistant_scope: Option<&AssistantGenerationScopeObservation>,
-    rolling_window_summary: &Value,
-    rolling_window_events: &[TokenBudgetEvent],
-    rolling_window_assistant_scope: Option<&AssistantGenerationScopeObservation>,
-    lifetime_summary: &Value,
-    lifetime_events: &[TokenBudgetEvent],
-    lifetime_assistant_scope: Option<&AssistantGenerationScopeObservation>,
-    client_budget_target_percent: u64,
+    input: DashboardReadOnlyStatementSurfaceInput<'_>,
 ) -> DashboardReadOnlyStatementSurfaces {
+    let DashboardReadOnlyStatementSurfaceInput {
+        profile,
+        contract,
+        rollout_observations,
+        current_session_summary,
+        session_events,
+        current_session_assistant_scope,
+        rolling_window_summary,
+        rolling_window_events,
+        rolling_window_assistant_scope,
+        lifetime_summary,
+        lifetime_events,
+        lifetime_assistant_scope,
+        client_budget_target_percent,
+    } = input;
     let current_session_statement_preview = build_dashboard_current_session_statement_preview(
         current_session_summary,
         session_events,

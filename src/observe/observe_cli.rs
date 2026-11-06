@@ -29,7 +29,9 @@ pub async fn print_regression_explain(
 }
 
 pub async fn print_snapshot_preview(cfg: &AppConfig) -> Result<()> {
-    maybe_cleanup_local_artifacts().await?;
+    if !super::observe_runtime_support::observe_refresh_read_only_mode_enabled() {
+        maybe_cleanup_local_artifacts().await?;
+    }
     let snapshot = collect_snapshot_preview(cfg).await?;
     println!("{}", serde_json::to_string_pretty(&snapshot)?);
     Ok(())

@@ -577,8 +577,16 @@ pub(super) async fn sync_rollout_assistant_generation_for_events(
     events: &[TokenBudgetEvent],
     observations: &[codex_threads::RolloutAssistantGenerationObservation],
 ) -> Result<bool> {
+    sync_rollout_assistant_generation_for_event_refs(db, events.iter(), observations).await
+}
+
+pub(super) async fn sync_rollout_assistant_generation_for_event_refs<'a>(
+    db: &Client,
+    events: impl IntoIterator<Item = &'a TokenBudgetEvent>,
+    observations: &[codex_threads::RolloutAssistantGenerationObservation],
+) -> Result<bool> {
     let target_context_pack_ids = events
-        .iter()
+        .into_iter()
         .filter(|event| {
             event.traffic_class == "live"
                 && event.measurement_scope == "retrieval_lower_bound"
@@ -639,8 +647,16 @@ pub(super) async fn sync_context_pack_tool_overhead_for_events(
     repo_root: &Path,
     events: &[TokenBudgetEvent],
 ) -> Result<bool> {
+    sync_context_pack_tool_overhead_for_event_refs(db, repo_root, events.iter()).await
+}
+
+pub(super) async fn sync_context_pack_tool_overhead_for_event_refs<'a>(
+    db: &Client,
+    repo_root: &Path,
+    events: impl IntoIterator<Item = &'a TokenBudgetEvent>,
+) -> Result<bool> {
     let target_events = events
-        .iter()
+        .into_iter()
         .filter(|event| {
             event.snapshot_kind == "token_budget_event"
                 && event.snapshot_id.is_some()
@@ -854,8 +870,16 @@ pub(super) async fn sync_continuity_pre_amai_baseline_for_events(
     repo_root: &Path,
     events: &[TokenBudgetEvent],
 ) -> Result<bool> {
+    sync_continuity_pre_amai_baseline_for_event_refs(db, repo_root, events.iter()).await
+}
+
+pub(super) async fn sync_continuity_pre_amai_baseline_for_event_refs<'a>(
+    db: &Client,
+    repo_root: &Path,
+    events: impl IntoIterator<Item = &'a TokenBudgetEvent>,
+) -> Result<bool> {
     let targets = events
-        .iter()
+        .into_iter()
         .filter(|event| is_live_continuity_restore_event(event))
         .filter(|event| {
             event.naive_tokens == 0
@@ -1248,7 +1272,22 @@ pub(super) async fn derive_rollout_assistant_generation_scope(
 }
 
 pub(super) fn dashboard_report_events_signature(events: &[TokenBudgetEvent]) -> String {
-    let mut buffer = String::new();
+    dashboard_report_events_signature_from_iter(events.iter())
+}
+
+pub(super) fn dashboard_report_events_signature_from_indices(
+    events: &[TokenBudgetEvent],
+    indices: &[usize],
+) -> String {
+    dashboard_report_events_signature_from_iter(indices.iter().map(|index| &events[*index]))
+}
+
+fn dashboard_report_events_signature_from_iter<'a>(
+    events: impl IntoIterator<Item = &'a TokenBudgetEvent>,
+) -> String {
+    // Stream the identical framed fields into SHA-256. Buffering the entire lifetime event
+    // signature in a String duplicated hundreds of bytes per event at dashboard peak memory.
+    let mut hasher = Sha256::new();
     for event in events {
         let parts = [
             event.created_at_epoch_ms.to_string(),
@@ -1297,10 +1336,10 @@ pub(super) fn dashboard_report_events_signature(events: &[TokenBudgetEvent]) -> 
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
         ];
-        buffer.push_str(&parts.join("\\u{1f}"));
-        buffer.push('\u{1e}');
+        hasher.update(parts.join("\\u{1f}").as_bytes());
+        hasher.update([0x1e]);
     }
-    hex_sha256(buffer.as_bytes())
+    hex::encode(hasher.finalize())
 }
 
 pub(super) fn dashboard_report_assistant_scope_signature(
@@ -1667,9 +1706,9 @@ pub(super) fn assistant_scope_is_materialized(scope: &AssistantGenerationScopeOb
             .is_empty()
 }
 
-pub(super) fn materialized_assistant_scope<'a>(
-    scope: &'a AssistantGenerationScopeObservation,
-) -> Option<&'a AssistantGenerationScopeObservation> {
+pub(super) fn materialized_assistant_scope(
+    scope: &AssistantGenerationScopeObservation,
+) -> Option<&AssistantGenerationScopeObservation> {
     assistant_scope_is_materialized(scope).then_some(scope)
 }
 
@@ -1789,7 +1828,7 @@ pub(crate) async fn record_continuity_restore_observed_event_with_config(
     );
     let step_started = Instant::now();
     if let Some(materialization) = continuity_pre_amai_baseline_materialization(
-        &tokenizer,
+        tokenizer,
         project_code,
         namespace_code,
         latest_scoped_continuity_snapshot_before(
@@ -1832,7 +1871,7 @@ pub(crate) async fn record_continuity_restore_observed_event_with_config(
         &format!("project={} namespace={}", project_code, namespace_code),
     );
     let _ = write_continuity_restore_observed_dedupe_cache(
-        &repo_root,
+        repo_root,
         project_code,
         namespace_code,
         source_kind,

@@ -52,16 +52,31 @@ pub(crate) fn live_turn_token_budget_events(
     matched
 }
 
+pub(crate) struct CurrentLiveTurnSurfaceArgs<'a> {
+    pub(crate) repo_root: &'a Path,
+    pub(crate) db: &'a Client,
+    pub(crate) events: &'a [TokenBudgetEvent],
+    pub(crate) client_live_meter_observation:
+        Option<&'a codex_threads::RolloutClientMeterObservation>,
+    pub(crate) client_live_meter_binding_hint: Option<&'a str>,
+    pub(crate) measurement: &'a MeasurementConfig,
+    pub(crate) contract: &'a TokenBudgetContractConfig,
+    pub(crate) rollout_observations: &'a [codex_threads::RolloutAssistantGenerationObservation],
+}
+
 pub(crate) async fn build_current_live_turn_surface(
-    repo_root: &Path,
-    db: &Client,
-    events: &[TokenBudgetEvent],
-    client_live_meter_observation: Option<&codex_threads::RolloutClientMeterObservation>,
-    client_live_meter_binding_hint: Option<&str>,
-    measurement: &MeasurementConfig,
-    contract: &TokenBudgetContractConfig,
-    rollout_observations: &[codex_threads::RolloutAssistantGenerationObservation],
+    args: CurrentLiveTurnSurfaceArgs<'_>,
 ) -> Result<Value> {
+    let CurrentLiveTurnSurfaceArgs {
+        repo_root,
+        db,
+        events,
+        client_live_meter_observation,
+        client_live_meter_binding_hint,
+        measurement,
+        contract,
+        rollout_observations,
+    } = args;
     let Some(observation) = client_live_meter_observation else {
         return Ok(json!({
             "status": "missing",
@@ -233,32 +248,33 @@ pub(crate) async fn collect_report(
         .to_str()
         .ok_or_else(|| anyhow!("repo_root must be valid UTF-8"))?;
     let rollout_observations = rollout_assistant_generation_observations_for_repo(repo_root)?;
-    let mut events = if limit.is_some() {
-        load_events(db, include_verify_events, limit).await?
+    let session_gap_ms = profile.session_gap_minutes.saturating_mul(60_000) as i64;
+    let mut events = if let Some(event_limit) = limit {
+        let mut loaded = load_events(db, include_verify_events, Some(event_limit)).await?;
+        loaded.sort_by_key(|event| event.created_at_epoch_ms);
+        std::sync::Arc::new(reconcile_followup_recovery_owned(loaded, session_gap_ms))
     } else {
-        load_dashboard_token_events(db, repo_root, include_verify_events).await?
+        load_dashboard_token_events_shared(db, repo_root, include_verify_events, session_gap_ms)
+            .await?
     };
-    events.sort_by_key(|event| event.created_at_epoch_ms);
-    let mut events =
-        reconcile_followup_recovery(&events, profile.session_gap_minutes as i64 * 60_000);
     let now_epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock before unix epoch")?
         .as_millis() as i64;
-    let session_gap_ms = profile.session_gap_minutes.saturating_mul(60_000) as i64;
     let public_savings_window = resolve_public_savings_window_contract(&config, repo_root)?;
-    let mut session_events = current_session_events(&events, session_gap_ms);
-    let mut rolling_window_events = profile
+    let mut session_events = if limit.is_none() {
+        current_session_events_shared(&events, session_gap_ms)
+    } else {
+        std::sync::Arc::new(current_session_events(&events, session_gap_ms))
+    };
+    // The event vector is sorted by created_at_epoch_ms; represent the rolling window as a
+    // suffix slice instead of cloning the entire selected window into a second Vec.
+    let mut rolling_window_start = profile
         .rolling_window_hours
         .map(|hours| {
-            let lower_bound = now_epoch_ms.saturating_sub((hours as i64).saturating_mul(3_600_000));
-            events
-                .iter()
-                .filter(|event| event.created_at_epoch_ms >= lower_bound)
-                .cloned()
-                .collect::<Vec<_>>()
+            rolling_window_start_index_for_sorted_events(&events, now_epoch_ms, hours as i64)
         })
-        .unwrap_or_default();
+        .unwrap_or(events.len());
     let tool_overhead_changed =
         sync_context_pack_tool_overhead_for_events(db, repo_root, &events).await?;
     let assistant_generation_changed =
@@ -266,33 +282,31 @@ pub(crate) async fn collect_report(
     let continuity_baseline_changed =
         sync_continuity_pre_amai_baseline_for_events(db, repo_root, &events).await?;
     if tool_overhead_changed || assistant_generation_changed || continuity_baseline_changed {
-        let mut refreshed = if limit.is_some() {
-            load_events(db, include_verify_events, limit).await?
+        events = if let Some(event_limit) = limit {
+            let mut refreshed = load_events(db, include_verify_events, Some(event_limit)).await?;
+            refreshed.sort_by_key(|event| event.created_at_epoch_ms);
+            std::sync::Arc::new(reconcile_followup_recovery_owned(refreshed, session_gap_ms))
         } else {
-            load_dashboard_token_events(db, repo_root, include_verify_events).await?
+            load_dashboard_token_events_shared(db, repo_root, include_verify_events, session_gap_ms)
+                .await?
         };
-        refreshed.sort_by_key(|event| event.created_at_epoch_ms);
-        events =
-            reconcile_followup_recovery(&refreshed, profile.session_gap_minutes as i64 * 60_000);
-        session_events = current_session_events(&events, session_gap_ms);
-        rolling_window_events = profile
+        session_events = if limit.is_none() {
+            current_session_events_shared(&events, session_gap_ms)
+        } else {
+            std::sync::Arc::new(current_session_events(&events, session_gap_ms))
+        };
+        rolling_window_start = profile
             .rolling_window_hours
             .map(|hours| {
-                let lower_bound =
-                    now_epoch_ms.saturating_sub((hours as i64).saturating_mul(3_600_000));
-                events
-                    .iter()
-                    .filter(|event| event.created_at_epoch_ms >= lower_bound)
-                    .cloned()
-                    .collect::<Vec<_>>()
+                rolling_window_start_index_for_sorted_events(&events, now_epoch_ms, hours as i64)
             })
-            .unwrap_or_default();
+            .unwrap_or(events.len());
     }
 
     let current_session_assistant_scope =
         derive_rollout_assistant_generation_scope(db, &session_events).await?;
     let rolling_window_assistant_scope = if profile.rolling_window_hours.is_some() {
-        Some(derive_rollout_assistant_generation_scope(db, &rolling_window_events).await?)
+        Some(derive_rollout_assistant_generation_scope(db, &events[rolling_window_start..]).await?)
     } else {
         None
     };
@@ -309,16 +323,16 @@ pub(crate) async fn collect_report(
     let exact_client_limits_observation = dashboard_exact_client_rate_limits_resolution()
         .await?
         .observation;
-    let current_live_turn = build_current_live_turn_surface(
+    let current_live_turn = build_current_live_turn_surface(CurrentLiveTurnSurfaceArgs {
         repo_root,
         db,
-        &events,
-        client_live_meter_observation.as_ref(),
-        client_live_meter_binding_hint.as_deref(),
-        &config.measurement,
-        &config.contract,
-        &rollout_observations,
-    )
+        events: &events,
+        client_live_meter_observation: client_live_meter_observation.as_ref(),
+        client_live_meter_binding_hint: client_live_meter_binding_hint.as_deref(),
+        measurement: &config.measurement,
+        contract: &config.contract,
+        rollout_observations: &rollout_observations,
+    })
     .await?;
     let personal_agent_scope = current_workspace_personal_kpi_selector(db, repo_root, None).await?;
     let public_savings_window_events = personal_kpi_window_events_for_hours(
@@ -346,7 +360,7 @@ pub(crate) async fn collect_report(
     );
     let rolling_window_summary = if profile.rolling_window_hours.is_some() {
         summarize_events(
-            &rolling_window_events,
+            &events[rolling_window_start..],
             now_epoch_ms,
             &config.measurement,
             &config.contract,
@@ -373,23 +387,23 @@ pub(crate) async fn collect_report(
         Some(&client_live_meter),
         &public_savings_window,
     );
-    let agent_cycle_economics = build_agent_cycle_economics(
-        &config.measurement,
-        &config.contract,
+    let agent_cycle_economics = build_agent_cycle_economics(AgentCycleEconomicsInput {
+        measurement: &config.measurement,
+        contract: &config.contract,
         now_epoch_ms,
-        &session_events,
-        profile
+        current_session_events: &session_events,
+        rolling_window_events: profile
             .rolling_window_hours
-            .map(|_| rolling_window_events.as_slice()),
-        &events,
-        &profile.display_name,
-        &rollout_observations,
-        &current_session_assistant_scope,
-        rolling_window_assistant_scope
+            .map(|_| &events[rolling_window_start..]),
+        lifetime_events: &events,
+        rolling_window_label: &profile.display_name,
+        rollout_observations: &rollout_observations,
+        current_session_assistant_scope: &current_session_assistant_scope,
+        rolling_window_assistant_scope: rolling_window_assistant_scope
             .as_ref()
             .and_then(|scope| materialized_assistant_scope(scope)),
-        materialized_assistant_scope(&lifetime_assistant_scope),
-    );
+        lifetime_assistant_scope: materialized_assistant_scope(&lifetime_assistant_scope),
+    });
     let current_session_metering_freshness = build_metering_freshness_summary(
         &config.contract,
         &config.measurement,
@@ -401,7 +415,7 @@ pub(crate) async fn collect_report(
             &config.contract,
             &config.measurement,
             now_epoch_ms,
-            &rolling_window_events,
+            &events[rolling_window_start..],
         )
     } else {
         Value::Null
@@ -432,91 +446,93 @@ pub(crate) async fn collect_report(
         token_adjustments::build_adjustment_registry_json(repo_root, &config.contract);
     let infra_cost_profile =
         external_truth::build_infra_cost_profile_json(repo_root, &config.contract);
-    let current_session_statement_preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
+    let current_session_statement_preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
         now_epoch_ms,
-        &session_events,
-        &profile,
-        &current_session_summary,
-        &config.contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &current_session_metering_freshness,
-        &rollout_observations,
-        materialized_assistant_scope(&current_session_assistant_scope),
-    );
+        events: &session_events,
+        profile: &profile,
+        summary: &current_session_summary,
+        contract: &config.contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &current_session_metering_freshness,
+        rollout_observations: &rollout_observations,
+        assistant_scope: materialized_assistant_scope(&current_session_assistant_scope),
+    });
     let rolling_window_statement_preview = if profile.rolling_window_hours.is_some() {
-        build_statement_preview(
-            "rolling_window",
-            &format!("окно {}", profile.display_name),
+        build_statement_preview(StatementPreviewInput {
+            scope_code: "rolling_window",
+            scope_label: &format!("окно {}", profile.display_name),
             now_epoch_ms,
-            &rolling_window_events,
-            &profile,
-            &rolling_window_summary,
-            &config.contract,
-            &adjustment_registry,
-            &rate_card,
-            &reconciliation_contract,
-            &rolling_window_metering_freshness,
-            &rollout_observations,
-            rolling_window_assistant_scope
+            events: &events[rolling_window_start..],
+            profile: &profile,
+            summary: &rolling_window_summary,
+            contract: &config.contract,
+            adjustment_registry: &adjustment_registry,
+            rate_card: &rate_card,
+            reconciliation_contract: &reconciliation_contract,
+            metering_freshness: &rolling_window_metering_freshness,
+            rollout_observations: &rollout_observations,
+            assistant_scope: rolling_window_assistant_scope
                 .as_ref()
                 .and_then(|scope| materialized_assistant_scope(scope)),
-        )
+        })
     } else {
         Value::Null
     };
-    let lifetime_statement_preview = build_statement_preview(
-        "lifetime",
-        "всё время записи",
+    let lifetime_statement_preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "lifetime",
+        scope_label: "всё время записи",
         now_epoch_ms,
-        &events,
-        &profile,
-        &lifetime_summary,
-        &config.contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &lifetime_metering_freshness,
-        &rollout_observations,
-        materialized_assistant_scope(&lifetime_assistant_scope),
-    );
-    let current_session_reconciliation_preview = build_reconciliation_preview(
-        "current_session",
-        "текущая сессия",
-        &current_session_statement_preview,
-        &config.contract,
-        &external_truth_sources,
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+        events: &events,
+        profile: &profile,
+        summary: &lifetime_summary,
+        contract: &config.contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &lifetime_metering_freshness,
+        rollout_observations: &rollout_observations,
+        assistant_scope: materialized_assistant_scope(&lifetime_assistant_scope),
+    });
+    let current_session_reconciliation_preview =
+        build_reconciliation_preview(ReconciliationPreviewInput {
+            scope_code: "current_session",
+            scope_label: "текущая сессия",
+            statement_preview: &current_session_statement_preview,
+            contract: &config.contract,
+            external_sources: &external_truth_sources,
+            provider_usage_binding: &provider_usage_binding,
+            provider_invoice_binding: &provider_invoice_binding,
+            rate_card: &rate_card,
+        });
     let rolling_window_reconciliation_preview = if profile.rolling_window_hours.is_some() {
-        build_reconciliation_preview(
-            "rolling_window",
-            &format!("окно {}", profile.display_name),
-            &rolling_window_statement_preview,
-            &config.contract,
-            &external_truth_sources,
-            &provider_usage_binding,
-            &provider_invoice_binding,
-            &rate_card,
-        )
+        build_reconciliation_preview(ReconciliationPreviewInput {
+            scope_code: "rolling_window",
+            scope_label: &format!("окно {}", profile.display_name),
+            statement_preview: &rolling_window_statement_preview,
+            contract: &config.contract,
+            external_sources: &external_truth_sources,
+            provider_usage_binding: &provider_usage_binding,
+            provider_invoice_binding: &provider_invoice_binding,
+            rate_card: &rate_card,
+        })
     } else {
         Value::Null
     };
-    let lifetime_reconciliation_preview = build_reconciliation_preview(
-        "lifetime",
-        "всё время записи",
-        &lifetime_statement_preview,
-        &config.contract,
-        &external_truth_sources,
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let lifetime_reconciliation_preview =
+        build_reconciliation_preview(ReconciliationPreviewInput {
+            scope_code: "lifetime",
+            scope_label: "всё время записи",
+            statement_preview: &lifetime_statement_preview,
+            contract: &config.contract,
+            external_sources: &external_truth_sources,
+            provider_usage_binding: &provider_usage_binding,
+            provider_invoice_binding: &provider_invoice_binding,
+            rate_card: &rate_card,
+        });
     let margin_contract = build_margin_contract_json(
         &config.contract,
         &external_truth_sources,
@@ -639,7 +655,7 @@ pub(crate) async fn collect_report(
             }),
             "rolling_window",
             &format!("окно {}", profile.display_name),
-            &rolling_window_events,
+            &events[rolling_window_start..],
             &config.contract,
             include_verify_events,
         )?
@@ -891,14 +907,12 @@ pub(crate) async fn enrich_live_event_payload(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .is_none();
-        if turn_id_missing {
-            if let Ok(Some(observation)) =
+        if turn_id_missing
+            && let Ok(Some(observation)) =
                 codex_threads::latest_rollout_client_meter_observation_for_thread(&thread_id)
-            {
-                if !observation.turn_id.trim().is_empty() {
-                    node.insert("turn_id".to_string(), Value::String(observation.turn_id));
-                }
-            }
+            && !observation.turn_id.trim().is_empty()
+        {
+            node.insert("turn_id".to_string(), Value::String(observation.turn_id));
         }
     }
     node.insert(

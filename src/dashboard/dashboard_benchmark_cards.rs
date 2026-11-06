@@ -1168,9 +1168,7 @@ pub(super) fn build_benchmark_cards(snapshot: &Value) -> Vec<Value> {
     let procedural_with_summary = &procedural["benchmark_line_summaries"]["with_amai"];
     let procedural_without_summary =
         &procedural["benchmark_line_summaries"]["without_amai_but_measuring"];
-    let procedural_status = if procedural_total == 0 {
-        "waiting"
-    } else if !procedural_without_available {
+    let procedural_status = if procedural_total == 0 || !procedural_without_available {
         "waiting"
     } else if procedural_passed == procedural_total {
         "pass"
@@ -1460,29 +1458,27 @@ fn benchmark_statistics_card(
         promotion_state.is_some_and(|state| !known_promotion_law_state(state));
     let measured_approval_state_unexpected =
         measured_approval_state.is_some_and(|state| !known_measured_approval_state(state));
-    let status =
-        if statistics["statistics_version"].as_str().is_none() || sample_size.unwrap_or(0) == 0 {
-            "waiting"
-        } else if baseline_run_id.filter(|value| !value.is_empty()).is_none() {
-            "waiting"
-        } else if !promotion_law_materialized || !measured_approval_materialized {
-            "critical"
-        } else if promotion_state.is_none()
-            || measured_approval_state.is_none()
-            || promotion_state_unexpected
-            || measured_approval_state_unexpected
-        {
-            "critical"
-        } else if promotion_fail_closed == Some(true)
-            || measured_approval_fail_closed
-            || promotion_state == Some("blocked_benchmark_gates")
-            || measured_approval_state == Some("blocked_benchmark_gates")
-            || drift_status == "partially_measured"
-        {
-            "critical"
-        } else {
-            "pass"
-        };
+    let status = if statistics["statistics_version"].as_str().is_none()
+        || sample_size.unwrap_or(0) == 0
+        || baseline_run_id.filter(|value| !value.is_empty()).is_none()
+    {
+        "waiting"
+    } else if !promotion_law_materialized
+        || !measured_approval_materialized
+        || promotion_state.is_none()
+        || measured_approval_state.is_none()
+        || promotion_state_unexpected
+        || measured_approval_state_unexpected
+        || promotion_fail_closed == Some(true)
+        || measured_approval_fail_closed
+        || promotion_state == Some("blocked_benchmark_gates")
+        || measured_approval_state == Some("blocked_benchmark_gates")
+        || drift_status == "partially_measured"
+    {
+        "critical"
+    } else {
+        "pass"
+    };
     let headline_value = Some(if statistics["statistics_version"].as_str().is_none() {
         "ещё нет данных".to_string()
     } else if baseline_run_id.filter(|value| !value.is_empty()).is_none() {

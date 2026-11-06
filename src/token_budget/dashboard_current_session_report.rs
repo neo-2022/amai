@@ -1,3 +1,4 @@
+use super::token_budget_runtime_reporting::CurrentLiveTurnSurfaceArgs;
 use super::*;
 
 pub(crate) async fn collect_dashboard_current_session_budget_report_with_thread_hint_and_base(
@@ -68,17 +69,15 @@ pub(crate) async fn collect_dashboard_current_session_budget_report_with_thread_
     let snapshot_kinds = dashboard_event_snapshot_kinds(include_verify_events);
     let dashboard_summary =
         postgres::summarize_observability_snapshots_by_kinds(db, snapshot_kinds).await?;
-    let mut personal_kpi_source_events = load_dashboard_token_events_with_summary(
+    let personal_kpi_source_events = load_dashboard_token_events_with_summary_shared(
         db,
         &repo_root,
         include_verify_events,
         snapshot_kinds,
         &dashboard_summary,
+        session_gap_ms,
     )
     .await?;
-    personal_kpi_source_events.sort_by_key(|event| event.created_at_epoch_ms);
-    let personal_kpi_source_events =
-        reconcile_followup_recovery(&personal_kpi_source_events, session_gap_ms);
     let public_savings_window_events = personal_kpi_window_events_for_hours(
         &personal_kpi_source_events,
         personal_agent_scope.as_ref(),
@@ -190,16 +189,16 @@ pub(crate) async fn collect_dashboard_current_session_budget_report_with_thread_
                 dashboard_exact_client_rate_limits_resolution().await?;
             let exact_client_limits_observation =
                 exact_client_limits_resolution.observation.clone();
-            let current_live_turn = build_current_live_turn_surface(
-                &repo_root,
+            let current_live_turn = build_current_live_turn_surface(CurrentLiveTurnSurfaceArgs {
+                repo_root: &repo_root,
                 db,
-                &session_events,
-                client_live_meter_observation.as_ref(),
-                client_live_meter_binding_hint.as_deref(),
-                &config.measurement,
-                &config.contract,
-                &rollout_observations,
-            )
+                events: &session_events,
+                client_live_meter_observation: client_live_meter_observation.as_ref(),
+                client_live_meter_binding_hint: client_live_meter_binding_hint.as_deref(),
+                measurement: &config.measurement,
+                contract: &config.contract,
+                rollout_observations: &rollout_observations,
+            })
             .await?;
             let client_live_meter = build_client_live_meter_json(
                 client_live_meter_observation.as_ref(),

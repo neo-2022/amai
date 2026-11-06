@@ -323,37 +323,35 @@ pub(super) fn live_latency_compare_card(snapshot: &Value) -> Value {
             _ => inactivity_note.to_string(),
         });
     }
+    let current_series_note = if current_series_has_data {
+        format!(
+            "Главный сигнал теперь строится по текущей серии ответов Amai в этом чате (последние {} минут).",
+            current_series_minutes
+        )
+    } else if has_unclassified_live_signal && !current_live_turn_no_amai_activity {
+        format!(
+            "Последний живой ответ уже появился, но ещё не дал устойчивого разделения на повторный и новый запрос за последние {} минут, поэтому главным fallback остаётся накопительное окно 24 часов.",
+            current_series_minutes
+        )
+    } else {
+        format!(
+            "В текущей серии этого чата за последние {} минут ещё мало данных, поэтому главным fallback остаётся накопительное окно 24 часов.",
+            current_series_minutes
+        )
+    };
+    let rolling_window_note = format!(
+        "Ниже рядом показаны и текущая серия, и {} по задержке Amai, чтобы сразу видеть и мгновенный сбой, и устойчивый тренд.",
+        rolling_window_label_short
+    );
+    let activity_note = if current_live_turn_no_amai_activity {
+        current_series_relation_note.as_deref().unwrap_or(
+            "В текущем live-turn пока нет новых Amai-событий, поэтому окно обновится после следующего Amai-запроса.",
+        )
+    } else {
+        "Эталоны не меняются; меняются только свежая серия и накопительная выборка."
+    };
     let card_note = {
-        let base_note = format!(
-            "{} {} {}",
-            if current_series_has_data {
-                format!(
-                    "Главный сигнал теперь строится по текущей серии ответов Amai в этом чате (последние {} минут).",
-                    current_series_minutes
-                )
-            } else if has_unclassified_live_signal && !current_live_turn_no_amai_activity {
-                format!(
-                    "Последний живой ответ уже появился, но ещё не дал устойчивого разделения на повторный и новый запрос за последние {} минут, поэтому главным fallback остаётся накопительное окно 24 часов.",
-                    current_series_minutes
-                )
-            } else {
-                format!(
-                    "В текущей серии этого чата за последние {} минут ещё мало данных, поэтому главным fallback остаётся накопительное окно 24 часов.",
-                    current_series_minutes
-                )
-            },
-            format!(
-                "Ниже рядом показаны и текущая серия, и {} по задержке Amai, чтобы сразу видеть и мгновенный сбой, и устойчивый тренд.",
-                rolling_window_label_short
-            ),
-            if current_live_turn_no_amai_activity {
-                current_series_relation_note.as_deref().unwrap_or(
-                    "В текущем live-turn пока нет новых Amai-событий, поэтому окно обновится после следующего Amai-запроса.",
-                )
-            } else {
-                "Эталоны не меняются; меняются только свежая серия и накопительная выборка."
-            }
-        );
+        let base_note = format!("{current_series_note} {rolling_window_note} {activity_note}");
         if let Some(exclusions_note) = current_series_exclusions_note {
             format!("{base_note} {exclusions_note}")
         } else {
@@ -588,7 +586,7 @@ fn rolling_window_live_response_latency_slice<'a>(
     live_response_latency_slice_in_scope(snapshot, "rolling_window", state)
 }
 
-fn live_response_latency_current_session_relation<'a>(snapshot: &'a Value) -> Option<&'a Value> {
+fn live_response_latency_current_session_relation(snapshot: &Value) -> Option<&Value> {
     let root = live_response_latency_root(snapshot)?;
     root["current_session_relation"]
         .is_object()

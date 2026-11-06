@@ -81,12 +81,10 @@ pub(crate) async fn preferred_rollout_client_meter_observation(
     if let Some(thread_id) = preferred_thread_id_hint
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        if let Some(observation) =
+        && let Some(observation) =
             codex_threads::latest_rollout_client_meter_observation_for_thread(thread_id)?
-        {
-            return Ok(Some(observation));
-        }
+    {
+        return Ok(Some(observation));
     }
 
     codex_threads::latest_rollout_client_meter_observation(repo_root_str, None)

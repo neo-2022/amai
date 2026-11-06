@@ -35,22 +35,49 @@ pub(super) struct DashboardReportSignatureComponents {
     pub(super) operator_client_budget_context_contract_version: String,
 }
 
+pub(super) struct DashboardReportSignatureComponentsInput<'a> {
+    pub(super) current_session_events: &'a [TokenBudgetEvent],
+    pub(super) rolling_window_events: &'a [TokenBudgetEvent],
+    pub(super) lifetime_events: &'a [TokenBudgetEvent],
+    pub(super) personal_agent_scope: Option<&'a PersonalKpiSelector>,
+    // Callers with an owned window keep using the slice; the main report supplies compact
+    // indices into lifetime_events and leaves this slice empty to avoid cloning event payloads.
+    // `Some(&[])` is an explicit empty selection; `None` selects the owned-slice compatibility path.
+    pub(super) public_savings_window_events: &'a [TokenBudgetEvent],
+    pub(super) public_savings_window_event_indices: Option<&'a [usize]>,
+    pub(super) public_savings_window: &'a PublicSavingsWindowContract,
+    pub(super) current_session_assistant_scope: &'a AssistantGenerationScopeObservation,
+    pub(super) rolling_window_assistant_scope: Option<&'a AssistantGenerationScopeObservation>,
+    pub(super) lifetime_assistant_scope: &'a AssistantGenerationScopeObservation,
+    pub(super) client_live_meter_observation:
+        Option<&'a codex_threads::RolloutClientMeterObservation>,
+    pub(super) client_live_meter_binding_hint: Option<&'a str>,
+    pub(super) exact_client_limits_observation: Option<&'a CodexAppServerRateLimitsObservation>,
+    pub(super) live_response_latency: &'a Value,
+    pub(super) client_budget_target_percent: u64,
+}
+
 pub(super) fn dashboard_report_signature_components(
-    current_session_events: &[TokenBudgetEvent],
-    rolling_window_events: &[TokenBudgetEvent],
-    lifetime_events: &[TokenBudgetEvent],
-    personal_agent_scope: Option<&PersonalKpiSelector>,
-    public_savings_window_events: &[TokenBudgetEvent],
-    public_savings_window: &PublicSavingsWindowContract,
-    current_session_assistant_scope: &AssistantGenerationScopeObservation,
-    rolling_window_assistant_scope: Option<&AssistantGenerationScopeObservation>,
-    lifetime_assistant_scope: &AssistantGenerationScopeObservation,
-    client_live_meter_observation: Option<&codex_threads::RolloutClientMeterObservation>,
-    client_live_meter_binding_hint: Option<&str>,
-    exact_client_limits_observation: Option<&CodexAppServerRateLimitsObservation>,
-    live_response_latency: &Value,
-    client_budget_target_percent: u64,
+    input: DashboardReportSignatureComponentsInput<'_>,
 ) -> DashboardReportSignatureComponents {
+    let DashboardReportSignatureComponentsInput {
+        current_session_events,
+        rolling_window_events,
+        lifetime_events,
+        personal_agent_scope,
+        public_savings_window_events,
+        public_savings_window_event_indices,
+        public_savings_window,
+        current_session_assistant_scope,
+        rolling_window_assistant_scope,
+        lifetime_assistant_scope,
+        client_live_meter_observation,
+        client_live_meter_binding_hint,
+        exact_client_limits_observation,
+        live_response_latency,
+        client_budget_target_percent,
+    } = input;
+
     DashboardReportSignatureComponents {
         current_session_events: dashboard_report_events_signature(current_session_events),
         rolling_window_events: dashboard_report_events_signature(rolling_window_events),
@@ -58,9 +85,9 @@ pub(super) fn dashboard_report_signature_components(
         personal_agent_scope: personal_agent_scope
             .map(PersonalKpiSelector::signature_key)
             .unwrap_or_else(|| "unbound".to_string()),
-        public_savings_window_events: dashboard_report_events_signature(
-            public_savings_window_events,
-        ),
+        public_savings_window_events: public_savings_window_event_indices
+            .map(|indices| dashboard_report_events_signature_from_indices(lifetime_events, indices))
+            .unwrap_or_else(|| dashboard_report_events_signature(public_savings_window_events)),
         public_savings_window_hours: public_savings_window.hours,
         public_savings_window_source: public_savings_window.source.to_string(),
         current_session_assistant_scope: dashboard_report_assistant_scope_signature(

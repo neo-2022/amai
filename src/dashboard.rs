@@ -69,4 +69,5 @@ pub use crate::dashboard_assets::{brand_lockup_svg, brand_mark_svg, favicon_ico}
 const CLIENT_LIVE_CONTEXT_ROW_KEY: &str = "client_live_context";
 const CLIENT_LIVE_FULL_TURN_SAVINGS_ROW_KEY: &str = "client_live_full_turn_savings";
 const CLIENT_LIVE_LIMIT_ROW_KEY: &str = "client_live_limit";
+#[cfg(test)]
 const CLIENT_LIMIT_HOURLY_BURN_ROW_KEY: &str = "client_limit_hourly_burn";

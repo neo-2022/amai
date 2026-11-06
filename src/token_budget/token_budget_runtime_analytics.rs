@@ -45,7 +45,65 @@ pub(crate) fn summarize_events(
     measurement: &MeasurementConfig,
     contract: &TokenBudgetContractConfig,
 ) -> Value {
-    if events.is_empty() {
+    summarize_events_where(events, now_epoch_ms, measurement, contract, |_| true)
+}
+
+pub(crate) fn summarize_events_where<F>(
+    events: &[TokenBudgetEvent],
+    now_epoch_ms: i64,
+    measurement: &MeasurementConfig,
+    contract: &TokenBudgetContractConfig,
+    include: F,
+) -> Value
+where
+    F: Fn(&TokenBudgetEvent) -> bool,
+{
+    summarize_events_from_iter(
+        || events.iter(),
+        now_epoch_ms,
+        measurement,
+        contract,
+        include,
+    )
+}
+
+/// Summarize an indexed category without cloning its TokenBudgetEvent payloads into a temporary
+/// bucket. Index order is retained, including stable tie behavior in timeline/latency fields.
+pub(crate) fn summarize_events_from_indices_where<F>(
+    events: &[TokenBudgetEvent],
+    indices: &[usize],
+    now_epoch_ms: i64,
+    measurement: &MeasurementConfig,
+    contract: &TokenBudgetContractConfig,
+    include: F,
+) -> Value
+where
+    F: Fn(&TokenBudgetEvent) -> bool,
+{
+    summarize_events_from_iter(
+        || indices.iter().map(|index| &events[*index]),
+        now_epoch_ms,
+        measurement,
+        contract,
+        include,
+    )
+}
+
+fn summarize_events_from_iter<'a, F, Make, I>(
+    mut iter_events: Make,
+    now_epoch_ms: i64,
+    measurement: &MeasurementConfig,
+    contract: &TokenBudgetContractConfig,
+    include: F,
+) -> Value
+where
+    F: Fn(&TokenBudgetEvent) -> bool,
+    Make: FnMut() -> I,
+    I: DoubleEndedIterator<Item = &'a TokenBudgetEvent>,
+{
+    let event_count = iter_events().filter(|event| include(*event)).count();
+
+    if event_count == 0 {
         return json!({
             "events_total": 0,
             "events_count": 0,
@@ -101,93 +159,113 @@ pub(crate) fn summarize_events(
     }
 
     let mut tokenizer_cache = HashMap::<String, Option<CoreBPE>>::new();
-    let total_saved_tokens = events.iter().map(|event| event.saved_tokens).sum::<u64>();
-    let total_naive_tokens = events.iter().map(|event| event.naive_tokens).sum::<u64>();
-    let total_context_tokens = events.iter().map(|event| event.context_tokens).sum::<u64>();
-    let total_recovery_tokens = events
-        .iter()
-        .map(|event| event.recovery_tokens)
+    let total_saved_tokens = iter_events()
+        .filter(|event| include(*event))
+        .map(|event| event.saved_tokens)
         .sum::<u64>();
-    let observed_client_prompt_tokens = events
-        .iter()
-        .filter_map(|event| derived_client_prompt_tokens(event, &mut tokenizer_cache))
-        .sum::<u64>();
-    let observed_assistant_generation_tokens = events
-        .iter()
-        .filter_map(|event| event.assistant_generation_tokens)
-        .sum::<u64>();
-    let observed_tool_overhead_tokens = events
-        .iter()
-        .filter_map(|event| event.tool_overhead_tokens)
-        .sum::<u64>();
-    let observed_continuity_restore_tokens = events
-        .iter()
-        .filter_map(|event| event.continuity_restore_tokens)
-        .sum::<u64>();
-    let live_events_count = events
-        .iter()
-        .filter(|event| event.traffic_class == "live")
-        .count();
-    let non_live_events_count = events.len().saturating_sub(live_events_count);
-    let total_effective_saved_tokens = events
-        .iter()
-        .map(|event| event.effective_saved_tokens)
-        .sum::<i64>();
-    let verified_events = events
-        .iter()
-        .filter(|event| event.traffic_class == "live" && event.quality_ok)
-        .collect::<Vec<_>>();
-    let verified_effective_saved_tokens = verified_events
-        .iter()
-        .map(|event| event.effective_saved_tokens)
-        .sum::<i64>();
-    let verified_baseline_tokens = verified_events
-        .iter()
+    let total_naive_tokens = iter_events()
+        .filter(|event| include(*event))
         .map(|event| event.naive_tokens)
         .sum::<u64>();
-    let verified_delivered_tokens = verified_events
-        .iter()
+    let total_context_tokens = iter_events()
+        .filter(|event| include(*event))
         .map(|event| event.context_tokens)
         .sum::<u64>();
-    let verified_recovery_tokens = verified_events
-        .iter()
+    let total_recovery_tokens = iter_events()
+        .filter(|event| include(*event))
         .map(|event| event.recovery_tokens)
         .sum::<u64>();
-    let verified_observed_client_prompt_tokens = verified_events
-        .iter()
+    let observed_client_prompt_tokens = iter_events()
+        .filter(|event| include(*event))
         .filter_map(|event| derived_client_prompt_tokens(event, &mut tokenizer_cache))
         .sum::<u64>();
-    let verified_observed_assistant_generation_tokens = verified_events
-        .iter()
+    let observed_assistant_generation_tokens = iter_events()
+        .filter(|event| include(*event))
         .filter_map(|event| event.assistant_generation_tokens)
         .sum::<u64>();
-    let verified_observed_tool_overhead_tokens = verified_events
-        .iter()
+    let observed_tool_overhead_tokens = iter_events()
+        .filter(|event| include(*event))
         .filter_map(|event| event.tool_overhead_tokens)
         .sum::<u64>();
-    let verified_observed_continuity_restore_tokens = verified_events
-        .iter()
+    let observed_continuity_restore_tokens = iter_events()
+        .filter(|event| include(*event))
         .filter_map(|event| event.continuity_restore_tokens)
         .sum::<u64>();
-    let observed_client_prompt_live_events = events
-        .iter()
+    let live_events_count = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live")
+        .count();
+    let non_live_events_count = event_count.saturating_sub(live_events_count);
+    let total_effective_saved_tokens = iter_events()
+        .filter(|event| include(*event))
+        .map(|event| event.effective_saved_tokens)
+        .sum::<i64>();
+    // Aggregate verified rows directly. Collecting Vec<&TokenBudgetEvent> for each metric
+    // consumed multiple history-sized pointer arrays even though the source events are already
+    // available for repeated read-only passes.
+    let verified_events_count = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .count();
+    let verified_effective_saved_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .map(|event| event.effective_saved_tokens)
+        .sum::<i64>();
+    let verified_baseline_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .map(|event| event.naive_tokens)
+        .sum::<u64>();
+    let verified_delivered_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .map(|event| event.context_tokens)
+        .sum::<u64>();
+    let verified_recovery_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .map(|event| event.recovery_tokens)
+        .sum::<u64>();
+    let verified_observed_client_prompt_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .filter_map(|event| derived_client_prompt_tokens(event, &mut tokenizer_cache))
+        .sum::<u64>();
+    let verified_observed_assistant_generation_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .filter_map(|event| event.assistant_generation_tokens)
+        .sum::<u64>();
+    let verified_observed_tool_overhead_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .filter_map(|event| event.tool_overhead_tokens)
+        .sum::<u64>();
+    let verified_observed_continuity_restore_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.traffic_class == "live" && event.quality_ok)
+        .filter_map(|event| event.continuity_restore_tokens)
+        .sum::<u64>();
+    let observed_client_prompt_live_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| {
             event.traffic_class == "live"
                 && derived_client_prompt_tokens(event, &mut tokenizer_cache).is_some()
         })
         .count() as u64;
-    let observed_assistant_generation_live_events = events
-        .iter()
+    let observed_assistant_generation_live_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| {
             event.traffic_class == "live" && event.assistant_generation_tokens.is_some()
         })
         .count() as u64;
-    let observed_tool_overhead_live_events = events
-        .iter()
+    let observed_tool_overhead_live_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| event.traffic_class == "live" && event.tool_overhead_tokens.is_some())
         .count() as u64;
-    let observed_continuity_restore_live_events = events
-        .iter()
+    let observed_continuity_restore_live_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| event.traffic_class == "live" && event.continuity_restore_tokens.is_some())
         .count() as u64;
     let observed_whole_cycle_with_amai_tokens = total_context_tokens
@@ -202,58 +280,72 @@ pub(crate) fn summarize_events(
         .saturating_add(verified_observed_assistant_generation_tokens)
         .saturating_add(verified_observed_tool_overhead_tokens)
         .saturating_add(verified_observed_continuity_restore_tokens);
-    let excluded_events = events
-        .iter()
-        .filter(|event| !(event.traffic_class == "live" && event.quality_ok))
-        .collect::<Vec<_>>();
-    let excluded_effective_saved_tokens = excluded_events
-        .iter()
+    let is_excluded =
+        |event: &&TokenBudgetEvent| !(event.traffic_class == "live" && event.quality_ok);
+    let excluded_events_count = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_excluded)
+        .count();
+    let excluded_effective_saved_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_excluded)
         .map(|event| event.effective_saved_tokens)
         .sum::<i64>();
-    let excluded_baseline_tokens = excluded_events
-        .iter()
+    let excluded_baseline_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_excluded)
         .map(|event| event.naive_tokens)
         .sum::<u64>();
-    let excluded_delivered_tokens = excluded_events
-        .iter()
+    let excluded_delivered_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_excluded)
         .map(|event| event.context_tokens)
         .sum::<u64>();
-    let excluded_recovery_tokens = excluded_events
-        .iter()
+    let excluded_recovery_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_excluded)
         .map(|event| event.recovery_tokens)
         .sum::<u64>();
-    let task_like_events = verified_events
-        .iter()
-        .copied()
-        .filter(|event| {
-            matches!(
+    let is_task_like = |event: &&TokenBudgetEvent| {
+        event.traffic_class == "live"
+            && event.quality_ok
+            && matches!(
                 event.quality_tier.as_str(),
                 "task_proxy"
                     | "task_success_recovered"
                     | "answer_proxy"
                     | "answer_success_recovered"
             )
-        })
-        .collect::<Vec<_>>();
-    let answer_like_events = verified_events
-        .iter()
-        .copied()
-        .filter(|event| is_answer_like_event(event))
-        .collect::<Vec<_>>();
-    let verified_task_like_saved_tokens = task_like_events
-        .iter()
+    };
+    let is_answer_like_verified = |event: &&TokenBudgetEvent| {
+        event.traffic_class == "live" && event.quality_ok && is_answer_like_event(event)
+    };
+    let task_like_events_count = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_task_like)
+        .count();
+    let answer_like_events_count = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_answer_like_verified)
+        .count();
+    let verified_task_like_saved_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_task_like)
         .map(|event| event.effective_saved_tokens)
         .sum::<i64>();
-    let verified_task_like_baseline_tokens = task_like_events
-        .iter()
+    let verified_task_like_baseline_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_task_like)
         .map(|event| event.naive_tokens)
         .sum::<u64>();
-    let verified_answer_like_saved_tokens = answer_like_events
-        .iter()
+    let verified_answer_like_saved_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_answer_like_verified)
         .map(|event| event.effective_saved_tokens)
         .sum::<i64>();
-    let verified_answer_like_baseline_tokens = answer_like_events
-        .iter()
+    let verified_answer_like_baseline_tokens = iter_events()
+        .filter(|event| include(*event))
+        .filter(is_answer_like_verified)
         .map(|event| event.naive_tokens)
         .sum::<u64>();
     let gross_savings_pct = if total_naive_tokens == 0 {
@@ -278,10 +370,13 @@ pub(crate) fn summarize_events(
     } else {
         total_naive_tokens as f64 / total_context_tokens as f64
     };
-    let avg_saved_tokens_per_event = total_saved_tokens as f64 / events.len() as f64;
-    let quality_ok_events = events.iter().filter(|event| event.quality_ok).count() as f64;
-    let task_success_like_events = events
-        .iter()
+    let avg_saved_tokens_per_event = total_saved_tokens as f64 / event_count as f64;
+    let quality_ok_events = iter_events()
+        .filter(|event| include(*event))
+        .filter(|event| event.quality_ok)
+        .count() as f64;
+    let task_success_like_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| {
             matches!(
                 event.quality_tier.as_str(),
@@ -292,40 +387,40 @@ pub(crate) fn summarize_events(
             )
         })
         .count() as f64;
-    let answer_like_events_rate = events
-        .iter()
+    let answer_like_events_rate = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| is_answer_like_event(event))
         .count() as f64;
-    let legacy_unverified_events = events
-        .iter()
+    let legacy_unverified_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| event.quality_method == "legacy_unverified")
         .count();
-    let fallback_events = events
-        .iter()
+    let fallback_events = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| event.fallback_triggered)
         .count() as f64;
-    let mut recovery_values = events
-        .iter()
+    let mut recovery_values = iter_events()
+        .filter(|event| include(*event))
         .map(|event| event.recovery_tokens as f64)
         .collect::<Vec<_>>();
     recovery_values
         .sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     let median_recovery_tokens = percentile_from_sorted(&recovery_values, 0.5);
-    let latency_events = events
-        .iter()
+    // Release the first history-sized numeric buffer before allocating the second one.
+    drop(recovery_values);
+    let mut latency_values = iter_events()
+        .filter(|event| include(*event))
         .filter(|event| event.measurement_scope == "retrieval_lower_bound")
-        .collect::<Vec<_>>();
-    let mut latency_values = latency_events
-        .iter()
         .map(|event| event.latency_ms)
         .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
     latency_values
         .sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     let latency_sample_count = latency_values.len();
-    let current_latency_ms = latency_events
-        .iter()
+    let current_latency_ms = iter_events()
+        .filter(|event| include(*event))
         .rev()
+        .filter(|event| event.measurement_scope == "retrieval_lower_bound")
         .map(|event| event.latency_ms)
         .find(|value| value.is_finite())
         .unwrap_or_default();
@@ -333,39 +428,44 @@ pub(crate) fn summarize_events(
     let p95_latency_ms = percentile_from_sorted(&latency_values, 0.95);
     let p99_latency_ms = percentile_from_sorted(&latency_values, 0.99);
     let max_latency_ms = latency_values.last().copied().unwrap_or_default();
-    let quality_ok_rate = quality_ok_events * 100.0 / events.len() as f64;
-    let task_success_like_rate = task_success_like_events * 100.0 / events.len() as f64;
-    let answer_like_rate = answer_like_events_rate * 100.0 / events.len() as f64;
-    let fallback_rate = fallback_events * 100.0 / events.len() as f64;
-    let started_at_epoch_ms = events
-        .first()
+    // Latency slices consume the source events via their own exact reducer below.
+    drop(latency_values);
+    let quality_ok_rate = quality_ok_events * 100.0 / event_count as f64;
+    let task_success_like_rate = task_success_like_events * 100.0 / event_count as f64;
+    let answer_like_rate = answer_like_events_rate * 100.0 / event_count as f64;
+    let fallback_rate = fallback_events * 100.0 / event_count as f64;
+    let started_at_epoch_ms = iter_events()
+        .filter(|event| include(*event))
+        .next()
         .map(|event| event.created_at_epoch_ms)
         .unwrap_or_default();
-    let ended_at_epoch_ms = events
-        .last()
+    let ended_at_epoch_ms = iter_events()
+        .filter(|event| include(*event))
+        .next_back()
         .map(|event| event.created_at_epoch_ms)
         .unwrap_or_default();
 
-    let preliminary = events.len() < measurement.preliminary_min_events as usize
+    let preliminary = event_count < measurement.preliminary_min_events as usize
         && total_naive_tokens < measurement.preliminary_min_baseline_tokens;
     let coverage = build_coverage_summary(
         contract,
-        events.len() as u64,
-        verified_events.len() as u64,
-        excluded_events.len() as u64,
+        event_count as u64,
+        verified_events_count as u64,
+        excluded_events_count as u64,
         total_naive_tokens,
         verified_baseline_tokens,
     );
-    let excluded_breakdown = build_excluded_breakdown(contract, &excluded_events);
+    let excluded_breakdown =
+        build_excluded_breakdown_from_iter(contract, || iter_events(), &include);
 
     json!({
-        "events_total": events.len(),
-        "events_count": events.len(),
+        "events_total": event_count,
+        "events_count": event_count,
         "live_events_count": live_events_count,
         "non_live_events_count": non_live_events_count,
-        "counted_events": verified_events.len(),
-        "task_success_like_counted_events": task_like_events.len(),
-        "answer_like_counted_events": answer_like_events.len(),
+        "counted_events": verified_events_count,
+        "task_success_like_counted_events": task_like_events_count,
+        "answer_like_counted_events": answer_like_events_count,
         "legacy_unverified_events": legacy_unverified_events,
         "preliminary": preliminary,
         "baseline_tokens": total_naive_tokens,
@@ -390,7 +490,7 @@ pub(crate) fn summarize_events(
         "verified_recovery_tokens": verified_recovery_tokens,
         "verified_task_like_saved_tokens": verified_task_like_saved_tokens,
         "verified_answer_like_saved_tokens": verified_answer_like_saved_tokens,
-        "excluded_events_count": excluded_events.len(),
+        "excluded_events_count": excluded_events_count,
         "excluded_effective_saved_tokens": excluded_effective_saved_tokens,
         "excluded_baseline_tokens": excluded_baseline_tokens,
         "excluded_delivered_tokens": excluded_delivered_tokens,
@@ -417,7 +517,7 @@ pub(crate) fn summarize_events(
         "p95_latency_ms": p95_latency_ms,
         "p99_latency_ms": p99_latency_ms,
         "max_latency_ms": max_latency_ms,
-        "latency_slices": latency_slice_breakdown(events),
+        "latency_slices": super::agent_cycle_surfaces::latency_slice_breakdown_from_iter(|| iter_events(), &include),
         "started_at_epoch_ms": started_at_epoch_ms,
         "ended_at_epoch_ms": ended_at_epoch_ms,
         "age_ms_since_latest": now_epoch_ms.saturating_sub(ended_at_epoch_ms),
@@ -464,10 +564,36 @@ fn build_coverage_summary(
 
 fn build_excluded_breakdown(
     contract: &TokenBudgetContractConfig,
-    excluded_events: &[&TokenBudgetEvent],
+    events: &[TokenBudgetEvent],
 ) -> Value {
+    build_excluded_breakdown_where(contract, events, &|_| true)
+}
+
+fn build_excluded_breakdown_where<F>(
+    contract: &TokenBudgetContractConfig,
+    events: &[TokenBudgetEvent],
+    include: &F,
+) -> Value
+where
+    F: Fn(&TokenBudgetEvent) -> bool,
+{
+    build_excluded_breakdown_from_iter(contract, || events.iter(), include)
+}
+
+fn build_excluded_breakdown_from_iter<'a, F, Make, I>(
+    contract: &TokenBudgetContractConfig,
+    mut iter_events: Make,
+    include: &F,
+) -> Value
+where
+    F: Fn(&TokenBudgetEvent) -> bool,
+    Make: FnMut() -> I,
+    I: Iterator<Item = &'a TokenBudgetEvent>,
+{
     let mut grouped = BTreeMap::<String, (u64, u64, u64, u64, i64)>::new();
-    for event in excluded_events {
+    for event in iter_events()
+        .filter(|event| include(*event) && !(event.traffic_class == "live" && event.quality_ok))
+    {
         let code = excluded_event_code(event).to_string();
         let entry = grouped.entry(code).or_insert((0, 0, 0, 0, 0));
         entry.0 = entry.0.saturating_add(1);

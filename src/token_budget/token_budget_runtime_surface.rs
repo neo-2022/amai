@@ -1,11 +1,13 @@
 use self::active_agent_support::PersonalKpiSelector;
 use self::active_agent_support::{
     ACTIVE_AGENT_RECENT_THREAD_FALLBACK_MAX_AGE_MS, ACTIVE_AGENT_SECONDARY_LIMIT_WINDOW_HOURS,
-    active_agent_limit_percent_text, active_agent_personal_kpi_window,
-    current_workspace_personal_kpi_selector, preferred_personal_agent_kpi,
+    active_agent_limit_percent_text, current_workspace_personal_kpi_selector,
+    preferred_personal_agent_kpi,
 };
+#[cfg(test)]
+pub(crate) use self::agent_cycle_surfaces::latency_slice_breakdown;
 pub(crate) use self::agent_cycle_surfaces::{
-    baseline_strategy_breakdown, build_agent_cycle_economics, latency_slice_breakdown,
+    AgentCycleEconomicsInput, baseline_strategy_breakdown, build_agent_cycle_economics,
     latency_slice_json, normalize_latency_state, percent_share, percentile_from_sorted,
     query_slice_breakdown, source_breakdown, temperature_slice_breakdown,
 };
@@ -52,12 +54,14 @@ pub(crate) use self::dashboard_event_cache_runtime::{
 };
 use self::dashboard_event_cache_runtime::{
     cached_dashboard_current_session_events, cached_dashboard_live_turn_retrieval,
-    cached_dashboard_token_events, cached_dashboard_token_events_entry,
-    current_dashboard_live_turn_retrieval_invalidation_epoch_ms,
-    current_dashboard_token_events_invalidation_epoch_ms, dashboard_token_events_delta_limit,
-    event_shadow_version_key, live_usage_identity_shadow_key, merge_dashboard_token_events,
+    cached_dashboard_token_events, current_dashboard_live_turn_retrieval_invalidation_epoch_ms,
+    current_dashboard_token_events_invalidation_epoch_ms, event_shadow_version_key,
     store_dashboard_current_session_events, store_dashboard_live_turn_retrieval,
-    store_dashboard_token_events,
+    store_dashboard_token_events, update_cached_dashboard_token_events_summary,
+};
+#[cfg(test)]
+use self::dashboard_event_cache_runtime::{
+    dashboard_token_events_delta_limit, merge_dashboard_token_events,
 };
 use self::dashboard_event_caches::{
     DashboardCurrentSessionEventsCache, DashboardLiveTurnRetrievalCache, DashboardTokenEventsCache,
@@ -65,8 +69,9 @@ use self::dashboard_event_caches::{
     load_shared_dashboard_live_turn_retrieval_invalidation, load_shared_dashboard_token_events,
     load_shared_dashboard_token_events_invalidation, write_shared_dashboard_current_session_events,
     write_shared_dashboard_live_turn_retrieval_cache,
-    write_shared_dashboard_live_turn_retrieval_invalidation, write_shared_dashboard_token_events,
+    write_shared_dashboard_live_turn_retrieval_invalidation,
     write_shared_dashboard_token_events_invalidation,
+    write_shared_dashboard_token_events_with_raw_events,
 };
 use self::dashboard_exact_client_limits::{
     DashboardExactClientLimitsCache, dashboard_exact_client_rate_limits_resolution,
@@ -78,8 +83,9 @@ use self::dashboard_exact_client_limits::{
     write_shared_dashboard_exact_client_limits_cache,
 };
 use self::dashboard_live_response_latency::{
-    annotate_live_response_latency_surface, build_live_response_latency_surface,
-    current_workspace_live_response_scope, live_response_latency_surface_signature,
+    LiveResponseLatencySurfaceInput, annotate_live_response_latency_surface,
+    build_live_response_latency_surface, current_workspace_live_response_scope,
+    live_response_latency_surface_signature,
 };
 #[cfg(test)]
 use self::dashboard_live_response_latency::{
@@ -87,8 +93,9 @@ use self::dashboard_live_response_latency::{
 };
 use self::dashboard_report_cache_support::{
     dashboard_precache_stage_ms_value, dashboard_report_cache_debug,
-    dashboard_same_meter_sync_signature, record_dashboard_precache_stage_ms,
-    record_dashboard_stage_ms, should_run_dashboard_same_meter_sync,
+    dashboard_same_meter_sync_signature, dashboard_same_meter_sync_signature_from_event_refs,
+    record_dashboard_precache_stage_ms, record_dashboard_stage_ms,
+    should_run_dashboard_same_meter_sync,
 };
 #[cfg(test)]
 use self::dashboard_report_cache_support::{
@@ -96,12 +103,14 @@ use self::dashboard_report_cache_support::{
     write_shared_dashboard_same_meter_sync_signature,
 };
 use self::dashboard_report_core::{
-    DashboardReportCache, DashboardReportSignatureComponents, cached_dashboard_report_entry,
+    DashboardReportCache, DashboardReportSignatureComponents,
+    DashboardReportSignatureComponentsInput, cached_dashboard_report_entry,
     dashboard_report_signature, dashboard_report_signature_components,
     refresh_dashboard_report_live_ages, store_dashboard_report,
 };
 use self::dashboard_report_surface::{
-    DashboardReadOnlyStatementSurfaces, build_dashboard_current_session_statement_preview,
+    DashboardReadOnlyStatementSurfaceInput, DashboardReadOnlyStatementSurfaces,
+    build_dashboard_current_session_statement_preview,
     build_dashboard_read_only_statement_surfaces,
 };
 #[cfg(test)]
@@ -118,9 +127,9 @@ use self::dashboard_statement_preview::{
     verified_observed_whole_cycle_with_assistant_scope_tokens,
 };
 use self::personal_kpi_window::{
-    default_agent_scope_label, filter_events_for_personal_kpi_selector,
-    normalize_token_event_agent_scope, personal_kpi_window_events_for_hours,
-    rolling_window_events_for_duration,
+    default_agent_scope_label, normalize_token_event_agent_scope,
+    personal_kpi_window_event_indices_for_hours, personal_kpi_window_events_for_hours,
+    rolling_window_start_index_for_sorted_events,
 };
 pub use self::token_adjustments::{add_adjustment_entry, print_adjustment_registry};
 pub(crate) use self::token_budget_models::*;
@@ -129,7 +138,7 @@ pub(crate) use self::token_budget_runtime_analytics::{
     current_epoch_ms, current_live_turn_full_turn_exact_pair, derive_baseline_strategy,
     derive_query_type, derive_traffic_class, event_to_json, excluded_event_code,
     include_traffic_class_in_report, is_answer_like_event, normalize_token_event_traffic_class,
-    summarize_events,
+    summarize_events, summarize_events_from_indices_where,
 };
 #[cfg(test)]
 pub(crate) use self::token_budget_runtime_analytics::{
@@ -209,12 +218,12 @@ use self::token_budget_runtime_shared::{
     DASHBOARD_SAME_METER_SYNC_SHARED_CACHE_VERSION, DASHBOARD_TOKEN_EVENTS_CACHE,
     DASHBOARD_TOKEN_EVENTS_INVALIDATION_SHARED_CACHE_RELATIVE_PATH,
     DASHBOARD_TOKEN_EVENTS_INVALIDATION_SHARED_CACHE_VERSION,
+    DASHBOARD_TOKEN_EVENTS_SHARED_CACHE_LEGACY_VERSION,
     DASHBOARD_TOKEN_EVENTS_SHARED_CACHE_RELATIVE_PATH, DASHBOARD_TOKEN_EVENTS_SHARED_CACHE_VERSION,
     DASHBOARD_WORKING_STATE_METADATA_CACHE, DEFAULT_CLIENT_LIMIT_HOURLY_BURN_MAX_LIVE_AGE_SECONDS,
     DEFAULT_CLIENT_LIMIT_HOURLY_BURN_MIN_HISTORY_SPAN_MINUTES,
     DEFAULT_CLIENT_LIMIT_HOURLY_BURN_WINDOW_MINUTES, EXACT_CLIENT_LIMIT_SAMPLE_SNAPSHOT_KIND,
-    MAX_PUBLIC_SAVINGS_WINDOW_HOURS,
-    MCP_CONTEXT_PACK_TOOL_OVERHEAD_CONTRACT_VERSION,
+    MAX_PUBLIC_SAVINGS_WINDOW_HOURS, MCP_CONTEXT_PACK_TOOL_OVERHEAD_CONTRACT_VERSION,
     THREAD_BOUND_BUDGET_SNAPSHOT_SHARED_CACHE_VERSION,
     THREAD_BOUND_SNAPSHOT_INVALIDATION_SHARED_CACHE_VERSION, TOKEN_BUDGET_CONFIG_CACHE,
     TOOL_OVERHEAD_SECONDARY_CONTEXT_PACK_MATCH_MAX_DELTA_MS,
@@ -223,22 +232,25 @@ use self::token_budget_runtime_shared::{
 pub(crate) use self::token_budget_runtime_support::dashboard_token_events_signature_from_summary;
 use self::token_budget_runtime_support::*;
 pub(crate) use self::token_budget_runtime_support::{
-    active_same_meter_scope_events, cached_dashboard_working_state_metadata,
-    current_session_events, dashboard_event_snapshot_kinds,
+    active_same_meter_scope_event_refs, cached_dashboard_working_state_metadata,
+    current_session_events, current_session_events_shared, dashboard_event_snapshot_kinds,
     dashboard_working_state_metadata_signature, ensure_nested_object, filter_context_pack_metadata,
     followup_event_key, followup_queries_related, load_config,
-    load_dashboard_current_session_events, load_dashboard_token_events,
-    load_dashboard_token_events_with_summary, load_events, matches_token_ledger_repair_selector,
-    needs_live_reverification, parse_snapshot_event, reconcile_followup_recovery,
-    repair_legacy_token_event_payload, resolve_profile, resolve_session_id,
-    reverify_live_event_payload, rewrite_token_ledger_source_kind_payload,
+    load_dashboard_current_session_events, load_dashboard_token_events_shared,
+    load_dashboard_token_events_with_summary_shared, load_events,
+    matches_token_ledger_repair_selector, needs_live_reverification, parse_snapshot_event,
+    reconcile_followup_recovery_owned, repair_legacy_token_event_payload, resolve_profile,
+    resolve_session_id, reverify_live_event_payload, rewrite_token_ledger_source_kind_payload,
     store_dashboard_working_state_metadata, usage_backfill_status, usage_dedup_key,
     usage_excluded_reason_code, usage_lifecycle_status, usage_reporting_layer,
 };
 #[cfg(test)]
 pub(crate) use self::token_budget_runtime_support::{
-    apply_reverification_metadata, dashboard_token_events_signature, filter_dashboard_token_events,
-    recent_current_session_slice_complete, suppress_shadowed_live_events,
+    active_same_meter_scope_events, apply_reverification_metadata,
+    dashboard_token_events_signature, filter_cached_dashboard_token_events,
+    filter_dashboard_token_events, filter_dashboard_token_events_owned,
+    recent_current_session_slice_complete, reconcile_followup_recovery,
+    suppress_shadowed_live_events,
 };
 
 use self::token_budget_contractual_surfaces::*;

@@ -4,24 +4,33 @@ pub(super) fn dashboard_same_meter_sync_signature(
     events: &[TokenBudgetEvent],
     rollout_observation_signature: &str,
 ) -> String {
-    let assistant_generation_missing_context_pack_ids = events
-        .iter()
-        .filter(|event| {
-            event.traffic_class == "live"
-                && event.measurement_scope == "retrieval_lower_bound"
-                && event.assistant_generation_tokens.is_none()
-        })
-        .filter_map(event_context_pack_id)
-        .collect::<BTreeSet<_>>();
-    let tool_overhead_missing_context_pack_ids = events
-        .iter()
-        .filter(|event| {
-            event.traffic_class == "live"
-                && event.measurement_scope == "retrieval_lower_bound"
-                && event.tool_overhead_tokens.is_none()
-        })
-        .filter_map(event_context_pack_id)
-        .collect::<BTreeSet<_>>();
+    dashboard_same_meter_sync_signature_from_event_refs(
+        events.iter(),
+        rollout_observation_signature,
+    )
+}
+
+pub(super) fn dashboard_same_meter_sync_signature_from_event_refs<'a>(
+    events: impl IntoIterator<Item = &'a TokenBudgetEvent>,
+    rollout_observation_signature: &str,
+) -> String {
+    let mut assistant_generation_missing_context_pack_ids = BTreeSet::new();
+    let mut tool_overhead_missing_context_pack_ids = BTreeSet::new();
+    for event in events {
+        if event.traffic_class != "live" || event.measurement_scope != "retrieval_lower_bound" {
+            continue;
+        }
+        if event.assistant_generation_tokens.is_none()
+            && let Some(context_pack_id) = event_context_pack_id(event)
+        {
+            assistant_generation_missing_context_pack_ids.insert(context_pack_id);
+        }
+        if event.tool_overhead_tokens.is_none()
+            && let Some(context_pack_id) = event_context_pack_id(event)
+        {
+            tool_overhead_missing_context_pack_ids.insert(context_pack_id);
+        }
+    }
     let payload = json!({
         "assistant_generation_missing_context_pack_ids": assistant_generation_missing_context_pack_ids,
         "tool_overhead_missing_context_pack_ids": tool_overhead_missing_context_pack_ids,
@@ -75,10 +84,11 @@ pub(super) fn should_run_dashboard_same_meter_sync(repo_root: &Path, signature: 
         return true;
     };
     let repo_root = canonical_repo_root(repo_root);
-    if let Some(entry) = guard.as_ref() {
-        if entry.repo_root == repo_root && entry.signature == signature {
-            return false;
-        }
+    if let Some(entry) = guard.as_ref()
+        && entry.repo_root == repo_root
+        && entry.signature == signature
+    {
+        return false;
     }
     if load_shared_dashboard_same_meter_sync_signature(&repo_root).as_deref() == Some(signature) {
         *guard = Some(DashboardSameMeterSyncCache {

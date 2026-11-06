@@ -108,308 +108,6 @@ fn agent_display_name_update_notice_payload(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn append_working_state_warning_to_message_keeps_base_without_warning() {
-        let message = append_working_state_warning_to_message("Target switched.", &json!({}));
-        assert_eq!(message, "Target switched.");
-    }
-
-    #[test]
-    fn append_working_state_warning_to_message_appends_degraded_warning() {
-        let message = append_working_state_warning_to_message(
-            "Target switched.",
-            &json!({
-                "status": "degraded_after_primary_write",
-                "warning": "restore refresh degraded"
-            }),
-        );
-        assert_eq!(message, "Target switched. restore refresh degraded");
-    }
-
-    #[test]
-    fn client_budget_target_notice_message_prefers_source_level_notice_without_reappending() {
-        let message = client_budget_target_notice_message(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "message_text": "Target switched. restore refresh degraded"
-                },
-                "working_state_write_status": {
-                    "warning": "restore refresh degraded"
-                }
-            }
-        }));
-        assert_eq!(message, "Target switched. restore refresh degraded");
-    }
-
-    #[test]
-    fn client_budget_target_notice_message_falls_back_to_default_with_warning() {
-        let message = client_budget_target_notice_message(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "message_text": "   "
-                },
-                "working_state_write_status": {
-                    "warning": "restore refresh degraded"
-                }
-            }
-        }));
-        assert_eq!(
-            message,
-            "Целевая экономия переключена. restore refresh degraded"
-        );
-    }
-
-    #[test]
-    fn client_budget_target_notice_message_falls_back_when_source_notice_is_null() {
-        let message = client_budget_target_notice_message(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "message_text": Value::Null
-                },
-                "working_state_write_status": {
-                    "warning": "restore refresh degraded"
-                }
-            }
-        }));
-        assert_eq!(
-            message,
-            "Целевая экономия переключена. restore refresh degraded"
-        );
-    }
-
-    #[test]
-    fn client_budget_target_notice_kind_prefers_source_notice_kind() {
-        let kind = client_budget_target_notice_kind(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "kind": "client_budget_target_changed"
-                }
-            }
-        }));
-        assert_eq!(kind, "client_budget_target_changed");
-    }
-
-    #[test]
-    fn client_budget_target_notice_kind_falls_back_when_source_kind_missing() {
-        let kind = client_budget_target_notice_kind(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "kind": "   "
-                }
-            }
-        }));
-        assert_eq!(kind, "client_budget_target_changed");
-    }
-
-    #[test]
-    fn client_budget_target_notice_kind_falls_back_when_source_kind_is_null() {
-        let kind = client_budget_target_notice_kind(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "kind": Value::Null
-                }
-            }
-        }));
-        assert_eq!(kind, "client_budget_target_changed");
-    }
-
-    #[test]
-    fn client_budget_target_notice_thread_id_prefers_source_notice_thread_id() {
-        let thread_id = client_budget_target_notice_thread_id(
-            &json!({
-                "client_budget_target_update": {
-                    "operator_notice": {
-                        "thread_id": "source-thread-id"
-                    }
-                }
-            }),
-            Some("query-thread-id"),
-        );
-        assert_eq!(thread_id, json!("source-thread-id"));
-    }
-
-    #[test]
-    fn client_budget_target_notice_thread_id_falls_back_to_query_thread_id() {
-        let thread_id = client_budget_target_notice_thread_id(
-            &json!({
-                "client_budget_target_update": {
-                    "operator_notice": {
-                        "thread_id": "   "
-                    }
-                }
-            }),
-            Some("query-thread-id"),
-        );
-        assert_eq!(thread_id, json!("query-thread-id"));
-    }
-
-    #[test]
-    fn client_budget_target_notice_thread_id_falls_back_when_source_thread_id_is_null() {
-        let thread_id = client_budget_target_notice_thread_id(
-            &json!({
-                "client_budget_target_update": {
-                    "operator_notice": {
-                        "thread_id": Value::Null
-                    }
-                }
-            }),
-            Some("query-thread-id"),
-        );
-        assert_eq!(thread_id, json!("query-thread-id"));
-    }
-
-    #[test]
-    fn client_budget_target_notice_reply_prefix_prefers_source_notice_reply_prefix() {
-        let reply_prefix = client_budget_target_notice_reply_prefix(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "reply_prefix": "Burn guard: экономия 12.00%"
-                },
-                "client_budget_guard": {
-                    "reply_prefix": "Burn guard: переплата 7.00%"
-                }
-            }
-        }));
-        assert_eq!(reply_prefix, "Burn guard: экономия 12.00%");
-    }
-
-    #[test]
-    fn client_budget_target_notice_reply_prefix_falls_back_to_guard_when_source_missing() {
-        let reply_prefix = client_budget_target_notice_reply_prefix(&json!({
-            "client_budget_target_update": {
-                "operator_notice": {
-                    "reply_prefix": "   "
-                },
-                "client_budget_guard": {
-                    "reply_prefix": "Burn guard: переплата 7.00%"
-                }
-            }
-        }));
-        assert_eq!(reply_prefix, "Burn guard: переплата 7.00%");
-    }
-
-    #[test]
-    fn client_budget_target_chat_notice_payload_prefers_source_notice_fields() {
-        let notice = client_budget_target_chat_notice_payload(
-            &json!({
-                "client_budget_target_update": {
-                    "operator_notice": {
-                        "kind": "source-kind",
-                        "thread_id": "source-thread",
-                        "message_text": "source message",
-                        "reply_prefix": "Burn guard: экономия 12.00%",
-                        "exact_chat_command": "/source"
-                    },
-                    "target_percent": 12,
-                    "working_state_write_status": {
-                        "status": "degraded_after_primary_write"
-                    },
-                    "client_budget_guard": {
-                        "reply_prefix": "Burn guard: переплата 7.00%"
-                    }
-                }
-            }),
-            Some("query-thread"),
-        );
-        assert_eq!(notice["kind"], json!("source-kind"));
-        assert_eq!(notice["thread_id"], json!("source-thread"));
-        assert_eq!(notice["message_text"], json!("source message"));
-        assert_eq!(notice["reply_prefix"], json!("Burn guard: экономия 12.00%"));
-        assert_eq!(notice["exact_chat_command"], json!("/source"));
-        assert_eq!(notice["target_percent"], json!(12));
-        assert_eq!(
-            notice["working_state_write_status"]["status"],
-            json!("degraded_after_primary_write")
-        );
-    }
-
-    #[test]
-    fn client_budget_target_chat_notice_payload_falls_back_when_source_notice_fields_blank() {
-        let notice = client_budget_target_chat_notice_payload(
-            &json!({
-                "client_budget_target_update": {
-                    "operator_notice": {
-                        "kind": "   ",
-                        "thread_id": Value::Null,
-                        "message_text": "   ",
-                        "reply_prefix": "   ",
-                        "exact_chat_command": Value::Null
-                    },
-                    "target_percent": 7,
-                    "working_state_write_status": {
-                        "warning": "restore refresh degraded"
-                    },
-                    "client_budget_guard": {
-                        "reply_prefix": "Burn guard: переплата 7.00%"
-                    }
-                }
-            }),
-            Some("query-thread"),
-        );
-        assert_eq!(notice["kind"], json!("client_budget_target_changed"));
-        assert_eq!(notice["thread_id"], json!("query-thread"));
-        assert_eq!(
-            notice["message_text"],
-            json!("Целевая экономия переключена. restore refresh degraded")
-        );
-        assert_eq!(notice["reply_prefix"], json!("Burn guard: переплата 7.00%"));
-        assert!(notice["exact_chat_command"].is_null());
-        assert_eq!(notice["target_percent"], json!(7));
-    }
-
-    #[test]
-    fn client_budget_target_chat_notice_payload_handles_missing_operator_notice() {
-        let notice = client_budget_target_chat_notice_payload(
-            &json!({
-                "client_budget_target_update": {
-                    "target_percent": 9,
-                    "working_state_write_status": {
-                        "status": "ok"
-                    },
-                    "client_budget_guard": {
-                        "reply_prefix": "Burn guard: переплата 7.00%"
-                    }
-                }
-            }),
-            Some("query-thread"),
-        );
-        assert_eq!(notice["kind"], json!("client_budget_target_changed"));
-        assert_eq!(notice["thread_id"], json!("query-thread"));
-        assert_eq!(
-            notice["message_text"],
-            json!("Целевая экономия переключена.")
-        );
-        assert_eq!(notice["reply_prefix"], json!("Burn guard: переплата 7.00%"));
-        assert!(notice["exact_chat_command"].is_null());
-        assert_eq!(notice["target_percent"], json!(9));
-        assert_eq!(notice["working_state_write_status"]["status"], json!("ok"));
-    }
-
-    #[test]
-    fn agent_display_name_update_notice_payload_preserves_thread_id() {
-        let notice =
-            agent_display_name_update_notice_payload("agent.scope", "Agent Name", Some("thread-1"));
-        assert_eq!(notice["kind"], json!("agent_display_name_updated"));
-        assert_eq!(notice["thread_id"], json!("thread-1"));
-        assert_eq!(notice["agent_scope"], json!("agent.scope"));
-        assert_eq!(notice["display_name"], json!("Agent Name"));
-        assert_eq!(
-            notice["message_text"],
-            json!("Имя агента сохранено: Agent Name.")
-        );
-    }
-
-    #[test]
-    fn agent_display_name_update_notice_payload_preserves_missing_thread_id_as_null() {
-        let notice = agent_display_name_update_notice_payload("agent.scope", "Agent Name", None);
-        assert!(notice["thread_id"].is_null());
-    }
-}
-
 pub(super) async fn dashboard_page_handler(State(state): State<ObserveState>) -> impl IntoResponse {
     mark_observe_http_activity(&state).await;
     super::spawn_client_live_meter_refresh(&state).await;
@@ -542,7 +240,7 @@ pub(super) async fn client_budget_root_cause_api_handler(
                 return Ok(materialized.surfaces.root_cause_payload);
             }
             refresh_client_live_meter_on_request(&state).await;
-            let snapshot = thread_bound_snapshot_with_meta(&state, &thread_id).await?;
+            let snapshot = thread_bound_snapshot_with_meta(&state, thread_id).await?;
             return Ok(compact_client_budget_surfaces_from_snapshot(
                 &repo_root,
                 &snapshot,
@@ -615,7 +313,7 @@ pub(super) async fn client_budget_gate_api_handler(
                 return Ok(materialized.gate.gate_payload);
             }
             refresh_client_live_meter_on_request(&state).await;
-            let snapshot = thread_bound_snapshot_with_meta(&state, &thread_id).await?;
+            let snapshot = thread_bound_snapshot_with_meta(&state, thread_id).await?;
             let materialized = compact_client_budget_surfaces_from_snapshot(
                 &repo_root,
                 &snapshot,
@@ -955,4 +653,306 @@ pub(super) fn no_store_headers(
 pub(super) async fn mark_observe_http_activity(state: &ObserveState) {
     let mut cache = state.cache.write().await;
     cache.last_http_request_epoch_ms = Some(now_epoch_ms());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_working_state_warning_to_message_keeps_base_without_warning() {
+        let message = append_working_state_warning_to_message("Target switched.", &json!({}));
+        assert_eq!(message, "Target switched.");
+    }
+
+    #[test]
+    fn append_working_state_warning_to_message_appends_degraded_warning() {
+        let message = append_working_state_warning_to_message(
+            "Target switched.",
+            &json!({
+                "status": "degraded_after_primary_write",
+                "warning": "restore refresh degraded"
+            }),
+        );
+        assert_eq!(message, "Target switched. restore refresh degraded");
+    }
+
+    #[test]
+    fn client_budget_target_notice_message_prefers_source_level_notice_without_reappending() {
+        let message = client_budget_target_notice_message(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "message_text": "Target switched. restore refresh degraded"
+                },
+                "working_state_write_status": {
+                    "warning": "restore refresh degraded"
+                }
+            }
+        }));
+        assert_eq!(message, "Target switched. restore refresh degraded");
+    }
+
+    #[test]
+    fn client_budget_target_notice_message_falls_back_to_default_with_warning() {
+        let message = client_budget_target_notice_message(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "message_text": "   "
+                },
+                "working_state_write_status": {
+                    "warning": "restore refresh degraded"
+                }
+            }
+        }));
+        assert_eq!(
+            message,
+            "Целевая экономия переключена. restore refresh degraded"
+        );
+    }
+
+    #[test]
+    fn client_budget_target_notice_message_falls_back_when_source_notice_is_null() {
+        let message = client_budget_target_notice_message(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "message_text": Value::Null
+                },
+                "working_state_write_status": {
+                    "warning": "restore refresh degraded"
+                }
+            }
+        }));
+        assert_eq!(
+            message,
+            "Целевая экономия переключена. restore refresh degraded"
+        );
+    }
+
+    #[test]
+    fn client_budget_target_notice_kind_prefers_source_notice_kind() {
+        let kind = client_budget_target_notice_kind(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "kind": "client_budget_target_changed"
+                }
+            }
+        }));
+        assert_eq!(kind, "client_budget_target_changed");
+    }
+
+    #[test]
+    fn client_budget_target_notice_kind_falls_back_when_source_kind_missing() {
+        let kind = client_budget_target_notice_kind(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "kind": "   "
+                }
+            }
+        }));
+        assert_eq!(kind, "client_budget_target_changed");
+    }
+
+    #[test]
+    fn client_budget_target_notice_kind_falls_back_when_source_kind_is_null() {
+        let kind = client_budget_target_notice_kind(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "kind": Value::Null
+                }
+            }
+        }));
+        assert_eq!(kind, "client_budget_target_changed");
+    }
+
+    #[test]
+    fn client_budget_target_notice_thread_id_prefers_source_notice_thread_id() {
+        let thread_id = client_budget_target_notice_thread_id(
+            &json!({
+                "client_budget_target_update": {
+                    "operator_notice": {
+                        "thread_id": "source-thread-id"
+                    }
+                }
+            }),
+            Some("query-thread-id"),
+        );
+        assert_eq!(thread_id, json!("source-thread-id"));
+    }
+
+    #[test]
+    fn client_budget_target_notice_thread_id_falls_back_to_query_thread_id() {
+        let thread_id = client_budget_target_notice_thread_id(
+            &json!({
+                "client_budget_target_update": {
+                    "operator_notice": {
+                        "thread_id": "   "
+                    }
+                }
+            }),
+            Some("query-thread-id"),
+        );
+        assert_eq!(thread_id, json!("query-thread-id"));
+    }
+
+    #[test]
+    fn client_budget_target_notice_thread_id_falls_back_when_source_thread_id_is_null() {
+        let thread_id = client_budget_target_notice_thread_id(
+            &json!({
+                "client_budget_target_update": {
+                    "operator_notice": {
+                        "thread_id": Value::Null
+                    }
+                }
+            }),
+            Some("query-thread-id"),
+        );
+        assert_eq!(thread_id, json!("query-thread-id"));
+    }
+
+    #[test]
+    fn client_budget_target_notice_reply_prefix_prefers_source_notice_reply_prefix() {
+        let reply_prefix = client_budget_target_notice_reply_prefix(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "reply_prefix": "Burn guard: экономия 12.00%"
+                },
+                "client_budget_guard": {
+                    "reply_prefix": "Burn guard: переплата 7.00%"
+                }
+            }
+        }));
+        assert_eq!(reply_prefix, "Burn guard: экономия 12.00%");
+    }
+
+    #[test]
+    fn client_budget_target_notice_reply_prefix_falls_back_to_guard_when_source_missing() {
+        let reply_prefix = client_budget_target_notice_reply_prefix(&json!({
+            "client_budget_target_update": {
+                "operator_notice": {
+                    "reply_prefix": "   "
+                },
+                "client_budget_guard": {
+                    "reply_prefix": "Burn guard: переплата 7.00%"
+                }
+            }
+        }));
+        assert_eq!(reply_prefix, "Burn guard: переплата 7.00%");
+    }
+
+    #[test]
+    fn client_budget_target_chat_notice_payload_prefers_source_notice_fields() {
+        let notice = client_budget_target_chat_notice_payload(
+            &json!({
+                "client_budget_target_update": {
+                    "operator_notice": {
+                        "kind": "source-kind",
+                        "thread_id": "source-thread",
+                        "message_text": "source message",
+                        "reply_prefix": "Burn guard: экономия 12.00%",
+                        "exact_chat_command": "/source"
+                    },
+                    "target_percent": 12,
+                    "working_state_write_status": {
+                        "status": "degraded_after_primary_write"
+                    },
+                    "client_budget_guard": {
+                        "reply_prefix": "Burn guard: переплата 7.00%"
+                    }
+                }
+            }),
+            Some("query-thread"),
+        );
+        assert_eq!(notice["kind"], json!("source-kind"));
+        assert_eq!(notice["thread_id"], json!("source-thread"));
+        assert_eq!(notice["message_text"], json!("source message"));
+        assert_eq!(notice["reply_prefix"], json!("Burn guard: экономия 12.00%"));
+        assert_eq!(notice["exact_chat_command"], json!("/source"));
+        assert_eq!(notice["target_percent"], json!(12));
+        assert_eq!(
+            notice["working_state_write_status"]["status"],
+            json!("degraded_after_primary_write")
+        );
+    }
+
+    #[test]
+    fn client_budget_target_chat_notice_payload_falls_back_when_source_notice_fields_blank() {
+        let notice = client_budget_target_chat_notice_payload(
+            &json!({
+                "client_budget_target_update": {
+                    "operator_notice": {
+                        "kind": "   ",
+                        "thread_id": Value::Null,
+                        "message_text": "   ",
+                        "reply_prefix": "   ",
+                        "exact_chat_command": Value::Null
+                    },
+                    "target_percent": 7,
+                    "working_state_write_status": {
+                        "warning": "restore refresh degraded"
+                    },
+                    "client_budget_guard": {
+                        "reply_prefix": "Burn guard: переплата 7.00%"
+                    }
+                }
+            }),
+            Some("query-thread"),
+        );
+        assert_eq!(notice["kind"], json!("client_budget_target_changed"));
+        assert_eq!(notice["thread_id"], json!("query-thread"));
+        assert_eq!(
+            notice["message_text"],
+            json!("Целевая экономия переключена. restore refresh degraded")
+        );
+        assert_eq!(notice["reply_prefix"], json!("Burn guard: переплата 7.00%"));
+        assert!(notice["exact_chat_command"].is_null());
+        assert_eq!(notice["target_percent"], json!(7));
+    }
+
+    #[test]
+    fn client_budget_target_chat_notice_payload_handles_missing_operator_notice() {
+        let notice = client_budget_target_chat_notice_payload(
+            &json!({
+                "client_budget_target_update": {
+                    "target_percent": 9,
+                    "working_state_write_status": {
+                        "status": "ok"
+                    },
+                    "client_budget_guard": {
+                        "reply_prefix": "Burn guard: переплата 7.00%"
+                    }
+                }
+            }),
+            Some("query-thread"),
+        );
+        assert_eq!(notice["kind"], json!("client_budget_target_changed"));
+        assert_eq!(notice["thread_id"], json!("query-thread"));
+        assert_eq!(
+            notice["message_text"],
+            json!("Целевая экономия переключена.")
+        );
+        assert_eq!(notice["reply_prefix"], json!("Burn guard: переплата 7.00%"));
+        assert!(notice["exact_chat_command"].is_null());
+        assert_eq!(notice["target_percent"], json!(9));
+        assert_eq!(notice["working_state_write_status"]["status"], json!("ok"));
+    }
+
+    #[test]
+    fn agent_display_name_update_notice_payload_preserves_thread_id() {
+        let notice =
+            agent_display_name_update_notice_payload("agent.scope", "Agent Name", Some("thread-1"));
+        assert_eq!(notice["kind"], json!("agent_display_name_updated"));
+        assert_eq!(notice["thread_id"], json!("thread-1"));
+        assert_eq!(notice["agent_scope"], json!("agent.scope"));
+        assert_eq!(notice["display_name"], json!("Agent Name"));
+        assert_eq!(
+            notice["message_text"],
+            json!("Имя агента сохранено: Agent Name.")
+        );
+    }
+
+    #[test]
+    fn agent_display_name_update_notice_payload_preserves_missing_thread_id_as_null() {
+        let notice = agent_display_name_update_notice_payload("agent.scope", "Agent Name", None);
+        assert!(notice["thread_id"].is_null());
+    }
 }

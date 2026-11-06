@@ -1234,10 +1234,10 @@ fn artifact_cleanup_pressure_state(
 }
 
 fn artifact_cleanup_operator_reclaim_hints(cleanup: &Value) -> Vec<Value> {
-    if let Some(hints) = cleanup["operator_reclaim_hints"].as_array() {
-        if !hints.is_empty() {
-            return hints.clone();
-        }
+    if let Some(hints) = cleanup["operator_reclaim_hints"].as_array()
+        && !hints.is_empty()
+    {
+        return hints.clone();
     }
 
     let mut hints = Vec::new();
@@ -1309,14 +1309,12 @@ fn artifact_cleanup_status(snapshot: &Value, machine: Option<&MachineSummary>) -
     if !cleanup.is_object() || cleanup["status"].as_str().is_some() {
         return "unknown";
     }
-    if cleanup["selected"].as_u64().unwrap_or(0) > 0 {
-        "alert"
-    } else if cleanup["repo_inventory"]["unmanaged_alert_triggered"].as_bool() == Some(true) {
-        "alert"
-    } else if cleanup["manual_only_reclaimable_bytes"]
-        .as_u64()
-        .unwrap_or(0)
-        > 0
+    if cleanup["selected"].as_u64().unwrap_or(0) > 0
+        || cleanup["repo_inventory"]["unmanaged_alert_triggered"].as_bool() == Some(true)
+        || cleanup["manual_only_reclaimable_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
     {
         "alert"
     } else if let Some(status) = artifact_cleanup_pressure_state(cleanup, machine) {

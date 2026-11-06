@@ -8,12 +8,12 @@ pub(crate) fn load_config(repo_root: &Path) -> Result<TokenBudgetConfigFile> {
     let canonical_config_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     if let Some((size_bytes, modified_epoch_ms)) = token_budget_config_file_signature(&path) {
         let cache = TOKEN_BUDGET_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.get(&canonical_config_path) {
-                if entry.size_bytes == size_bytes && entry.modified_epoch_ms == modified_epoch_ms {
-                    return Ok(entry.config.clone());
-                }
-            }
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.get(&canonical_config_path)
+            && entry.size_bytes == size_bytes
+            && entry.modified_epoch_ms == modified_epoch_ms
+        {
+            return Ok(entry.config.clone());
         }
     }
     let raw = match fs::read_to_string(&path) {
@@ -181,40 +181,6 @@ fn repo_config_public_savings_window_hours(path: &Path) -> Result<Option<u64>> {
     Ok(Some(hours))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn load_config_falls_back_to_amai_repo_config_for_plain_project_roots() {
-        let temp_root = std::env::temp_dir().join(format!(
-            "amai-token-budget-config-fallback-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_root).expect("create temp root");
-
-        let resolved = resolve_token_budget_config_path(&temp_root);
-        let expected = Path::new(env!("CARGO_MANIFEST_DIR")).join(CONFIG_RELATIVE_PATH);
-        assert_eq!(
-            fs::canonicalize(resolved).expect("resolved canonical path"),
-            fs::canonicalize(expected).expect("expected canonical path")
-        );
-
-        let config = load_config(&temp_root).expect("fallback config");
-        assert!(!config.default_profile.is_empty());
-        assert!(
-            config.profiles.contains_key(&config.default_profile),
-            "default profile must resolve after fallback"
-        );
-
-        let _ = fs::remove_dir_all(temp_root);
-    }
-}
-
 pub(crate) async fn load_events(
     db: &Client,
     include_verify_events: bool,
@@ -226,7 +192,10 @@ pub(crate) async fn load_events(
         limit,
     )
     .await?;
-    Ok(filter_dashboard_token_events(events, include_verify_events))
+    Ok(filter_dashboard_token_events(
+        &events,
+        include_verify_events,
+    ))
 }
 
 pub(crate) fn dashboard_event_snapshot_kinds(
@@ -239,87 +208,538 @@ pub(crate) fn dashboard_event_snapshot_kinds(
     }
 }
 
+fn dashboard_token_events_profile_enabled() -> bool {
+    std::env::var("AMAI_PROFILE_CONTINUITY")
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            !normalized.is_empty() && normalized != "0" && normalized != "false"
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn dashboard_token_events_cache_write_allowed() -> bool {
+    dashboard_token_events_cache_write_allowed_for_value(
+        std::env::var("AMAI_OBSERVE_REFRESH_READ_ONLY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn dashboard_token_events_cache_write_allowed_for_value(read_only_value: Option<&str>) -> bool {
+    !read_only_value.is_some_and(|value| value.trim() == "1")
+}
+
+#[cfg(test)]
+mod dashboard_token_events_cache_write_guard_tests {
+    use super::dashboard_token_events_cache_write_allowed_for_value;
+
+    #[test]
+    fn cache_write_guard_is_false_only_when_read_only_mode_is_enabled() {
+        assert!(dashboard_token_events_cache_write_allowed_for_value(None));
+        assert!(dashboard_token_events_cache_write_allowed_for_value(Some(
+            "0"
+        )));
+        assert!(dashboard_token_events_cache_write_allowed_for_value(Some(
+            "false"
+        )));
+        assert!(dashboard_token_events_cache_write_allowed_for_value(Some(
+            "true"
+        )));
+        assert!(!dashboard_token_events_cache_write_allowed_for_value(Some(
+            "1"
+        )));
+        assert!(!dashboard_token_events_cache_write_allowed_for_value(Some(
+            " 1 "
+        )));
+    }
+}
+
+fn dashboard_token_events_profile(
+    stage: &str,
+    phase: &str,
+    elapsed_ms: Option<u128>,
+    details: &str,
+) {
+    if !dashboard_token_events_profile_enabled() {
+        return;
+    }
+    match elapsed_ms {
+        Some(elapsed_ms) => eprintln!(
+            "[amai-continuity-profile] stage=dashboard_token_events.{stage} phase={phase} elapsed_ms={elapsed_ms} {details}"
+        ),
+        None => eprintln!(
+            "[amai-continuity-profile] stage=dashboard_token_events.{stage} phase={phase} {details}"
+        ),
+    }
+}
+
 async fn load_raw_events(
     db: &Client,
     snapshot_kinds: &[&str],
     limit: Option<i64>,
 ) -> Result<Vec<TokenBudgetEvent>> {
-    let rows = postgres::list_observability_snapshots_by_kinds(db, snapshot_kinds, limit).await?;
+    Ok(load_raw_events_with_row_count(db, snapshot_kinds, limit)
+        .await?
+        .0)
+}
+
+async fn load_raw_events_with_row_count(
+    db: &Client,
+    snapshot_kinds: &[&str],
+    limit: Option<i64>,
+) -> Result<(Vec<TokenBudgetEvent>, usize)> {
+    let query_started = std::time::Instant::now();
+    dashboard_token_events_profile(
+        "raw_rows_query",
+        "started",
+        None,
+        &format!(
+            "snapshot_kinds={} limit={} mode=stream",
+            snapshot_kinds.len(),
+            limit.map_or_else(|| "none".to_string(), |value| value.to_string())
+        ),
+    );
+    dashboard_token_events_profile("raw_rows_parse", "started", None, "mode=stream");
     let mut events = Vec::new();
-    for row in rows {
-        if let Some(event) = parse_snapshot_event(&row)? {
-            events.push(event);
-        }
+    let mut parse_elapsed = std::time::Duration::ZERO;
+    let row_count =
+        postgres::visit_observability_snapshots_by_kinds(db, snapshot_kinds, limit, |row| {
+            let parse_started = std::time::Instant::now();
+            let parsed_event = parse_snapshot_event(&row);
+            parse_elapsed += parse_started.elapsed();
+            if let Some(event) = parsed_event? {
+                events.push(event);
+            }
+            Ok(())
+        })
+        .await?;
+    let total_elapsed = query_started.elapsed();
+    let query_elapsed = total_elapsed.saturating_sub(parse_elapsed);
+    dashboard_token_events_profile(
+        "raw_rows_query",
+        "completed",
+        Some(query_elapsed.as_millis()),
+        &format!("rows={row_count} mode=stream"),
+    );
+    dashboard_token_events_profile(
+        "raw_rows_parse",
+        "completed",
+        Some(parse_elapsed.as_millis()),
+        &format!("rows={row_count} events={} mode=stream", events.len()),
+    );
+    Ok((events, row_count))
+}
+
+async fn load_raw_events_with_summary(
+    db: &Client,
+    snapshot_kinds: &[&str],
+) -> Result<(
+    Vec<TokenBudgetEvent>,
+    Vec<postgres::ObservabilitySnapshotKindSummary>,
+)> {
+    let query_started = std::time::Instant::now();
+    dashboard_token_events_profile(
+        "raw_rows_query",
+        "started",
+        None,
+        &format!(
+            "snapshot_kinds={} limit=none mode=stream-with-summary",
+            snapshot_kinds.len()
+        ),
+    );
+    dashboard_token_events_profile(
+        "raw_rows_parse",
+        "started",
+        None,
+        "mode=stream-with-summary",
+    );
+    let mut events = Vec::new();
+    let mut parse_elapsed = std::time::Duration::ZERO;
+    let (row_count, summary) =
+        postgres::visit_token_event_snapshots_with_summary(db, snapshot_kinds, |row| {
+            let parse_started = std::time::Instant::now();
+            let parsed_event = parse_snapshot_event(&row);
+            parse_elapsed += parse_started.elapsed();
+            if let Some(event) = parsed_event? {
+                events.push(event);
+            }
+            Ok(())
+        })
+        .await?;
+    let total_elapsed = query_started.elapsed();
+    let query_elapsed = total_elapsed.saturating_sub(parse_elapsed);
+    dashboard_token_events_profile(
+        "raw_rows_query",
+        "completed",
+        Some(query_elapsed.as_millis()),
+        &format!("rows={row_count} mode=stream-with-summary"),
+    );
+    dashboard_token_events_profile(
+        "raw_rows_parse",
+        "completed",
+        Some(parse_elapsed.as_millis()),
+        &format!(
+            "rows={row_count} events={} summary_kinds={} mode=stream-with-summary",
+            events.len(),
+            summary.len()
+        ),
+    );
+    Ok((events, summary))
+}
+
+#[derive(Debug)]
+struct DashboardTokenEventSnapshotChanged;
+
+impl std::fmt::Display for DashboardTokenEventSnapshotChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("token-event metadata changed while the payload snapshot was loading")
     }
-    Ok(events)
+}
+
+impl std::error::Error for DashboardTokenEventSnapshotChanged {}
+
+async fn load_recent_raw_events_with_summary(
+    db: &Client,
+    snapshot_kinds: &[&str],
+    recent_limit: i64,
+) -> Result<(
+    Vec<TokenBudgetEvent>,
+    usize,
+    usize,
+    Vec<postgres::ObservabilitySnapshotKindSummary>,
+)> {
+    let query_started = std::time::Instant::now();
+    dashboard_token_events_profile(
+        "raw_rows_query",
+        "started",
+        None,
+        &format!(
+            "snapshot_kinds={} recent_limit={} mode=stream-metadata-with-recent-payloads",
+            snapshot_kinds.len(),
+            recent_limit
+        ),
+    );
+    let mut ranked_events = Vec::<(i64, TokenBudgetEvent)>::new();
+    let mut parse_elapsed = std::time::Duration::ZERO;
+    let (source_rows, recent_rows, summary) =
+        postgres::visit_token_event_metadata_with_recent_payloads(
+            db,
+            snapshot_kinds,
+            recent_limit,
+            |row, rank| {
+                let parse_started = std::time::Instant::now();
+                let parsed_event = parse_snapshot_event(&row);
+                parse_elapsed += parse_started.elapsed();
+                if let Some(event) = parsed_event? {
+                    ranked_events.push((rank, event));
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    // Reconstitute the legacy ORDER BY created_at DESC source order before the subsequent
+    // stable ascending sort, so same-timestamp follow-up attribution keeps its established input
+    // behavior. The rank is bounded by recent_limit; the summary scan has no payload vector.
+    ranked_events.sort_by_key(|(rank, _)| *rank);
+    let events = ranked_events
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect::<Vec<_>>();
+    let total_elapsed = query_started.elapsed();
+    let query_elapsed = total_elapsed.saturating_sub(parse_elapsed);
+    dashboard_token_events_profile(
+        "raw_rows_query",
+        "completed",
+        Some(query_elapsed.as_millis()),
+        &format!(
+            "source_rows={source_rows} recent_payload_rows={recent_rows} mode=stream-metadata-with-recent-payloads"
+        ),
+    );
+    dashboard_token_events_profile(
+        "raw_rows_parse",
+        "completed",
+        Some(parse_elapsed.as_millis()),
+        &format!(
+            "source_rows={source_rows} recent_events={} summary_kinds={} mode=stream-metadata-with-recent-payloads",
+            events.len(),
+            summary.len()
+        ),
+    );
+    Ok((events, recent_rows, source_rows, summary))
 }
 
 pub(crate) fn filter_dashboard_token_events(
+    raw_events: &[TokenBudgetEvent],
+    include_verify_events: bool,
+) -> Vec<TokenBudgetEvent> {
+    filter_shadowed_live_events(raw_events, |event| {
+        include_traffic_class_in_report(&event.traffic_class, include_verify_events)
+            && !live_event_is_engineering_runtime_contamination(event)
+            && !live_event_has_invalid_runtime_contract(event)
+    })
+}
+
+/// Filter a report-owned vector in place. This avoids retaining the raw history and a second
+/// cloned survivor vector at once on the main dashboard path.
+pub(crate) fn filter_dashboard_token_events_owned(
     raw_events: Vec<TokenBudgetEvent>,
     include_verify_events: bool,
 ) -> Vec<TokenBudgetEvent> {
-    let events = suppress_shadowed_live_events(raw_events);
-    events
-        .into_iter()
-        .filter(|event| {
-            include_traffic_class_in_report(&event.traffic_class, include_verify_events)
-                && !live_event_is_engineering_runtime_contamination(event)
-                && !live_event_has_invalid_runtime_contract(event)
-        })
-        .collect()
+    filter_shadowed_live_events_owned(raw_events, |event| {
+        include_traffic_class_in_report(&event.traffic_class, include_verify_events)
+            && !live_event_is_engineering_runtime_contamination(event)
+            && !live_event_has_invalid_runtime_contract(event)
+    })
 }
 
-pub(crate) async fn load_dashboard_token_events(
+pub(crate) fn filter_cached_dashboard_token_events(
+    raw_events: std::sync::Arc<Vec<TokenBudgetEvent>>,
+    include_verify_events: bool,
+) -> Vec<TokenBudgetEvent> {
+    match std::sync::Arc::try_unwrap(raw_events) {
+        Ok(owned_events) => {
+            filter_dashboard_token_events_owned(owned_events, include_verify_events)
+        }
+        // Read-only mode may retain an Arc in the process cache. Avoid cloning another full raw
+        // vector in that case; produce just the admitted output from the borrowed cache instead.
+        Err(shared_events) => {
+            filter_dashboard_token_events(shared_events.as_slice(), include_verify_events)
+        }
+    }
+}
+
+/// Load a sorted, admitted, follow-up-reconciled event history. Same-signature active report
+/// callers share the same Arc; the process registry stores only Weak references, so this does not
+/// pin lifetime history once the final report releases it.
+pub(crate) async fn load_dashboard_token_events_shared(
     db: &Client,
     repo_root: &Path,
     include_verify_events: bool,
-) -> Result<Vec<TokenBudgetEvent>> {
+    session_gap_ms: i64,
+) -> Result<std::sync::Arc<Vec<TokenBudgetEvent>>> {
     let snapshot_kinds = dashboard_event_snapshot_kinds(include_verify_events);
+    let summary_started = std::time::Instant::now();
+    dashboard_token_events_profile(
+        "snapshot_kind_summary",
+        "started",
+        None,
+        &format!("snapshot_kinds={}", snapshot_kinds.len()),
+    );
     let summary = postgres::summarize_observability_snapshots_by_kinds(db, snapshot_kinds).await?;
-    load_dashboard_token_events_with_summary(
+    dashboard_token_events_profile(
+        "snapshot_kind_summary",
+        "completed",
+        Some(summary_started.elapsed().as_millis()),
+        &format!("summary_rows={}", summary.len()),
+    );
+    load_dashboard_token_events_with_summary_shared(
         db,
         repo_root,
         include_verify_events,
         snapshot_kinds,
         &summary,
+        session_gap_ms,
     )
     .await
 }
 
-pub(crate) async fn load_dashboard_token_events_with_summary(
+pub(crate) async fn load_dashboard_token_events_with_summary_shared(
     db: &Client,
     repo_root: &Path,
     include_verify_events: bool,
     snapshot_kinds: &[&str],
     summary: &[postgres::ObservabilitySnapshotKindSummary],
-) -> Result<Vec<TokenBudgetEvent>> {
-    let invalidation_epoch_ms = current_dashboard_token_events_invalidation_epoch_ms(repo_root);
-    let signature =
-        dashboard_token_events_signature(snapshot_kinds, &summary, invalidation_epoch_ms);
-    if let Some(raw_events) = cached_dashboard_token_events(repo_root, snapshot_kinds, &signature) {
-        return Ok(filter_dashboard_token_events(
-            raw_events,
-            include_verify_events,
-        ));
-    }
-    if let Some((previous_summary, previous_raw_events)) =
-        cached_dashboard_token_events_entry(repo_root, snapshot_kinds)
-    {
-        if let Some(delta_limit) =
-            dashboard_token_events_delta_limit(&previous_summary, &summary, 32)
+    session_gap_ms: i64,
+) -> Result<std::sync::Arc<Vec<TokenBudgetEvent>>> {
+    let mut current_summary = summary.to_vec();
+    let mut snapshot_change_retries = 0_u8;
+
+    loop {
+        let invalidation_epoch_ms = current_dashboard_token_events_invalidation_epoch_ms(repo_root);
+        let signature = dashboard_token_events_signature(
+            snapshot_kinds,
+            &current_summary,
+            invalidation_epoch_ms,
+        );
+
+        if let Some(events) =
+            super::dashboard_event_cache_runtime::cached_dashboard_token_events_report_events(
+                repo_root,
+                snapshot_kinds,
+                &signature,
+                session_gap_ms,
+            )
         {
-            let delta_events = load_raw_events(db, snapshot_kinds, Some(delta_limit)).await?;
-            let merged = merge_dashboard_token_events(previous_raw_events, delta_events);
-            store_dashboard_token_events(repo_root, snapshot_kinds, &signature, &summary, &merged);
-            return Ok(filter_dashboard_token_events(merged, include_verify_events));
+            if current_dashboard_token_events_invalidation_epoch_ms(repo_root)
+                == invalidation_epoch_ms
+            {
+                return Ok(events);
+            }
+            snapshot_change_retries = snapshot_change_retries.saturating_add(1);
+            if snapshot_change_retries >= 3 {
+                return Err(anyhow!(
+                    "token-event invalidation changed during three cache lookups; refusing to return a stale report generation"
+                ));
+            }
+            current_summary =
+                postgres::summarize_observability_snapshots_by_kinds(db, snapshot_kinds).await?;
+            continue;
         }
+
+        let signature_started = std::time::Instant::now();
+        dashboard_token_events_profile(
+            "signature_and_cache_lookup",
+            "started",
+            None,
+            &format!(
+                "snapshot_kinds={} summary_rows={}",
+                snapshot_kinds.len(),
+                current_summary.len()
+            ),
+        );
+
+        // The single-flight cell shares one normalization pass during initial loading. The weak
+        // normalized-history cache lets active report builders share that Arc without pinning it
+        // after their final reader exits.
+        let load_cell = super::dashboard_event_cache_runtime::dashboard_token_events_load_cell(
+            repo_root,
+            snapshot_kinds,
+            &signature,
+            session_gap_ms,
+        );
+        let load_result = load_cell
+            .get_or_try_init(|| async {
+                let raw_events = if let Some(raw_events) =
+                    cached_dashboard_token_events(repo_root, snapshot_kinds, &signature)
+                {
+                    dashboard_token_events_profile(
+                        "signature_and_cache_lookup",
+                        "cache_hit",
+                        Some(signature_started.elapsed().as_millis()),
+                        &format!("events={}", raw_events.len()),
+                    );
+                    update_cached_dashboard_token_events_summary(
+                        repo_root,
+                        snapshot_kinds,
+                        &signature,
+                        &current_summary,
+                        raw_events.as_slice(),
+                    );
+                    raw_events
+                } else {
+                    dashboard_token_events_profile(
+                        "signature_and_cache_lookup",
+                        "cache_miss",
+                        Some(signature_started.elapsed().as_millis()),
+                        "",
+                    );
+
+                    // Content COUNT/MAX/fingerprint and event payloads must come from the same
+                    // SQL statement snapshot. A separate fingerprint query followed by a payload
+                    // query can straddle commits (including A→B→A changes) and cache generation B
+                    // under generation A's signature.
+                    let (raw_events, loaded_summary) =
+                        load_raw_events_with_summary(db, snapshot_kinds).await?;
+                    let loaded_signature = dashboard_token_events_signature(
+                        snapshot_kinds,
+                        &loaded_summary,
+                        invalidation_epoch_ms,
+                    );
+                    let invalidation_after_load =
+                        current_dashboard_token_events_invalidation_epoch_ms(repo_root);
+                    if loaded_signature != signature
+                        || invalidation_after_load != invalidation_epoch_ms
+                    {
+                        return Err(anyhow::Error::new(DashboardTokenEventSnapshotChanged));
+                    }
+
+                    let store_started = std::time::Instant::now();
+                    dashboard_token_events_profile(
+                        "cache_store",
+                        "started",
+                        None,
+                        &format!("events={}", raw_events.len()),
+                    );
+                    let raw_events = store_dashboard_token_events(
+                        repo_root,
+                        snapshot_kinds,
+                        &signature,
+                        &loaded_summary,
+                        raw_events,
+                    );
+                    dashboard_token_events_profile(
+                        "cache_store",
+                        "completed",
+                        Some(store_started.elapsed().as_millis()),
+                        &format!("events={}", raw_events.len()),
+                    );
+                    raw_events
+                };
+
+                let filtered =
+                    filter_cached_dashboard_token_events(raw_events, include_verify_events);
+                let mut sorted = filtered;
+                sorted.sort_by_key(|event| event.created_at_epoch_ms);
+                let reconciled = reconcile_followup_recovery_owned(sorted, session_gap_ms);
+                Ok::<_, anyhow::Error>(std::sync::Arc::new(reconciled))
+            })
+            .await;
+
+        let shared_events = match load_result {
+            Ok(events) => std::sync::Arc::clone(events),
+            Err(error)
+                if error
+                    .downcast_ref::<DashboardTokenEventSnapshotChanged>()
+                    .is_some() =>
+            {
+                snapshot_change_retries = snapshot_change_retries.saturating_add(1);
+                dashboard_token_events_profile(
+                    "snapshot_consistency",
+                    "retry",
+                    None,
+                    &format!("attempt={snapshot_change_retries}"),
+                );
+                if snapshot_change_retries >= 3 {
+                    return Err(anyhow!(
+                        "token-event source kept changing during three cache refresh attempts; refusing to cache/report a mixed generation"
+                    ));
+                }
+                current_summary =
+                    postgres::summarize_observability_snapshots_by_kinds(db, snapshot_kinds)
+                        .await?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        if current_dashboard_token_events_invalidation_epoch_ms(repo_root) != invalidation_epoch_ms
+        {
+            snapshot_change_retries = snapshot_change_retries.saturating_add(1);
+            dashboard_token_events_profile(
+                "snapshot_consistency",
+                "retry",
+                None,
+                &format!("invalidation_attempt={snapshot_change_retries}"),
+            );
+            if snapshot_change_retries >= 3 {
+                return Err(anyhow!(
+                    "token-event invalidation changed during three report normalizations; refusing to return a stale report generation"
+                ));
+            }
+            current_summary =
+                postgres::summarize_observability_snapshots_by_kinds(db, snapshot_kinds).await?;
+            continue;
+        }
+
+        super::dashboard_event_cache_runtime::store_dashboard_token_events_report_events(
+            repo_root,
+            snapshot_kinds,
+            &signature,
+            session_gap_ms,
+            &shared_events,
+        );
+        return Ok(shared_events);
     }
-    let raw_events = load_raw_events(db, snapshot_kinds, None).await?;
-    store_dashboard_token_events(repo_root, snapshot_kinds, &signature, &summary, &raw_events);
-    Ok(filter_dashboard_token_events(
-        raw_events,
-        include_verify_events,
-    ))
 }
 
 pub(crate) fn recent_current_session_slice_complete(
@@ -338,12 +758,11 @@ pub(crate) fn recent_current_session_slice_complete(
         return false;
     };
     if !latest.session_id.trim().is_empty() {
-        return events
-            .iter()
-            .rev()
-            .skip_while(|event| event.session_id == latest.session_id)
-            .next()
-            .is_some();
+        // A session ID is not guaranteed to form one contiguous block: current_session_events
+        // deliberately selects every admitted event with the latest explicit ID, even when older
+        // events with that ID are separated by other sessions. A different ID within this tail
+        // therefore cannot prove the 512-row slice complete; fall back to the full exact history.
+        return false;
     }
     let session_events = current_session_events(events, session_gap_ms);
     if session_events.is_empty() {
@@ -370,7 +789,7 @@ pub(crate) async fn load_dashboard_current_session_events(
     repo_root: &Path,
     include_verify_events: bool,
     session_gap_ms: i64,
-) -> Result<Vec<TokenBudgetEvent>> {
+) -> Result<std::sync::Arc<Vec<TokenBudgetEvent>>> {
     let snapshot_kinds = dashboard_event_snapshot_kinds(include_verify_events);
     let summary = postgres::summarize_observability_snapshots_by_kinds(db, snapshot_kinds).await?;
     let invalidation_epoch_ms = current_dashboard_token_events_invalidation_epoch_ms(repo_root);
@@ -381,47 +800,107 @@ pub(crate) async fn load_dashboard_current_session_events(
     {
         return Ok(events);
     }
-    if let Some(raw_events) = cached_dashboard_token_events(repo_root, snapshot_kinds, &signature) {
-        let mut events = filter_dashboard_token_events(raw_events, include_verify_events);
-        events.sort_by_key(|event| event.created_at_epoch_ms);
-        let events = reconcile_followup_recovery(&events, session_gap_ms);
-        let events = current_session_events(&events, session_gap_ms);
-        store_dashboard_current_session_events(repo_root, &signature, session_gap_ms, &events);
+    if let Some(report_events) =
+        super::dashboard_event_cache_runtime::cached_dashboard_token_events_report_events(
+            repo_root,
+            snapshot_kinds,
+            &signature,
+            session_gap_ms,
+        )
+    {
+        let events = std::sync::Arc::new(current_session_events(&report_events, session_gap_ms));
+        store_dashboard_current_session_events(
+            repo_root,
+            &signature,
+            session_gap_ms,
+            std::sync::Arc::clone(&events),
+        );
         return Ok(events);
     }
-    let raw_recent_events = load_raw_events(
-        db,
+    if let Some(raw_events) = cached_dashboard_token_events(repo_root, snapshot_kinds, &signature) {
+        // Keep the raw Arc alive while the shared report loader looks it up: persistent mode
+        // stores only a Weak reference, and the loader upgrades it into the normalized-history
+        // single-flight so other active report builders can reuse the same filtered history.
+        let report_events = load_dashboard_token_events_with_summary_shared(
+            db,
+            repo_root,
+            include_verify_events,
+            snapshot_kinds,
+            &summary,
+            session_gap_ms,
+        )
+        .await?;
+        drop(raw_events);
+        let events = std::sync::Arc::new(current_session_events(&report_events, session_gap_ms));
+        store_dashboard_current_session_events(
+            repo_root,
+            &signature,
+            session_gap_ms,
+            std::sync::Arc::clone(&events),
+        );
+        return Ok(events);
+    }
+    // This statement computes the full source fingerprint and fetches only the newest bounded
+    // payload slice from one MVCC snapshot. The summary returned here, not the preceding summary
+    // query, owns the current-session cache signature.
+    let (raw_recent_events, recent_payload_rows, _source_rows, recent_summary) =
+        load_recent_raw_events_with_summary(
+            db,
+            snapshot_kinds,
+            DASHBOARD_CURRENT_SESSION_RECENT_EVENTS_LIMIT,
+        )
+        .await?;
+    let recent_invalidation_epoch_ms =
+        current_dashboard_token_events_invalidation_epoch_ms(repo_root);
+    let recent_signature = dashboard_token_events_signature(
         snapshot_kinds,
-        Some(DASHBOARD_CURRENT_SESSION_RECENT_EVENTS_LIMIT),
-    )
-    .await?;
-    let fetched_rows = raw_recent_events.len();
-    let mut recent_events = filter_dashboard_token_events(raw_recent_events, include_verify_events);
+        &recent_summary,
+        recent_invalidation_epoch_ms,
+    );
+    let source_generation_changed = recent_signature != signature;
+
+    let mut recent_events =
+        filter_dashboard_token_events(&raw_recent_events, include_verify_events);
     recent_events.sort_by_key(|event| event.created_at_epoch_ms);
-    let recent_events = reconcile_followup_recovery(&recent_events, session_gap_ms);
-    if recent_current_session_slice_complete(
-        &recent_events,
-        fetched_rows,
-        DASHBOARD_CURRENT_SESSION_RECENT_EVENTS_LIMIT,
-        session_gap_ms,
-    ) {
-        let events = current_session_events(&recent_events, session_gap_ms);
-        store_dashboard_current_session_events(repo_root, &signature, session_gap_ms, &events);
+    let recent_events = reconcile_followup_recovery_owned(recent_events, session_gap_ms);
+    if !source_generation_changed
+        && recent_current_session_slice_complete(
+            &recent_events,
+            recent_payload_rows,
+            DASHBOARD_CURRENT_SESSION_RECENT_EVENTS_LIMIT,
+            session_gap_ms,
+        )
+    {
+        let events = std::sync::Arc::new(current_session_events(&recent_events, session_gap_ms));
+        store_dashboard_current_session_events(
+            repo_root,
+            &recent_signature,
+            session_gap_ms,
+            std::sync::Arc::clone(&events),
+        );
         return Ok(events);
     }
 
-    let mut events = load_dashboard_token_events_with_summary(
+    // Either the source changed since the first signature check, or this recent slice cannot
+    // prove the whole exact session. Load the full report history using the summary paired with
+    // this statement snapshot; the shared loader rechecks its payload+fingerprint statement before
+    // caching to reject another concurrent generation change.
+    let report_events = load_dashboard_token_events_with_summary_shared(
         db,
         repo_root,
         include_verify_events,
         snapshot_kinds,
-        &summary,
+        &recent_summary,
+        session_gap_ms,
     )
     .await?;
-    events.sort_by_key(|event| event.created_at_epoch_ms);
-    let events = reconcile_followup_recovery(&events, session_gap_ms);
-    let events = current_session_events(&events, session_gap_ms);
-    store_dashboard_current_session_events(repo_root, &signature, session_gap_ms, &events);
+    let events = std::sync::Arc::new(current_session_events(&report_events, session_gap_ms));
+    store_dashboard_current_session_events(
+        repo_root,
+        &recent_signature,
+        session_gap_ms,
+        std::sync::Arc::clone(&events),
+    );
     Ok(events)
 }
 
@@ -440,6 +919,7 @@ pub(crate) fn dashboard_token_events_signature(
                     "snapshot_kind": item.snapshot_kind,
                     "snapshots_count": item.snapshots_count,
                     "latest_created_at_epoch_ms": item.latest_created_at_epoch_ms,
+                    "content_fingerprint": item.content_fingerprint,
                 })
             })
             .collect::<Vec<_>>(),
@@ -577,74 +1057,242 @@ fn live_event_has_invalid_runtime_contract(event: &TokenBudgetEvent) -> bool {
         && event.retrieval_scope_signature.is_none()
 }
 
-fn shadowed_live_event_key(event: &TokenBudgetEvent) -> Option<String> {
-    let correlation_id = event.correlation_id.trim();
-    if correlation_id.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{}:{}:{}:{}:{}",
-        event.project, event.namespace, event.agent_scope, event.measurement_scope, correlation_id
-    ))
+#[derive(Clone, Copy)]
+struct JoinedEventKey<'a> {
+    parts: [&'a str; 6],
+    part_count: usize,
 }
 
-pub(crate) fn suppress_shadowed_live_events(
-    events: Vec<TokenBudgetEvent>,
-) -> Vec<TokenBudgetEvent> {
-    let mut newest_shadow_by_key = BTreeMap::<String, (i64, i64, String)>::new();
-    let mut newest_live_by_usage_identity = BTreeMap::<String, (i64, i64, String)>::new();
-    for event in &events {
-        if let Some(key) = live_usage_identity_shadow_key(event) {
-            let version = event_shadow_version_key(event);
-            newest_live_by_usage_identity
-                .entry(key)
-                .and_modify(|current| {
-                    if *current < version {
-                        *current = version.clone();
-                    }
-                })
-                .or_insert(version);
+impl<'a> JoinedEventKey<'a> {
+    fn live_usage(event: &'a TokenBudgetEvent) -> Option<Self> {
+        if event.traffic_class != "live" {
+            return None;
         }
+        let event_id = event.event_id.trim();
+        if event_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            parts: [
+                &event.project,
+                &event.namespace,
+                &event.agent_scope,
+                &event.measurement_scope,
+                &event.source_kind,
+                event_id,
+            ],
+            part_count: 6,
+        })
+    }
+
+    fn shadow(event: &'a TokenBudgetEvent) -> Option<Self> {
+        let correlation_id = event.correlation_id.trim();
+        if correlation_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            parts: [
+                &event.project,
+                &event.namespace,
+                &event.agent_scope,
+                &event.measurement_scope,
+                correlation_id,
+                "",
+            ],
+            part_count: 5,
+        })
+    }
+
+    fn joined_len(&self) -> usize {
+        self.parts[..self.part_count]
+            .iter()
+            .map(|part| part.len())
+            .sum::<usize>()
+            .saturating_add(self.part_count.saturating_sub(1))
+    }
+
+    fn joined_bytes(self) -> JoinedEventKeyBytes<'a> {
+        JoinedEventKeyBytes {
+            key: self,
+            part_index: 0,
+            byte_index: 0,
+        }
+    }
+}
+
+struct JoinedEventKeyBytes<'a> {
+    key: JoinedEventKey<'a>,
+    part_index: usize,
+    byte_index: usize,
+}
+
+impl Iterator for JoinedEventKeyBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.part_index < self.key.part_count {
+            let bytes = self.key.parts[self.part_index].as_bytes();
+            if self.byte_index < bytes.len() {
+                let byte = bytes[self.byte_index];
+                self.byte_index += 1;
+                return Some(byte);
+            }
+            if self.part_index + 1 < self.key.part_count {
+                self.part_index += 1;
+                self.byte_index = 0;
+                return Some(b':');
+            }
+            self.part_index = self.key.part_count;
+        }
+        None
+    }
+}
+
+impl PartialEq for JoinedEventKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.joined_bytes().eq(other.joined_bytes())
+    }
+}
+
+impl Eq for JoinedEventKey<'_> {}
+
+impl std::hash::Hash for JoinedEventKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.joined_len());
+        for index in 0..self.part_count {
+            if index > 0 {
+                state.write(b":");
+            }
+            state.write(self.parts[index].as_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn suppress_shadowed_live_events(events: &[TokenBudgetEvent]) -> Vec<TokenBudgetEvent> {
+    filter_shadowed_live_events(events, |_| true)
+}
+
+type EventShadowMaps<'a> = (
+    std::collections::HashMap<JoinedEventKey<'a>, usize>,
+    std::collections::HashMap<JoinedEventKey<'a>, usize>,
+);
+
+fn dashboard_event_shadow_maps(events: &[TokenBudgetEvent]) -> EventShadowMaps<'_> {
+    // Keys borrow fields already stored in events instead of allocating a formatted String
+    // for every version index. JoinedEventKey deliberately compares the virtual colon-joined
+    // byte sequence, so delimiter edge cases retain the legacy String-key behavior exactly.
+    let mut newest_shadow_by_key = std::collections::HashMap::<JoinedEventKey<'_>, usize>::new();
+    let mut newest_live_by_usage_identity =
+        std::collections::HashMap::<JoinedEventKey<'_>, usize>::new();
+
+    for (index, event) in events.iter().enumerate() {
+        if let Some(key) = JoinedEventKey::live_usage(event) {
+            match newest_live_by_usage_identity.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let prior_index = *entry.get();
+                    if event_shadow_version_key(&events[prior_index])
+                        < event_shadow_version_key(event)
+                    {
+                        entry.insert(index);
+                    }
+                }
+            }
+        }
+
         if !can_shadow_live_report_event(event) {
             continue;
         }
-        let Some(key) = shadowed_live_event_key(event) else {
+        let Some(key) = JoinedEventKey::shadow(event) else {
             continue;
         };
-        let version = event_shadow_version_key(event);
-        newest_shadow_by_key
-            .entry(key)
-            .and_modify(|current| {
-                if *current < version {
-                    *current = version.clone();
-                }
-            })
-            .or_insert(version);
-    }
-    events
-        .into_iter()
-        .filter(|event| {
-            if let Some(key) = live_usage_identity_shadow_key(event) {
-                let current_version = event_shadow_version_key(event);
-                if newest_live_by_usage_identity
-                    .get(&key)
-                    .is_some_and(|latest_version| *latest_version > current_version)
+        match newest_shadow_by_key.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let prior_index = *entry.get();
+                if event_shadow_version_key(&events[prior_index]) < event_shadow_version_key(event)
                 {
-                    return false;
+                    entry.insert(index);
                 }
             }
-            if event.traffic_class != "live" {
-                return true;
-            }
-            let Some(key) = shadowed_live_event_key(event) else {
-                return true;
-            };
-            let Some(shadow_version) = newest_shadow_by_key.get(&key) else {
-                return true;
-            };
-            *shadow_version < event_shadow_version_key(event)
+        }
+    }
+    (newest_shadow_by_key, newest_live_by_usage_identity)
+}
+
+fn event_survives_shadowing(
+    event_index: usize,
+    events: &[TokenBudgetEvent],
+    maps: &EventShadowMaps<'_>,
+) -> bool {
+    let event = &events[event_index];
+    let (newest_shadow_by_key, newest_live_by_usage_identity) = maps;
+
+    if let Some(key) = JoinedEventKey::live_usage(event) {
+        if let Some(latest_index) = newest_live_by_usage_identity.get(&key)
+            && event_shadow_version_key(&events[*latest_index]) > event_shadow_version_key(event)
+        {
+            return false;
+        }
+    }
+
+    if event.traffic_class != "live" {
+        return true;
+    }
+    let Some(key) = JoinedEventKey::shadow(event) else {
+        return true;
+    };
+    let Some(shadow_index) = newest_shadow_by_key.get(&key) else {
+        return true;
+    };
+    event_shadow_version_key(&events[*shadow_index]) < event_shadow_version_key(event)
+}
+
+fn filter_shadowed_live_events<F>(
+    events: &[TokenBudgetEvent],
+    mut include: F,
+) -> Vec<TokenBudgetEvent>
+where
+    F: FnMut(&TokenBudgetEvent) -> bool,
+{
+    let maps = dashboard_event_shadow_maps(events);
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            (event_survives_shadowing(index, events, &maps) && include(event))
+                .then(|| event.clone())
         })
         .collect()
+}
+
+fn filter_shadowed_live_events_owned<F>(
+    mut events: Vec<TokenBudgetEvent>,
+    mut include: F,
+) -> Vec<TokenBudgetEvent>
+where
+    F: FnMut(&TokenBudgetEvent) -> bool,
+{
+    let maps = dashboard_event_shadow_maps(&events);
+    let keep = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| event_survives_shadowing(index, &events, &maps) && include(event))
+        .collect::<Vec<_>>();
+    // Drop all borrowed map keys before retain moves/drops any TokenBudgetEvent string fields.
+    drop(maps);
+    let mut index = 0;
+    events.retain(|_| {
+        let keep_event = keep[index];
+        index += 1;
+        keep_event
+    });
+    events
 }
 
 pub(crate) fn parse_snapshot_event(
@@ -2413,17 +3061,17 @@ pub(crate) fn repair_legacy_token_event_payload(payload: &Value) -> Option<Value
         .get("followup")
         .and_then(|value| value.get("resolved_by_event_id"))
         .cloned();
-    if let Some(value) = followup_of_event_id {
-        if object.get("followup_of_event_id") != Some(&value) {
-            object.insert("followup_of_event_id".to_string(), value);
-            changed = true;
-        }
+    if let Some(value) = followup_of_event_id
+        && object.get("followup_of_event_id") != Some(&value)
+    {
+        object.insert("followup_of_event_id".to_string(), value);
+        changed = true;
     }
-    if let Some(value) = resolved_by_event_id {
-        if object.get("resolved_by_event_id") != Some(&value) {
-            object.insert("resolved_by_event_id".to_string(), value);
-            changed = true;
-        }
+    if let Some(value) = resolved_by_event_id
+        && object.get("resolved_by_event_id") != Some(&value)
+    {
+        object.insert("resolved_by_event_id".to_string(), value);
+        changed = true;
     }
 
     sync_alias(
@@ -2603,6 +3251,74 @@ pub(crate) fn repair_legacy_token_event_payload(payload: &Value) -> Option<Value
     changed.then_some(updated)
 }
 
+static DASHBOARD_CURRENT_SESSION_PROJECTIONS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(usize, i64), std::sync::Weak<Vec<TokenBudgetEvent>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Share a current-session projection across active reports that hold the same normalized
+/// history Arc. The cache key is tied to that Arc's identity and the session-gap policy, and
+/// only a Weak reference is retained, so a session that contains most of lifetime history is
+/// not pinned after its last report reader exits.
+pub(crate) fn current_session_events_shared(
+    events: &std::sync::Arc<Vec<TokenBudgetEvent>>,
+    session_gap_ms: i64,
+) -> std::sync::Arc<Vec<TokenBudgetEvent>> {
+    let key = (std::sync::Arc::as_ptr(events) as usize, session_gap_ms);
+    let projections = DASHBOARD_CURRENT_SESSION_PROJECTIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut guard = projections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, projection| projection.strong_count() > 0);
+        if let Some(projection) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            return projection;
+        }
+    }
+
+    // When the current session is the complete selected history (common with one explicit
+    // session_id or a single contiguous legacy gap-chain), share the original Arc instead of
+    // cloning every event into a second vector.
+    let projection = if current_session_covers_complete_history(events.as_slice(), session_gap_ms) {
+        std::sync::Arc::clone(events)
+    } else {
+        std::sync::Arc::new(current_session_events(events.as_slice(), session_gap_ms))
+    };
+    let mut guard = projections
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, cached| cached.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    guard.insert(key, std::sync::Arc::downgrade(&projection));
+    projection
+}
+
+fn current_session_covers_complete_history(
+    events: &[TokenBudgetEvent],
+    session_gap_ms: i64,
+) -> bool {
+    let Some(latest) = events.last() else {
+        return true;
+    };
+    if !latest.session_id.trim().is_empty() {
+        return events
+            .iter()
+            .all(|event| event.session_id == latest.session_id);
+    }
+    let mut newer_ts = latest.created_at_epoch_ms;
+    for event in events.iter().rev().skip(1) {
+        if newer_ts.saturating_sub(event.created_at_epoch_ms) > session_gap_ms {
+            return false;
+        }
+        newer_ts = event.created_at_epoch_ms;
+    }
+    true
+}
+
 pub(crate) fn current_session_events(
     events: &[TokenBudgetEvent],
     session_gap_ms: i64,
@@ -2637,6 +3353,21 @@ fn source_kind_starts_new_session(source_kind: &str) -> bool {
     source_kind.ends_with("continuity_startup")
 }
 
+pub(crate) fn active_same_meter_scope_event_refs<'a>(
+    session_events: &'a [TokenBudgetEvent],
+    rolling_window_events: &'a [TokenBudgetEvent],
+) -> Vec<&'a TokenBudgetEvent> {
+    let mut seen = std::collections::HashSet::new();
+    let mut scoped = Vec::new();
+    for event in session_events.iter().chain(rolling_window_events.iter()) {
+        if seen.insert(event.event_id.as_str()) {
+            scoped.push(event);
+        }
+    }
+    scoped
+}
+
+#[cfg(test)]
 pub(crate) fn active_same_meter_scope_events(
     session_events: &[TokenBudgetEvent],
     rolling_window_events: &[TokenBudgetEvent],
@@ -2793,11 +3524,39 @@ pub(crate) fn ensure_nested_object<'a>(
         .ok_or_else(|| anyhow!("payload field {key} is not an object"))
 }
 
+#[cfg(test)]
 pub(crate) fn reconcile_followup_recovery(
     events: &[TokenBudgetEvent],
     session_gap_ms: i64,
 ) -> Vec<TokenBudgetEvent> {
-    let mut reconciled = events.to_vec();
+    reconcile_followup_recovery_owned(events.to_vec(), session_gap_ms)
+}
+
+/// Reconcile follow-up attribution in place when the caller can transfer ownership of its event
+/// vector. This preserves the same ordering/attribution algorithm without a history-sized clone.
+pub(crate) fn reconcile_followup_recovery_owned(
+    mut reconciled: Vec<TokenBudgetEvent>,
+    session_gap_ms: i64,
+) -> Vec<TokenBudgetEvent> {
+    // Only a live, previously-needed-follow-up row can be a predecessor. Index those row
+    // positions by project + namespace once, so every current event does not scan unrelated
+    // live/non-live history. Callers sort by created_at_epoch_ms before reconciliation, and each
+    // candidate list therefore retains the exact legacy reverse chronology (including tie order).
+    let mut candidates_by_scope = BTreeMap::<String, BTreeMap<String, Vec<usize>>>::new();
+    for (index, event) in reconciled.iter().enumerate() {
+        if event.traffic_class == "live"
+            && event.needed_followup
+            && event.resolved_by_event_id.is_none()
+        {
+            candidates_by_scope
+                .entry(event.project.clone())
+                .or_default()
+                .entry(event.namespace.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+
     for current_index in 1..reconciled.len() {
         if reconciled[current_index].traffic_class != "live"
             || reconciled[current_index].followup_of_event_id.is_some()
@@ -2809,21 +3568,26 @@ pub(crate) fn reconcile_followup_recovery(
         let current_namespace = reconciled[current_index].namespace.clone();
         let current_key = followup_event_key(&reconciled[current_index]);
 
-        for previous_index in (0..current_index).rev() {
-            if reconciled[previous_index].traffic_class != "live"
-                || !reconciled[previous_index].needed_followup
-                || reconciled[previous_index].resolved_by_event_id.is_some()
-            {
-                continue;
-            }
+        let Some(previous_candidates) = candidates_by_scope
+            .get(&current_project)
+            .and_then(|by_namespace| by_namespace.get(&current_namespace))
+        else {
+            continue;
+        };
+        let previous_end =
+            previous_candidates.partition_point(|previous_index| *previous_index < current_index);
+        for previous_index in previous_candidates[..previous_end].iter().rev().copied() {
+            // Preserve the legacy break boundary on sorted input, but skip rows which can never
+            // be follow-up predecessors. If a candidate lies outside the session gap, every older
+            // candidate is outside it too.
             if current_ts.saturating_sub(reconciled[previous_index].created_at_epoch_ms)
                 > session_gap_ms
             {
                 break;
             }
-            if reconciled[previous_index].project != current_project
-                || reconciled[previous_index].namespace != current_namespace
-            {
+            // A candidate can have been resolved by an earlier successful follow-up since the
+            // index was built, so read its mutable state before considering the match.
+            if reconciled[previous_index].resolved_by_event_id.is_some() {
                 continue;
             }
             if !followup_queries_related(
@@ -2903,4 +3667,59 @@ fn query_terms_overlap_count(left: &str, right: &str) -> usize {
 
 fn normalized_query(query: &str) -> String {
     extract_query_terms(query).join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_token_event_summary_forces_full_read_without_fingerprint_cursor() {
+        let previous = vec![postgres::ObservabilitySnapshotKindSummary {
+            snapshot_kind: "token_budget_event".to_string(),
+            snapshots_count: 23_974,
+            latest_created_at_epoch_ms: Some(1_800_000_000_000),
+            content_fingerprint: None,
+        }];
+        let current = vec![postgres::ObservabilitySnapshotKindSummary {
+            snapshot_kind: "token_budget_event".to_string(),
+            snapshots_count: 23_977,
+            latest_created_at_epoch_ms: Some(1_800_000_000_300),
+            content_fingerprint: None,
+        }];
+        assert_eq!(
+            dashboard_token_events_delta_limit(&previous, &current, 32),
+            None,
+            "a summary without content fingerprints cannot prove that a bounded tail is complete"
+        );
+    }
+
+    #[test]
+    fn load_config_falls_back_to_amai_repo_config_for_plain_project_roots() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "amai-token-budget-config-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_root).expect("create temp root");
+
+        let resolved = resolve_token_budget_config_path(&temp_root);
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR")).join(CONFIG_RELATIVE_PATH);
+        assert_eq!(
+            fs::canonicalize(resolved).expect("resolved canonical path"),
+            fs::canonicalize(expected).expect("expected canonical path")
+        );
+
+        let config = load_config(&temp_root).expect("fallback config");
+        assert!(!config.default_profile.is_empty());
+        assert!(
+            config.profiles.contains_key(&config.default_profile),
+            "default profile must resolve after fallback"
+        );
+
+        let _ = fs::remove_dir_all(temp_root);
+    }
 }

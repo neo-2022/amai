@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(super) fn profile_thresholds_json(profile: &ObservabilityProfile) -> Value {
     let observability_policy = observability_policy::policy_json()
@@ -103,6 +103,7 @@ pub(super) fn profile_thresholds_json(profile: &ObservabilityProfile) -> Value {
                 "alert": profile.accuracy.alert_semantic_precision,
                 "critical": profile.accuracy.critical_semantic_precision,
             },
+            "proof_max_age_hours": profile.accuracy.proof_max_age_hours,
             "cross_project_leakage": {
                 "target": 0.0,
                 "alert": 0.0,
@@ -149,6 +150,72 @@ pub(super) fn profile_thresholds_json(profile: &ObservabilityProfile) -> Value {
             },
         },
         "observability": observability_policy,
+    })
+}
+
+pub(super) fn accuracy_proof_freshness_json(
+    accuracy_verification: &Value,
+    max_age_hours: u64,
+    now_epoch_ms: u64,
+) -> Value {
+    let captured_at_epoch_ms = accuracy_verification["captured_at_epoch_ms"].as_u64();
+    let max_age_ms = max_age_hours.saturating_mul(60 * 60 * 1000);
+    let age_ms = captured_at_epoch_ms.and_then(|captured| now_epoch_ms.checked_sub(captured));
+    let (status, reason) = match (captured_at_epoch_ms, age_ms) {
+        (None, _) => (
+            "missing_timestamp",
+            "accuracy proof has no captured_at_epoch_ms timestamp",
+        ),
+        (Some(_), None) => (
+            "timestamp_in_future",
+            "accuracy proof timestamp is later than the current observation",
+        ),
+        (Some(_), Some(age)) if age <= max_age_ms => {
+            ("fresh", "accuracy proof is within its freshness window")
+        }
+        (Some(_), Some(_)) => (
+            "stale",
+            "accuracy proof is older than the configured freshness window",
+        ),
+    };
+
+    json!({
+        "status": status,
+        "reason": reason,
+        "captured_at_epoch_ms": captured_at_epoch_ms,
+        "age_ms": age_ms,
+        "max_age_hours": max_age_hours,
+        "max_age_ms": max_age_ms,
+    })
+}
+
+fn now_epoch_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn accuracy_unknown_check(
+    metric: &str,
+    freshness: &Value,
+    last_observed_value: Option<f64>,
+    target: f64,
+    alert: f64,
+    critical: f64,
+) -> Value {
+    json!({
+        "metric": metric,
+        "value": Value::Null,
+        "status": "unknown",
+        "target": target,
+        "alert": alert,
+        "critical": critical,
+        "last_observed_value": last_observed_value,
+        "proof_captured_at_epoch_ms": freshness["captured_at_epoch_ms"].clone(),
+        "proof_age_ms": freshness["age_ms"].clone(),
+        "proof_max_age_hours": freshness["max_age_hours"].clone(),
+        "reason": freshness["reason"].as_str().unwrap_or("accuracy proof freshness is unknown"),
     })
 }
 
@@ -249,31 +316,72 @@ pub(super) fn evaluate_sla(snapshot: &Value, profile: &ObservabilityProfile) -> 
         checks.push(check);
     }
 
-    if let Some(check) = optional_zero_check(
-        "accuracy.cross_project_leakage",
-        snapshot["latest_retrieval_accuracy"]["accuracy_verification"]["cross_project_leakage"]
-            .as_f64(),
-    ) {
-        checks.push(check);
-    }
-    if let Some(check) = optional_min_check(
-        "accuracy.symbol_precision",
-        snapshot["latest_retrieval_accuracy"]["accuracy_verification"]["symbol_precision"].as_f64(),
-        profile.accuracy.target_symbol_precision,
-        profile.accuracy.alert_symbol_precision,
-        profile.accuracy.critical_symbol_precision,
-    ) {
-        checks.push(check);
-    }
-    if let Some(check) = optional_min_check(
-        "accuracy.semantic_precision",
-        snapshot["latest_retrieval_accuracy"]["accuracy_verification"]["semantic_precision"]
-            .as_f64(),
-        profile.accuracy.target_semantic_precision,
-        profile.accuracy.alert_semantic_precision,
-        profile.accuracy.critical_semantic_precision,
-    ) {
-        checks.push(check);
+    let accuracy_verification = &snapshot["latest_retrieval_accuracy"]["accuracy_verification"];
+    let accuracy_freshness = accuracy_proof_freshness_json(
+        accuracy_verification,
+        profile.accuracy.proof_max_age_hours,
+        now_epoch_ms_u64(),
+    );
+    if accuracy_freshness["status"].as_str() != Some("fresh") {
+        let last_known_leakage = accuracy_verification["cross_project_leakage"].as_f64();
+        if last_known_leakage.is_some_and(|leakage| leakage > 0.0) {
+            let mut check = zero_check("accuracy.cross_project_leakage", last_known_leakage);
+            check["proof_freshness"] = accuracy_freshness.clone();
+            check["reason"] = json!(
+                "last known proof observed cross-project leakage; preserve critical status until a fresh proof confirms clearance"
+            );
+            checks.push(check);
+        } else {
+            checks.push(accuracy_unknown_check(
+                "accuracy.cross_project_leakage",
+                &accuracy_freshness,
+                last_known_leakage,
+                0.0,
+                0.0,
+                0.0,
+            ));
+        }
+        checks.push(accuracy_unknown_check(
+            "accuracy.symbol_precision",
+            &accuracy_freshness,
+            accuracy_verification["symbol_precision"].as_f64(),
+            profile.accuracy.target_symbol_precision,
+            profile.accuracy.alert_symbol_precision,
+            profile.accuracy.critical_symbol_precision,
+        ));
+        checks.push(accuracy_unknown_check(
+            "accuracy.semantic_precision",
+            &accuracy_freshness,
+            accuracy_verification["semantic_precision"].as_f64(),
+            profile.accuracy.target_semantic_precision,
+            profile.accuracy.alert_semantic_precision,
+            profile.accuracy.critical_semantic_precision,
+        ));
+    } else {
+        if let Some(check) = optional_zero_check(
+            "accuracy.cross_project_leakage",
+            accuracy_verification["cross_project_leakage"].as_f64(),
+        ) {
+            checks.push(check);
+        }
+        if let Some(check) = optional_min_check(
+            "accuracy.symbol_precision",
+            accuracy_verification["symbol_precision"].as_f64(),
+            profile.accuracy.target_symbol_precision,
+            profile.accuracy.alert_symbol_precision,
+            profile.accuracy.critical_symbol_precision,
+        ) {
+            checks.push(check);
+        }
+        if let Some(check) = optional_min_check(
+            "accuracy.semantic_precision",
+            accuracy_verification["semantic_precision"].as_f64(),
+            profile.accuracy.target_semantic_precision,
+            profile.accuracy.alert_semantic_precision,
+            profile.accuracy.critical_semantic_precision,
+        ) {
+            checks.push(check);
+        }
     }
     if let Some(check) = optional_min_check(
         "load.hot_qps",
@@ -470,6 +578,17 @@ fn optional_zero_check(metric: &str, value: Option<f64>) -> Option<Value> {
     value.map(|value| zero_check(metric, Some(value)))
 }
 
+fn current_accuracy_metric_value(snapshot: &Value, metric: &str) -> Option<f64> {
+    let checks = snapshot["sla"]["checks"].as_array()?;
+    let check = checks
+        .iter()
+        .find(|check| check["metric"].as_str() == Some(metric))?;
+    if check["status"].as_str() == Some("unknown") {
+        return None;
+    }
+    check["value"].as_f64()
+}
+
 fn threshold_json(
     metric: &str,
     value: impl Into<Value>,
@@ -492,7 +611,12 @@ pub(super) fn load_profile() -> Result<ObservabilityProfile> {
     let path = profile_path();
     let content = fs::read_to_string(&path)
         .with_context(|| format!("failed to read observability profile {}", path.display()))?;
-    toml::from_str(&content).context("failed to parse observability profile")
+    let profile: ObservabilityProfile =
+        toml::from_str(&content).context("failed to parse observability profile")?;
+    if profile.accuracy.proof_max_age_hours == 0 {
+        anyhow::bail!("observability accuracy proof_max_age_hours must be greater than zero");
+    }
+    Ok(profile)
 }
 
 fn profile_path() -> PathBuf {
@@ -821,21 +945,19 @@ pub(super) fn render_prometheus_metrics(snapshot: &Value) -> String {
         &mut output,
         "amai_accuracy_cross_project_leakage",
         "Cross-project leakage count from the latest accuracy verification.",
-        snapshot["latest_retrieval_accuracy"]["accuracy_verification"]["cross_project_leakage"]
-            .as_f64(),
+        current_accuracy_metric_value(snapshot, "accuracy.cross_project_leakage"),
     );
     push_metric(
         &mut output,
         "amai_accuracy_symbol_precision",
         "Symbol precision from the latest accuracy verification.",
-        snapshot["latest_retrieval_accuracy"]["accuracy_verification"]["symbol_precision"].as_f64(),
+        current_accuracy_metric_value(snapshot, "accuracy.symbol_precision"),
     );
     push_metric(
         &mut output,
         "amai_accuracy_semantic_precision",
         "Semantic precision from the latest accuracy verification.",
-        snapshot["latest_retrieval_accuracy"]["accuracy_verification"]["semantic_precision"]
-            .as_f64(),
+        current_accuracy_metric_value(snapshot, "accuracy.semantic_precision"),
     );
     push_metric(
         &mut output,

@@ -201,11 +201,9 @@ fn current_session_budget_guard_with_restore_context(
         guard.severity.to_string()
     } else if session_boundary_pressure.is_some_and(|(boundary_tokens, strict_tokens)| {
         continuity_boundary_pressure_is_alert(session_saved, boundary_tokens, strict_tokens)
-    }) {
-        "alert".to_string()
-    } else if client_budget_target_active
+    }) || (client_budget_target_active
         && session_full_turn_savings_pct
-            .is_some_and(|value| value < client_budget_target_percent_f64)
+            .is_some_and(|value| value < client_budget_target_percent_f64))
     {
         "alert".to_string()
     } else {
@@ -273,14 +271,13 @@ fn current_session_budget_guard_with_restore_context(
     } else {
         None
     };
-    if compact_status == "pass" {
-        if let Some((status, label, tooltip)) =
+    if compact_status == "pass"
+        && let Some((status, label, tooltip)) =
             exact_pair_card_status_override(current_session_alignment)
-        {
-            compact_status = status.to_string();
-            compact_status_label = Some(label.to_string());
-            compact_status_tooltip = Some(tooltip);
-        }
+    {
+        compact_status = status.to_string();
+        compact_status_label = Some(label.to_string());
+        compact_status_tooltip = Some(tooltip);
     }
     let full_turn_savings_percent =
         session_full_turn_savings_pct.map(|value| format_percent(Some(value)));

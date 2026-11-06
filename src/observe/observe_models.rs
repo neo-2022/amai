@@ -120,8 +120,6 @@ pub(super) struct CachedClientLiveMeterState {
     pub(super) secondary_limit_used_percent: Option<u64>,
 }
 
-pub(super) const SNAPSHOT_RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
-pub(super) const CLIENT_LIMIT_TREND_ANALYSIS_INTERVAL: Duration = Duration::from_secs(900);
 pub(super) const CLIENT_LIMIT_LIVE_SOURCE_TTL_MS: u64 = 3_000;
 pub(super) const CLIENT_BUDGET_LIVE_PAYLOAD_CACHE_TTL_MS: u64 = 20_000;
 pub(super) const COMPACT_CLIENT_BUDGET_REQUEST_MAX_CACHE_AGE_MS: u64 = 20_000;
@@ -336,6 +334,7 @@ pub(super) struct AccuracyThresholds {
     pub(super) target_semantic_precision: f64,
     pub(super) alert_semantic_precision: f64,
     pub(super) critical_semantic_precision: f64,
+    pub(super) proof_max_age_hours: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -23,19 +23,19 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tower::util::ServiceExt;
 use uuid::Uuid;
 
-static REMEDIATION_BUNDLES_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static REMEDIATION_BUNDLES_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-fn remediation_bundles_test_guard() -> std::sync::MutexGuard<'static, ()> {
+async fn remediation_bundles_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     REMEDIATION_BUNDLES_TEST_LOCK
-        .get_or_init(|| Mutex::new(()))
+        .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .await
 }
 
 fn test_config() -> AppConfig {
@@ -273,8 +273,10 @@ async fn dashboard_page_route_keeps_live_summary_contract_without_cached_bootstr
         "glossary": [],
         "links": []
     });
-    let mut cache = ObserveCache::default();
-    cache.dashboard_payload = Some(payload);
+    let cache = ObserveCache {
+        dashboard_payload: Some(payload),
+        ..ObserveCache::default()
+    };
     let app = Router::new()
         .route("/", get(dashboard_page_handler))
         .with_state(test_observe_state(cache));
@@ -332,8 +334,10 @@ async fn dashboard_live_summary_route_returns_warmup_envelope_before_first_live_
 
 #[tokio::test]
 async fn client_budget_live_route_returns_warmup_envelope_while_refresh_in_progress() {
-    let mut cache = ObserveCache::default();
-    cache.refresh_in_progress = true;
+    let cache = ObserveCache {
+        refresh_in_progress: true,
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route(
@@ -363,8 +367,10 @@ async fn client_budget_live_route_returns_warmup_envelope_while_refresh_in_progr
 
 #[tokio::test]
 async fn dashboard_live_summary_route_returns_warmup_envelope_while_refresh_in_progress() {
-    let mut cache = ObserveCache::default();
-    cache.refresh_in_progress = true;
+    let cache = ObserveCache {
+        refresh_in_progress: true,
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route(
@@ -394,8 +400,10 @@ async fn dashboard_live_summary_route_returns_warmup_envelope_while_refresh_in_p
 
 #[tokio::test]
 async fn dashboard_route_returns_warmup_envelope_while_refresh_in_progress() {
-    let mut cache = ObserveCache::default();
-    cache.refresh_in_progress = true;
+    let cache = ObserveCache {
+        refresh_in_progress: true,
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route("/api/dashboard", get(super::dashboard_api_handler))
@@ -425,7 +433,7 @@ async fn dashboard_route_returns_warmup_envelope_while_refresh_in_progress() {
 
 #[tokio::test]
 async fn remediation_bundles_route_returns_empty_read_only_inbox_when_dir_missing() {
-    let _test_lock = remediation_bundles_test_guard();
+    let _test_lock = remediation_bundles_test_guard().await;
     let missing_dir =
         std::env::temp_dir().join(format!("amai-remediation-missing-{}", Uuid::new_v4()));
     if missing_dir.exists() {
@@ -472,7 +480,7 @@ async fn remediation_bundles_route_returns_empty_read_only_inbox_when_dir_missin
 
 #[tokio::test]
 async fn remediation_bundles_route_returns_empty_inbox_for_existing_empty_dir() {
-    let _test_lock = remediation_bundles_test_guard();
+    let _test_lock = remediation_bundles_test_guard().await;
     let bundle_dir =
         std::env::temp_dir().join(format!("amai-remediation-empty-{}", Uuid::new_v4()));
     fs::create_dir_all(&bundle_dir).expect("create empty bundle dir");
@@ -515,7 +523,7 @@ async fn remediation_bundles_route_returns_empty_inbox_for_existing_empty_dir() 
 
 #[tokio::test]
 async fn remediation_bundles_route_surfaces_valid_and_invalid_artifacts() {
-    let _test_lock = remediation_bundles_test_guard();
+    let _test_lock = remediation_bundles_test_guard().await;
     let bundle_dir = std::env::temp_dir().join(format!("amai-remediation-test-{}", Uuid::new_v4()));
     fs::create_dir_all(&bundle_dir).expect("create bundle dir");
     fs::write(
@@ -639,7 +647,7 @@ async fn remediation_bundles_route_surfaces_valid_and_invalid_artifacts() {
 
 #[tokio::test]
 async fn remediation_bundle_detail_route_returns_selected_valid_item() {
-    let _test_lock = remediation_bundles_test_guard();
+    let _test_lock = remediation_bundles_test_guard().await;
     let bundle_dir =
         std::env::temp_dir().join(format!("amai-remediation-detail-{}", Uuid::new_v4()));
     fs::create_dir_all(&bundle_dir).expect("create bundle dir");
@@ -708,7 +716,7 @@ async fn remediation_bundle_detail_route_returns_selected_valid_item() {
 
 #[tokio::test]
 async fn remediation_bundle_detail_route_surfaces_invalid_artifact_payload() {
-    let _test_lock = remediation_bundles_test_guard();
+    let _test_lock = remediation_bundles_test_guard().await;
     let bundle_dir = std::env::temp_dir().join(format!(
         "amai-remediation-detail-invalid-{}",
         Uuid::new_v4()
@@ -756,7 +764,7 @@ async fn remediation_bundle_detail_route_surfaces_invalid_artifact_payload() {
 
 #[tokio::test]
 async fn remediation_bundle_detail_route_rejects_bad_lookup_and_missing_file() {
-    let _test_lock = remediation_bundles_test_guard();
+    let _test_lock = remediation_bundles_test_guard().await;
     let bundle_dir =
         std::env::temp_dir().join(format!("amai-remediation-detail-404-{}", Uuid::new_v4()));
     fs::create_dir_all(&bundle_dir).expect("create bundle dir");
@@ -852,8 +860,7 @@ async fn remediation_bundle_detail_route_rejects_bad_lookup_and_missing_file() {
     let not_file_body = to_bytes(not_file.into_body(), usize::MAX)
         .await
         .expect("body bytes");
-    let not_file_payload: Value =
-        serde_json::from_slice(&not_file_body).expect("not file payload");
+    let not_file_payload: Value = serde_json::from_slice(&not_file_body).expect("not file payload");
     assert!(
         not_file_payload["error"]
             .as_str()
@@ -889,16 +896,18 @@ async fn remediation_bundle_detail_route_rejects_bad_lookup_and_missing_file() {
 
 #[tokio::test]
 async fn healthz_route_returns_up_envelope_for_ready_cache() {
-    let mut cache = ObserveCache::default();
-    cache.snapshot = Some(json!({
-        "sla": {
-            "summary": {
-                "critical": 0,
-                "unknown": 0
+    let cache = ObserveCache {
+        snapshot: Some(json!({
+            "sla": {
+                "summary": {
+                    "critical": 0,
+                    "unknown": 0
+                }
             }
-        }
-    }));
-    cache.last_refresh_completed_epoch_ms = Some(super::now_epoch_ms());
+        })),
+        last_refresh_completed_epoch_ms: Some(super::now_epoch_ms()),
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route("/healthz", get(super::healthz_handler))
@@ -926,9 +935,11 @@ async fn healthz_route_returns_up_envelope_for_ready_cache() {
 
 #[tokio::test]
 async fn healthz_route_returns_warming_up_envelope_while_initial_refresh_is_in_progress() {
-    let mut cache = ObserveCache::default();
-    cache.refresh_in_progress = true;
-    cache.last_refresh_started_epoch_ms = Some(super::now_epoch_ms());
+    let cache = ObserveCache {
+        refresh_in_progress: true,
+        last_refresh_started_epoch_ms: Some(super::now_epoch_ms()),
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route("/healthz", get(super::healthz_handler))
@@ -960,15 +971,17 @@ async fn healthz_route_returns_warming_up_envelope_while_initial_refresh_is_in_p
 
 #[tokio::test]
 async fn healthz_route_returns_down_envelope_when_cache_is_stale() {
-    let mut cache = ObserveCache::default();
-    cache.snapshot = Some(json!({
-        "sla": {
-            "summary": {
-                "critical": 0,
-                "unknown": 0
+    let cache = ObserveCache {
+        snapshot: Some(json!({
+            "sla": {
+                "summary": {
+                    "critical": 0,
+                    "unknown": 0
+                }
             }
-        }
-    }));
+        })),
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route("/healthz", get(super::healthz_handler))
@@ -994,9 +1007,11 @@ async fn healthz_route_returns_down_envelope_when_cache_is_stale() {
 
 #[tokio::test]
 async fn snapshot_route_returns_warming_up_envelope_while_initial_refresh_is_in_progress() {
-    let mut cache = ObserveCache::default();
-    cache.refresh_in_progress = true;
-    cache.last_refresh_started_epoch_ms = Some(super::now_epoch_ms());
+    let cache = ObserveCache {
+        refresh_in_progress: true,
+        last_refresh_started_epoch_ms: Some(super::now_epoch_ms()),
+        ..ObserveCache::default()
+    };
 
     let app = Router::new()
         .route("/api/snapshot", get(super::snapshot_api_handler))
@@ -1884,6 +1899,52 @@ fn degradation_model_promotes_classes_after_degradation_verification() {
 }
 
 #[test]
+fn degradation_model_keeps_stale_known_isolation_leakage_critical() {
+    let payload = json!({
+        "latest_retrieval_accuracy": {
+            "accuracy_verification": {
+                "captured_at_epoch_ms": 100,
+                "verification_passed": false,
+                "semantic_precision": 0.25,
+                "cross_project_leakage": 1,
+                "cross_namespace_leakage": 0,
+                "proof_freshness": {
+                    "status": "stale",
+                    "reason": "accuracy proof is older than the configured freshness window",
+                    "captured_at_epoch_ms": 100,
+                    "age_ms": 9000000000_u64,
+                    "max_age_hours": 168
+                },
+                "formal_invariants": [
+                    { "name": "strict_local_visible_projects_only", "pass": true },
+                    { "name": "strict_local_hits_do_not_leak_projects", "pass": false }
+                ]
+            }
+        }
+    });
+    let model = build_degradation_model(&payload).expect("degradation model");
+    let class = model["classes"]
+        .as_array()
+        .and_then(|classes| {
+            classes
+                .iter()
+                .find(|item| item["class_key"].as_str() == Some("cross_project_scope"))
+        })
+        .expect("cross_project_scope");
+
+    assert_eq!(class["status"], json!("critical"));
+    assert_eq!(class["evidence_gap"], json!(true));
+    assert_eq!(class["last_known_state"], json!("last_known_failed"));
+    assert_eq!(class["last_known_leakage"], json!(1.0));
+    assert!(
+        class["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Keep the risk critical")
+    );
+}
+
+#[test]
 fn contamination_check_flags_live_context_payload_in_benchmark_lane() {
     let snapshot = json!({
         "latest_retrieval_load_hot": {
@@ -2074,6 +2135,106 @@ fn retrieval_hot_sla_uses_configured_critical_threshold() {
     assert_eq!(hot_check["alert"].as_f64(), Some(13.0));
     assert_eq!(hot_check["critical"].as_f64(), Some(15.0));
     assert_eq!(hot_check["status"].as_str(), Some("alert"));
+}
+
+#[test]
+fn stale_accuracy_proof_is_unknown_but_fresh_low_precision_remains_critical() {
+    let profile = load_profile().expect("profile");
+    let now_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
+    let stale_age_ms = profile
+        .accuracy
+        .proof_max_age_hours
+        .saturating_add(24)
+        .saturating_mul(60 * 60 * 1000);
+    let make_snapshot = |captured_at_epoch_ms: u64| {
+        json!({
+            "latest_retrieval_accuracy": {
+                "accuracy_verification": {
+                    "captured_at_epoch_ms": captured_at_epoch_ms,
+                    "verification_passed": false,
+                    "cross_project_leakage": 0,
+                    "symbol_precision": 1.0,
+                    "semantic_precision": 0.25
+                }
+            }
+        })
+    };
+
+    let stale_sla = evaluate_sla(&make_snapshot(now_epoch_ms - stale_age_ms), &profile);
+    let stale_check = stale_sla["checks"]
+        .as_array()
+        .and_then(|checks| {
+            checks
+                .iter()
+                .find(|check| check["metric"].as_str() == Some("accuracy.semantic_precision"))
+        })
+        .expect("stale accuracy check");
+    assert_eq!(stale_check["status"].as_str(), Some("unknown"));
+    assert_eq!(stale_check["value"], Value::Null);
+    assert_eq!(stale_check["last_observed_value"].as_f64(), Some(0.25));
+    assert_eq!(
+        stale_check["proof_max_age_hours"].as_u64(),
+        Some(profile.accuracy.proof_max_age_hours)
+    );
+    assert!(
+        stale_check["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("older")
+    );
+
+    let fresh_sla = evaluate_sla(&make_snapshot(now_epoch_ms - 60 * 60 * 1000), &profile);
+    let fresh_check = fresh_sla["checks"]
+        .as_array()
+        .and_then(|checks| {
+            checks
+                .iter()
+                .find(|check| check["metric"].as_str() == Some("accuracy.semantic_precision"))
+        })
+        .expect("fresh accuracy check");
+    assert_eq!(fresh_check["status"].as_str(), Some("critical"));
+    assert_eq!(fresh_check["value"].as_f64(), Some(0.25));
+}
+
+#[test]
+fn prometheus_does_not_export_stale_accuracy_as_current_precision() {
+    let stale_snapshot = json!({
+        "sla": {
+            "checks": [{
+                "metric": "accuracy.semantic_precision",
+                "status": "unknown",
+                "value": null,
+                "last_observed_value": 0.25
+            }]
+        },
+        "latest_retrieval_accuracy": {
+            "accuracy_verification": {
+                "semantic_precision": 0.25
+            }
+        }
+    });
+    let stale_metrics = render_prometheus_metrics(&stale_snapshot);
+    assert!(!stale_metrics.contains("amai_accuracy_semantic_precision"));
+
+    let fresh_snapshot = json!({
+        "sla": {
+            "checks": [{
+                "metric": "accuracy.semantic_precision",
+                "status": "critical",
+                "value": 0.25
+            }]
+        },
+        "latest_retrieval_accuracy": {
+            "accuracy_verification": {
+                "semantic_precision": 0.25
+            }
+        }
+    });
+    let fresh_metrics = render_prometheus_metrics(&fresh_snapshot);
+    assert!(fresh_metrics.contains("amai_accuracy_semantic_precision 0.25"));
 }
 
 #[test]
@@ -3363,7 +3524,10 @@ fn compact_host_control_client_budget_reply_gate_stays_small_and_machine_readabl
         "long_prose_field": "this should not survive"
     });
     let payload = super::compact_host_control_client_budget_reply_gate(&guard);
-    assert_eq!(payload["reply_prefix"], json!("Burn guard: переплата 12.34%"));
+    assert_eq!(
+        payload["reply_prefix"],
+        json!("Burn guard: переплата 12.34%")
+    );
     assert_eq!(payload["status_label"], json!("сожми текущий чат сейчас"));
     assert_eq!(
         payload["reply_execution_gate"]["action_kind"],
@@ -3822,7 +3986,10 @@ fn compact_current_session_budget_guard_payload_drops_prose_and_operator_flow() 
     );
     assert_eq!(payload["full_turn_savings_percent"].as_str(), Some("0.00%"));
     assert_eq!(payload["last_request"].as_str(), Some("154048 из 258400"));
-    assert_eq!(payload["client_limits"].as_str(), Some("основное окно остаётся 69%"));
+    assert_eq!(
+        payload["client_limits"].as_str(),
+        Some("основное окно остаётся 69%")
+    );
     assert!(payload.get("status_tooltip").is_none());
     assert!(payload.get("reason").is_none());
     assert!(payload.get("note").is_none());
@@ -4189,13 +4356,13 @@ fn compact_working_state_restore_for_budget_keeps_only_budget_critical_fields() 
     assert!(compact["state_lineage"].get("drop_me").is_none());
     assert_eq!(compact["recent_actions"].as_array().unwrap().len(), 1);
     assert_eq!(
-        compact["recent_actions"][0]["host_current_thread_control_feedback"]
-            ["working_state_write_status"]["status"],
+        compact["recent_actions"][0]["host_current_thread_control_feedback"]["working_state_write_status"]
+            ["status"],
         json!("degraded_after_primary_write")
     );
     assert_eq!(
-        compact["recent_actions"][0]["host_current_thread_control_feedback"]
-            ["working_state_write_status"]["warning"],
+        compact["recent_actions"][0]["host_current_thread_control_feedback"]["working_state_write_status"]
+            ["warning"],
         json!("Refresh degraded after primary write.")
     );
     assert_eq!(
@@ -4486,11 +4653,11 @@ fn compact_cli_client_budget_gate_from_root_cause_payload_extracts_gate() {
         compact["client_budget_reply_gate"]["reply_execution_gate"]["reply_prefix"],
         json!("Burn guard: переплата 1.00%")
     );
-    assert_eq!(compact["reply_prefix"], json!("Burn guard: переплата 1.00%"));
     assert_eq!(
-        compact["global_reply_prefix"],
-        Value::Null
+        compact["reply_prefix"],
+        json!("Burn guard: переплата 1.00%")
     );
+    assert_eq!(compact["global_reply_prefix"], Value::Null);
     assert_eq!(
         compact["reply_prefix_source"],
         json!("personal_agent_primary_limit_kpi")
@@ -4511,7 +4678,10 @@ fn front_door_client_budget_gate_payload_surfaces_top_level_reply_prefix_fields(
     });
 
     let payload = super::front_door_client_budget_gate_payload(gate.clone());
-    assert_eq!(payload["reply_prefix"], json!("Burn guard: переплата 7.00%"));
+    assert_eq!(
+        payload["reply_prefix"],
+        json!("Burn guard: переплата 7.00%")
+    );
     assert!(payload["global_reply_prefix"].is_null());
     assert_eq!(
         payload["reply_prefix_source"],
@@ -4536,7 +4706,10 @@ fn normalize_front_door_client_budget_gate_payload_shape_backfills_top_level_fie
     });
 
     let normalized = super::normalize_front_door_client_budget_gate_payload_shape(payload);
-    assert_eq!(normalized["reply_prefix"], json!("Burn guard: переплата 7.00%"));
+    assert_eq!(
+        normalized["reply_prefix"],
+        json!("Burn guard: переплата 7.00%")
+    );
     assert!(normalized["global_reply_prefix"].is_null());
     assert_eq!(
         normalized["reply_prefix_source"],
@@ -4553,8 +4726,6 @@ fn compact_cli_client_budget_gate_from_root_cause_payload_fails_closed_without_a
     });
     assert!(super::compact_cli_client_budget_gate_from_root_cause_payload(&payload).is_none());
 }
-
-
 
 #[test]
 fn client_budget_host_control_launch_api_summary_drops_launch_detail_echo() {
@@ -4844,6 +5015,37 @@ fn compact_client_budget_request_rejects_stale_cached_snapshot() {
     assert!(compact_client_budget_snapshot_cache_too_old(
         cache_snapshot_age_ms(&cache)
     ));
+}
+
+#[test]
+fn observe_refresh_generation_rejects_stale_worker_after_watchdog_replacement() {
+    let cache = ObserveCache {
+        refresh_in_progress: true,
+        last_refresh_started_epoch_ms: Some(200),
+        ..ObserveCache::default()
+    };
+
+    assert!(!super::observe_refresh_runtime::owns_observe_refresh_generation(&cache, 100));
+    assert!(super::observe_refresh_runtime::owns_observe_refresh_generation(&cache, 200));
+}
+
+#[test]
+fn observe_refresh_generation_rejects_completed_or_unstarted_refresh() {
+    let not_in_progress = ObserveCache {
+        refresh_in_progress: false,
+        last_refresh_started_epoch_ms: Some(200),
+        ..ObserveCache::default()
+    };
+    let new_generation = ObserveCache {
+        refresh_in_progress: true,
+        last_refresh_started_epoch_ms: Some(300),
+        ..ObserveCache::default()
+    };
+
+    assert!(
+        !super::observe_refresh_runtime::owns_observe_refresh_generation(&not_in_progress, 200)
+    );
+    assert!(!super::observe_refresh_runtime::owns_observe_refresh_generation(&new_generation, 200));
 }
 
 #[test]

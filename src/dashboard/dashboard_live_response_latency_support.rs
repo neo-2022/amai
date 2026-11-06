@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn token_budget_report_root<'a>(snapshot: &'a Value) -> &'a Value {
+pub(super) fn token_budget_report_root(snapshot: &Value) -> &Value {
     if snapshot["token_budget_report"]["token_budget_report"].is_object() {
         &snapshot["token_budget_report"]["token_budget_report"]
     } else {
@@ -8,7 +8,7 @@ pub(super) fn token_budget_report_root<'a>(snapshot: &'a Value) -> &'a Value {
     }
 }
 
-pub(super) fn live_response_latency_root<'a>(snapshot: &'a Value) -> Option<&'a Value> {
+pub(super) fn live_response_latency_root(snapshot: &Value) -> Option<&Value> {
     let root = token_budget_report_root(snapshot);
     if root["live_response_latency"].is_object() {
         Some(&root["live_response_latency"])

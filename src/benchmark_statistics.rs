@@ -70,42 +70,50 @@ pub(crate) fn statistics_block_from_pair(
     let score_delta_interval = bootstrap_metric_interval(
         effective_baseline_root,
         candidate_root,
-        "score_delta",
-        "mean_score",
-        "score",
-        score_seed,
-        sample_mean,
-        MetricExpectation::OptionalPerPayload,
+        BootstrapMetricIntervalOptions {
+            metric: "score_delta",
+            aggregate_field: "mean_score",
+            task_field: "score",
+            bootstrap_seed: score_seed,
+            estimator: sample_mean,
+            expectation: MetricExpectation::OptionalPerPayload,
+        },
     );
     let mean_delta_interval = bootstrap_metric_interval(
         effective_baseline_root,
         candidate_root,
-        "mean_delta",
-        "mean_ms",
-        "latency_ms",
-        mean_seed,
-        sample_mean,
-        MetricExpectation::OptionalPerPayload,
+        BootstrapMetricIntervalOptions {
+            metric: "mean_delta",
+            aggregate_field: "mean_ms",
+            task_field: "latency_ms",
+            bootstrap_seed: mean_seed,
+            estimator: sample_mean,
+            expectation: MetricExpectation::OptionalPerPayload,
+        },
     );
     let median_latency_delta_interval = bootstrap_metric_interval(
         effective_baseline_root,
         candidate_root,
-        "median_latency_delta",
-        "p50_ms",
-        "latency_ms",
-        median_seed,
-        sample_median,
-        MetricExpectation::RequiredWhenBaselineExists,
+        BootstrapMetricIntervalOptions {
+            metric: "median_latency_delta",
+            aggregate_field: "p50_ms",
+            task_field: "latency_ms",
+            bootstrap_seed: median_seed,
+            estimator: sample_median,
+            expectation: MetricExpectation::RequiredWhenBaselineExists,
+        },
     );
     let p95_latency_delta_interval = bootstrap_metric_interval(
         effective_baseline_root,
         candidate_root,
-        "p95_latency_delta",
-        "p95_ms",
-        "latency_ms",
-        p95_seed,
-        sample_p95,
-        MetricExpectation::RequiredWhenBaselineExists,
+        BootstrapMetricIntervalOptions {
+            metric: "p95_latency_delta",
+            aggregate_field: "p95_ms",
+            task_field: "latency_ms",
+            bootstrap_seed: p95_seed,
+            estimator: sample_p95,
+            expectation: MetricExpectation::RequiredWhenBaselineExists,
+        },
     );
     let verdict_distribution_drift =
         verdict_distribution_drift(effective_baseline_root, candidate_root);
@@ -273,16 +281,28 @@ enum MetricExpectation {
     OptionalPerPayload,
 }
 
-fn bootstrap_metric_interval(
-    baseline_root: Option<&Value>,
-    candidate_root: &Value,
+struct BootstrapMetricIntervalOptions<'a> {
     metric: &'static str,
-    aggregate_field: &str,
-    task_field: &str,
+    aggregate_field: &'a str,
+    task_field: &'a str,
     bootstrap_seed: u64,
     estimator: fn(&[f64]) -> f64,
     expectation: MetricExpectation,
+}
+
+fn bootstrap_metric_interval(
+    baseline_root: Option<&Value>,
+    candidate_root: &Value,
+    options: BootstrapMetricIntervalOptions<'_>,
 ) -> Value {
+    let BootstrapMetricIntervalOptions {
+        metric,
+        aggregate_field,
+        task_field,
+        bootstrap_seed,
+        estimator,
+        expectation,
+    } = options;
     let Some(baseline_root) = baseline_root else {
         return not_measured_delta(metric);
     };

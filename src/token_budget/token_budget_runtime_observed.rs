@@ -100,13 +100,13 @@ pub(super) async fn legacy_context_pack_tool_overhead_replacement(
     }
     if !existing_source
         .as_ref()
-        .is_none_or(|value| is_replaceable_legacy_cli_tool_overhead_source(value))
+        .is_none_or(is_replaceable_legacy_cli_tool_overhead_source)
     {
         return Ok(None);
     }
     if existing_source
         .as_ref()
-        .is_some_and(|value| legacy_cli_tool_overhead_source_allows_direct_replacement(value))
+        .is_some_and(legacy_cli_tool_overhead_source_allows_direct_replacement)
     {
         return Ok(Some(existing_tool_overhead));
     }
@@ -221,9 +221,9 @@ pub(super) async fn stored_context_pack_payload_json(
 
 pub(super) fn tool_overhead_secondary_match_reference_epoch_ms(event: &TokenBudgetEvent) -> i64 {
     [
-        event.occurred_at_epoch_ms as i64,
-        event.ingested_at_epoch_ms as i64,
-        event.created_at_epoch_ms as i64,
+        event.occurred_at_epoch_ms,
+        event.ingested_at_epoch_ms,
+        event.created_at_epoch_ms,
     ]
     .into_iter()
     .find(|value| *value > 0)
@@ -447,12 +447,14 @@ pub(super) async fn attach_whole_cycle_observed_to_snapshot(
     })))
 }
 
+pub(crate) type ToolOverheadObservedSourceStatus = (Vec<String>, Vec<String>, Value, Value, bool);
+
 pub(crate) fn apply_tool_overhead_observed_and_source_status(
     node: &mut serde_json::Map<String, Value>,
     tool_overhead_tokens: u64,
     source_status: &Value,
     legacy_replace_from: Option<u64>,
-) -> Result<(Vec<String>, Vec<String>, Value, Value, bool)> {
+) -> Result<ToolOverheadObservedSourceStatus> {
     let mut updated_fields = Vec::new();
     let mut retained_fields = Vec::new();
     {

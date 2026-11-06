@@ -362,15 +362,12 @@ pub(crate) async fn collect_agent_scope_activity_with_recent_client_threads(
                 let agent_scope = row.get::<_, String>(3);
                 let owner_thread_id = row.get::<_, Option<String>>(4);
                 let headline = row.get::<_, Option<String>>(7);
-                let Some(owner_thread_id) = owner_thread_id
+                let owner_thread_id = owner_thread_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .filter(|value| connected_thread_ids.contains(*value))
-                    .map(str::to_string)
-                else {
-                    return None;
-                };
+                    .map(str::to_string)?;
                 if user_visible_agent_activity_is_proof_runtime(
                     row.get::<_, Option<String>>(0).as_deref(),
                     Some(agent_scope.as_str()),

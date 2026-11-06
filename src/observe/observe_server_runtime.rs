@@ -1,23 +1,113 @@
 use super::*;
 use crate::auto_memory_synthesizer;
 
-const IMPORT_PACKET_QUARANTINE_RESOLUTION_INTERVAL: Duration = Duration::from_secs(60);
-const MEMORY_AUTO_EXTRACT_INTERVAL: Duration = Duration::from_secs(300);
+pub(crate) async fn persist_periodic_auto_memory_extract(cfg: &AppConfig) -> Result<()> {
+    let mut db = postgres::connect_admin(cfg).await?;
+    postgres::bootstrap_schema(&db, cfg).await?;
+    // Все (проект, namespace) с необработанными raw_fact-событиями, а не один жёстко заданный.
+    for (project_code, namespace_code) in auto_memory_synthesizer::pending_scopes(&db).await? {
+        let summary =
+            auto_memory_synthesizer::run_auto_extract(&mut db, &project_code, &namespace_code, 25)
+                .await?;
+        if summary.created > 0 || summary.errors > 0 {
+            eprintln!(
+                "Amai auto memory extract [{project_code}/{namespace_code}]: scanned={} created={} skipped={} errors={}",
+                summary.scanned, summary.created, summary.skipped_already_extracted, summary.errors
+            );
+        }
+    }
+    Ok(())
+}
 
-pub(super) async fn persist_periodic_auto_memory_extract(cfg: &AppConfig) -> Result<()> {
+pub(crate) async fn persist_periodic_memory_consolidation(cfg: &AppConfig) -> Result<()> {
     let db = postgres::connect_admin(cfg).await?;
     postgres::bootstrap_schema(&db, cfg).await?;
-    let summary = auto_memory_synthesizer::run_auto_extract(&db, "amai", "continuity", 25).await?;
-    if summary.created > 0 || summary.errors > 0 {
+    match crate::forgetting::run_memory_item_freshness_decay_sweep(&db).await {
+        Ok(value) => {
+            let updated = value["items_updated"].as_u64().unwrap_or(0);
+            let decayed = value["items_score_decayed"].as_u64().unwrap_or(0);
+            let review = value["items_marked_pending_review"].as_u64().unwrap_or(0);
+            if updated > 0 {
+                eprintln!(
+                    "Amai memory-item freshness: updated={} decayed={} pending_review={} batch_limit_reached={}",
+                    updated,
+                    decayed,
+                    review,
+                    value["batch_limit_reached"].as_bool().unwrap_or(false)
+                );
+            }
+        }
+        Err(error) => eprintln!("Amai memory-item freshness decay failed: {error:#}"),
+    }
+    let report = crate::consolidator::run_consolidation_pass(&db).await?;
+    // Гигиена графа задач: старые «исторические» узлы без возвратов/потомков → done/archived.
+    match crate::task_graph_hygiene::archive_stale_historical_nodes(&db, 500, true).await {
+        Ok(hygiene) if hygiene.archived > 0 || hygiene.failed > 0 => eprintln!(
+            "Amai task graph hygiene: archived={} failed={}",
+            hygiene.archived, hygiene.failed
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!("Amai task graph hygiene failed: {error:#}"),
+    }
+    // Эпизодические сводки запускаются после отбора/консолидации исходных записей.
+    // Ошибка суммаризации не должна останавливать остальной runtime; детали попадают в журнал.
+    match crate::forgetting::run_episode_summarization_sweep(&db).await {
+        Ok(summary_report) => {
+            let created = summary_report["summaries_created"].as_u64().unwrap_or(0);
+            let refreshed = summary_report["summaries_refreshed"].as_u64().unwrap_or(0);
+            let retracted = summary_report["summaries_retracted_for_ineligible_sources"]
+                .as_u64()
+                .unwrap_or(0);
+            let source_items = summary_report["source_items_summarized"]
+                .as_u64()
+                .unwrap_or(0);
+            let considered = summary_report["scopes_considered"].as_u64().unwrap_or(0);
+            let failures = summary_report["scope_failures"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let deferred = summary_report["oversized_groups_deferred"]
+                .as_u64()
+                .unwrap_or(0);
+            if created > 0 || refreshed > 0 || retracted > 0 || failures > 0 || deferred > 0 {
+                eprintln!(
+                    "Amai episode summarization: scopes={} created={} refreshed={} retracted={} source_items={} oversized_deferred={} scope_failures={}",
+                    considered, created, refreshed, retracted, source_items, deferred, failures
+                );
+                if failures > 0 {
+                    eprintln!(
+                        "Amai episode summarization scope failures: {}",
+                        summary_report["scope_failures"]
+                    );
+                }
+            }
+        }
+        Err(error) => eprintln!("Amai episode summarization sweep failed: {error:#}"),
+    }
+    // Векторный слой памяти: убрать векторы забытых карточек и проиндексировать новые.
+    // Сбой вектора (модель, Qdrant) не должен ронять консолидацию — FTS-recall работает без него.
+    match crate::memory_vectors::drop_inactive_card_points(cfg, &db).await {
+        Ok(_) => {}
+        Err(error) => eprintln!("memory vectors cleanup failed: {error:#}"),
+    }
+    match crate::memory_vectors::index_pending_cards(cfg, &db, 100).await {
+        Ok(indexed) if indexed > 0 => eprintln!("Amai memory vectors: indexed {indexed} card(s)"),
+        Ok(_) => {}
+        Err(error) => eprintln!("memory vectors indexing failed: {error:#}"),
+    }
+    if report.duplicates_superseded > 0 || report.archived > 0 || report.items_compacted > 0 {
         eprintln!(
-            "Amai auto memory extract: scanned={} created={} skipped={} errors={}",
-            summary.scanned, summary.created, summary.skipped_already_extracted, summary.errors
+            "Amai memory consolidation: decayed={} duplicates_superseded={} archived={} flags_cleared={} items_compacted={}",
+            report.decayed,
+            report.duplicates_superseded,
+            report.archived,
+            report.marked_consolidated,
+            report.items_compacted
         );
     }
     Ok(())
 }
 
-pub(super) async fn persist_periodic_client_limit_trend_analysis(cfg: &AppConfig) -> Result<()> {
+pub(crate) async fn persist_periodic_client_limit_trend_analysis(cfg: &AppConfig) -> Result<()> {
     let db = postgres::connect_admin(cfg).await?;
     postgres::bootstrap_schema(&db, cfg).await?;
     let _ = token_budget::collect_exact_client_limit_trend_analysis(
@@ -31,7 +121,7 @@ pub(super) async fn persist_periodic_client_limit_trend_analysis(cfg: &AppConfig
     Ok(())
 }
 
-pub(super) async fn persist_periodic_import_packet_quarantine_resolution(
+pub(crate) async fn persist_periodic_import_packet_quarantine_resolution(
     cfg: &AppConfig,
 ) -> Result<()> {
     let db = postgres::connect_admin(cfg).await?;
@@ -46,76 +136,19 @@ pub(super) async fn persist_periodic_import_packet_quarantine_resolution(
     Ok(())
 }
 
+pub(crate) async fn run_periodic_snapshot_retention_cleanup(cfg: &AppConfig) -> Result<()> {
+    maybe_cleanup_observability_snapshots(cfg).await
+}
+
+pub(crate) async fn run_periodic_artifact_cleanup() -> Result<()> {
+    maybe_cleanup_local_artifacts().await
+}
+
 pub(crate) async fn serve_metrics(cfg: &AppConfig, bind: &str) -> Result<()> {
     let profile = load_profile()?;
-    maybe_cleanup_observability_snapshots(cfg).await?;
-    maybe_cleanup_local_artifacts().await?;
     let bootstrap_db = postgres::connect_admin(cfg).await?;
     postgres::bootstrap_schema(&bootstrap_db, cfg).await?;
     let cache = Arc::new(RwLock::new(ObserveCache::default()));
-    let cleanup_cfg = cfg.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(SNAPSHOT_RETENTION_SWEEP_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) = maybe_cleanup_observability_snapshots(&cleanup_cfg).await {
-                eprintln!("observability retention cleanup failed: {error:#}");
-            }
-        }
-    });
-    let artifact_cleanup_interval = artifact_cleanup::sweep_interval()?;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(artifact_cleanup_interval);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) = maybe_cleanup_local_artifacts().await {
-                eprintln!("artifact cleanup failed: {error:#}");
-            }
-        }
-    });
-    let trend_cfg = cfg.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(CLIENT_LIMIT_TREND_ANALYSIS_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) = persist_periodic_client_limit_trend_analysis(&trend_cfg).await {
-                eprintln!("client limit trend analysis refresh failed: {error:#}");
-            }
-        }
-    });
-    let quarantine_resolution_cfg = cfg.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(IMPORT_PACKET_QUARANTINE_RESOLUTION_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) =
-                persist_periodic_import_packet_quarantine_resolution(&quarantine_resolution_cfg)
-                    .await
-            {
-                eprintln!("import packet quarantine resolution failed: {error:#}");
-            }
-        }
-    });
-    let auto_extract_cfg = cfg.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(MEMORY_AUTO_EXTRACT_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) = persist_periodic_auto_memory_extract(&auto_extract_cfg).await {
-                eprintln!("auto memory extract failed: {error:#}");
-            }
-        }
-    });
     let addr: SocketAddr = bind
         .parse()
         .with_context(|| format!("invalid observe bind address: {bind}"))?;

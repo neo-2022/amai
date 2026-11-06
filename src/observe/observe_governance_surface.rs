@@ -149,7 +149,8 @@ async fn collect_lifecycle_risk_summary(db: &Client, repo_root: &Path) -> Result
         if !has_rows {
             continue;
         }
-        let report = forgetting::cohort_risk(db, &project.code, &namespace.code).await?;
+        let report =
+            forgetting::cohort_risk_without_refresh(db, &project.code, &namespace.code).await?;
         let Some(candidate) = summarize_lifecycle_risk_report(&report) else {
             continue;
         };
@@ -170,15 +171,18 @@ async fn collect_lifecycle_risk_summary(db: &Client, repo_root: &Path) -> Result
             "note": "Queue 3 advisory lifecycle risk surface appears only after Queue 2 transition events exist for at least one namespace."
         }));
     };
-    let policy_report =
-        forgetting::policy_simulate(db, &summary.project_code, &summary.namespace_code)
-            .await
-            .with_context(|| {
-                format!(
-                    "governance: collect lifecycle policy review summary for {}/{}",
-                    summary.project_code, summary.namespace_code
-                )
-            })?;
+    let policy_report = forgetting::policy_simulate_without_refresh(
+        db,
+        &summary.project_code,
+        &summary.namespace_code,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "governance: collect lifecycle policy review summary for {}/{}",
+            summary.project_code, summary.namespace_code
+        )
+    })?;
     let lifecycle_policy_review_summary =
         summarize_lifecycle_policy_review_report(&policy_report).unwrap_or_else(|| {
             json!({

@@ -478,14 +478,13 @@ pub(crate) async fn collect_active_agent_live_budget_surface(
     let public_savings_window = resolve_public_savings_window_contract(&config, current_repo_root)?;
     let session_gap_ms = profile.session_gap_minutes as i64 * 60_000;
     let live_events_started = std::time::Instant::now();
-    let mut live_events = load_dashboard_token_events(db, current_repo_root, false).await?;
+    let live_events =
+        load_dashboard_token_events_shared(db, current_repo_root, false, session_gap_ms).await?;
     active_agent_profile_log(
         "load_dashboard_token_events",
         live_events_started.elapsed().as_millis(),
         &format!("events={}", live_events.len()),
     );
-    live_events.sort_by_key(|event| event.created_at_epoch_ms);
-    let live_events = reconcile_followup_recovery(&live_events, session_gap_ms);
     let now_epoch_ms = current_epoch_ms()?;
     let exact_limits_started = std::time::Instant::now();
     let exact_client_limits_observation = dashboard_exact_client_rate_limits_resolution()
@@ -534,42 +533,60 @@ pub(crate) async fn collect_active_agent_live_budget_surface(
         if !seen.insert(selector.signature_key()) {
             continue;
         }
-        let (scoped_events, kpi_selector, used_scope_fallback) = active_agent_personal_kpi_window(
-            &live_events,
-            &selector,
-            now_epoch_ms,
-            &public_savings_window,
-        );
-        let scoped_summary = summarize_events(
-            &scoped_events,
-            now_epoch_ms,
-            &config.measurement,
-            &config.contract,
-        );
-        let scoped_live_events =
-            filter_events_for_personal_kpi_selector(&live_events, &kpi_selector);
-        let primary_limit_events = rolling_window_events_for_duration(
-            &scoped_live_events,
-            now_epoch_ms,
-            public_savings_window.hours as i64,
-        );
-        let secondary_limit_events = rolling_window_events_for_duration(
-            &scoped_live_events,
-            now_epoch_ms,
-            ACTIVE_AGENT_SECONDARY_LIMIT_WINDOW_HOURS,
-        );
-        let primary_limit_summary = summarize_events(
-            &primary_limit_events,
-            now_epoch_ms,
-            &config.measurement,
-            &config.contract,
-        );
-        let secondary_limit_summary = summarize_events(
-            &secondary_limit_events,
-            now_epoch_ms,
-            &config.measurement,
-            &config.contract,
-        );
+        // Keep one full history as the canonical event owner. Per-agent windows are represented
+        // by stable indices so a dashboard with several active agents does not clone the same
+        // large TokenBudgetEvent payloads once for every agent.
+        let (scoped_event_indices, kpi_selector, used_scope_fallback) =
+            super::active_agent_support::active_agent_personal_kpi_window_indices(
+                &live_events,
+                &selector,
+                now_epoch_ms,
+                &public_savings_window,
+            );
+        let scoped_summary =
+            super::token_budget_runtime_analytics::summarize_events_from_indices_where(
+                &live_events,
+                &scoped_event_indices,
+                now_epoch_ms,
+                &config.measurement,
+                &config.contract,
+                |_| true,
+            );
+        // The index helpers preserve source order and use the same scope/time predicates as the
+        // old filter+suffix path, but retain only one usize per selected event instead of cloning
+        // its strings, query, metadata and optional JSON payloads.
+        let primary_limit_indices =
+            super::personal_kpi_window::personal_kpi_window_event_indices_for_hours(
+                &live_events,
+                Some(&kpi_selector),
+                now_epoch_ms,
+                public_savings_window.hours,
+            );
+        let secondary_limit_indices =
+            super::personal_kpi_window::personal_kpi_window_event_indices_for_hours(
+                &live_events,
+                Some(&kpi_selector),
+                now_epoch_ms,
+                ACTIVE_AGENT_SECONDARY_LIMIT_WINDOW_HOURS as u64,
+            );
+        let primary_limit_summary =
+            super::token_budget_runtime_analytics::summarize_events_from_indices_where(
+                &live_events,
+                &primary_limit_indices,
+                now_epoch_ms,
+                &config.measurement,
+                &config.contract,
+                |_| true,
+            );
+        let secondary_limit_summary =
+            super::token_budget_runtime_analytics::summarize_events_from_indices_where(
+                &live_events,
+                &secondary_limit_indices,
+                now_epoch_ms,
+                &config.measurement,
+                &config.contract,
+                |_| true,
+            );
         let thread_meta = selector
             .thread_id
             .as_deref()
@@ -634,19 +651,20 @@ pub(crate) async fn collect_active_agent_live_budget_surface(
                 (client_live_meter, personal_agent_kpi)
             };
         let client_meter_elapsed_ms = client_meter_started.elapsed().as_millis();
-        if used_scope_fallback && personal_agent_kpi["status"].as_str() == Some("missing") {
-            if let Some(node) = personal_agent_kpi.as_object_mut() {
-                node.insert(
-                    "scope_resolution".to_string(),
-                    Value::from("online_limit_contour_missing_for_thread"),
-                );
-                node.insert(
+        if used_scope_fallback
+            && personal_agent_kpi["status"].as_str() == Some("missing")
+            && let Some(node) = personal_agent_kpi.as_object_mut()
+        {
+            node.insert(
+                "scope_resolution".to_string(),
+                Value::from("online_limit_contour_missing_for_thread"),
+            );
+            node.insert(
                     "summary".to_string(),
                     Value::from(
                         "Для личной Amai savings thread-bound online contour не materialized. Same-agent_scope measured fallback для этой savings-пары запрещён.",
                     ),
                 );
-            }
         }
         let fallback_agent_label = active_agent_display_label(&selector.project_code);
         let agent_label = resolved_active_agent_label(

@@ -7,15 +7,14 @@ pub(super) async fn cached_dashboard_payload(state: &ObserveState) -> Result<Val
         .dashboard_payload
         .clone()
         .ok_or_else(|| anyhow!("dashboard cache not ready"))?;
-    if payload.get("client_budget_live").is_none() {
-        if let Some(snapshot) = cache.snapshot.as_ref() {
-            if let Some(root) = payload.as_object_mut() {
-                root.insert(
-                    "client_budget_live".to_string(),
-                    dashboard::client_budget_live_payload(snapshot),
-                );
-            }
-        }
+    if payload.get("client_budget_live").is_none()
+        && let Some(snapshot) = cache.snapshot.as_ref()
+        && let Some(root) = payload.as_object_mut()
+    {
+        root.insert(
+            "client_budget_live".to_string(),
+            dashboard::client_budget_live_payload(snapshot),
+        );
     }
     Ok(attach_observe_cache_to_dashboard_payload(
         payload,
@@ -454,10 +453,10 @@ pub(super) fn client_live_meter_refresh_needed(
     cached: &CachedClientLiveMeterState,
     rollout: Option<&codex_threads::RolloutClientMeterObservation>,
 ) -> bool {
-    if let Some(working_state_thread_id) = cached.working_state_thread_id.as_deref() {
-        if cached.thread_id.as_deref() != Some(working_state_thread_id) {
-            return true;
-        }
+    if let Some(working_state_thread_id) = cached.working_state_thread_id.as_deref()
+        && cached.thread_id.as_deref() != Some(working_state_thread_id)
+    {
+        return true;
     }
 
     let Some(rollout) = rollout else {

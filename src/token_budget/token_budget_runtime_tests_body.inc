@@ -1,6 +1,8 @@
 use super::external_truth;
 use super::{
-    AssistantGenerationScopeObservation, MeasurementConfig, NaiveScope, TokenBudgetContractConfig,
+    AssistantGenerationScopeObservation, ContractualEvidencePackInput,
+    DashboardReportSignatureComponentsInput, LiveResponseLatencySurfaceInput, MeasurementConfig,
+    NaiveScope, ReconciliationPreviewInput, StatementPreviewInput, TokenBudgetContractConfig,
     TokenBudgetEvent, TokenLedgerRepairRequest, apply_reverification_metadata,
     baseline_strategy_breakdown, build_baseline_contract_json, build_billing_policy_json,
     build_continuity_restore_observed_event, build_contractual_evidence_pack,
@@ -10,7 +12,8 @@ use super::{
     build_settlement_contract_json, build_statement_export_preview, build_statement_preview,
     build_telemetry_surfaces_json, build_usage_event_schema_json, contractual_line_item_json,
     count_cli_context_pack_output_overhead_tokens, count_tool_overhead_tokens,
-    current_session_events, dashboard_assistant_scope_source_signature, dashboard_report_signature,
+    current_session_events, current_session_events_shared,
+    dashboard_assistant_scope_source_signature, dashboard_report_signature,
     dashboard_report_signature_components, dashboard_same_meter_sync_signature,
     dashboard_token_events_delta_limit, dashboard_token_events_signature_from_summary,
     default_adjustment_preview_model_version, default_adjustment_registry_version,
@@ -29,18 +32,19 @@ use super::{
     default_statement_period_governance_version, default_suitability_model_version,
     default_telemetry_surface_split_version, default_usage_event_schema_version,
     default_usage_lifecycle_model_version, derive_baseline_strategy, derive_quality_verdict,
-    derive_query_type, derive_traffic_class, event_to_json, followup_queries_related, hex_sha256,
-    include_traffic_class_in_report, latency_slice_breakdown, matches_token_ledger_repair_selector,
-    needs_live_reverification, parse_snapshot_event, reconcile_followup_recovery,
-    render_context_pack_prompt, repair_legacy_token_event_payload, report_contract_json,
-    resolve_session_id, rewrite_token_ledger_source_kind_payload, summarize_events,
-    suppress_shadowed_live_events,
+    derive_query_type, derive_traffic_class, event_shadow_version_key, event_to_json,
+    filter_cached_dashboard_token_events, filter_dashboard_token_events_owned,
+    followup_queries_related, hex_sha256, include_traffic_class_in_report, latency_slice_breakdown,
+    matches_token_ledger_repair_selector, needs_live_reverification, parse_snapshot_event,
+    reconcile_followup_recovery, reconcile_followup_recovery_owned, render_context_pack_prompt,
+    repair_legacy_token_event_payload, report_contract_json, resolve_session_id,
+    rewrite_token_ledger_source_kind_payload, summarize_events, suppress_shadowed_live_events,
 };
 use crate::postgres::{ObservabilitySnapshotKindSummary, ObservabilitySnapshotRecord};
 use crate::token_budget::dashboard_assistant_scope::DashboardAssistantScopeTargetedSummary;
 use anyhow::anyhow;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -153,12 +157,15 @@ rolling_window_hours = 24
 fn resolve_profile_uses_provider_neutral_canonical_profile() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = super::load_config(repo_root).expect("config");
-    let profile = super::resolve_profile(&config, Some("client_primary_budget"), repo_root)
-        .expect("profile");
+    let profile =
+        super::resolve_profile(&config, Some("client_primary_budget"), repo_root).expect("profile");
 
     assert_eq!(profile.code, "client_primary_budget");
     assert_eq!(profile.requested_code, "client_primary_budget");
-    assert_eq!(profile.window_mode, super::TokenBudgetWindowMode::FixedDuration);
+    assert_eq!(
+        profile.window_mode,
+        super::TokenBudgetWindowMode::FixedDuration
+    );
     assert_eq!(profile.window_label, "Основное клиентское лимитное окно");
     assert_eq!(profile.rolling_window_hours, Some(5));
 }
@@ -168,7 +175,7 @@ fn resolve_profile_rejects_unknown_provider_bound_profile_codes() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = super::load_config(repo_root).expect("config");
     let provider_bound_code = "provider_primary_window_300m";
-    let error = super::resolve_profile(&config, Some(&provider_bound_code), repo_root)
+    let error = super::resolve_profile(&config, Some(provider_bound_code), repo_root)
         .expect_err("provider-shaped profile code must not resolve as input");
 
     assert!(error.to_string().contains("unknown token budget profile"));
@@ -339,7 +346,7 @@ fn suppress_shadowed_live_events_drops_stale_live_sibling() {
         measurement_scope: "retrieval_lower_bound".to_string(),
     };
 
-    let filtered = suppress_shadowed_live_events(vec![live, proof.clone()]);
+    let filtered = suppress_shadowed_live_events(&[live, proof.clone()]);
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].event_id, proof.event_id);
 }
@@ -365,7 +372,7 @@ fn suppress_shadowed_live_events_keeps_unshadowed_live_scope() {
         measurement_scope: "whole_cycle_observed_lower_bound".to_string(),
     };
 
-    let filtered = suppress_shadowed_live_events(vec![live.clone(), proof_other_scope]);
+    let filtered = suppress_shadowed_live_events(&[live.clone(), proof_other_scope]);
     assert_eq!(filtered.len(), 2);
     assert!(filtered.iter().any(|event| event.event_id == live.event_id));
 }
@@ -397,7 +404,7 @@ fn suppress_shadowed_live_events_drops_stale_live_usage_sibling() {
         tool_overhead_tokens: Some(33),
     };
 
-    let filtered = suppress_shadowed_live_events(vec![stale, refreshed.clone()]);
+    let filtered = suppress_shadowed_live_events(&[stale, refreshed.clone()]);
     assert_eq!(filtered.len(), 1);
     assert_eq!(
         filtered[0].created_at_epoch_ms,
@@ -431,7 +438,7 @@ fn suppress_shadowed_live_events_keeps_distinct_repeat_live_events_for_same_cont
         measurement_scope: "retrieval_lower_bound".to_string(),
     };
 
-    let filtered = suppress_shadowed_live_events(vec![first.clone(), second.clone()]);
+    let filtered = suppress_shadowed_live_events(&[first.clone(), second.clone()]);
     assert_eq!(filtered.len(), 2);
     assert!(
         filtered
@@ -478,7 +485,7 @@ fn suppress_shadowed_live_events_falls_back_to_event_id_without_context_pack_ide
         })),
     };
 
-    let filtered = suppress_shadowed_live_events(vec![stale, refreshed.clone()]);
+    let filtered = suppress_shadowed_live_events(&[stale, refreshed.clone()]);
     assert_eq!(filtered.len(), 1);
     assert_eq!(
         filtered[0].created_at_epoch_ms,
@@ -526,7 +533,7 @@ fn filter_dashboard_token_events_drops_live_proof_runtime_contamination() {
     };
 
     let filtered = super::filter_dashboard_token_events(
-        vec![proof_thread_live, proof_source_live, real_live.clone()],
+        &[proof_thread_live, proof_source_live, real_live.clone()],
         false,
     );
 
@@ -577,7 +584,7 @@ fn filter_dashboard_token_events_drops_live_matrix_and_art_debug_contamination()
     };
 
     let filtered = super::filter_dashboard_token_events(
-        vec![matrix_live, art_debug_live, real_live.clone()],
+        &[matrix_live, art_debug_live, real_live.clone()],
         false,
     );
 
@@ -600,7 +607,7 @@ fn filter_dashboard_token_events_drops_malformed_v6_live_runtime_without_scope_s
         retrieval_scope_signature: Some("local_fast_cache".to_string()),
     };
 
-    let filtered = super::filter_dashboard_token_events(vec![malformed, valid.clone()], false);
+    let filtered = super::filter_dashboard_token_events(&[malformed, valid.clone()], false);
 
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].event_id, valid.event_id);
@@ -633,7 +640,7 @@ fn merge_dashboard_token_events_replaces_stale_live_sibling() {
         tool_overhead_tokens: Some(33),
     };
 
-    let merged = super::merge_dashboard_token_events(vec![stale], vec![refreshed.clone()]);
+    let merged = super::merge_dashboard_token_events(&[stale], vec![refreshed.clone()]);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].created_at_epoch_ms, refreshed.created_at_epoch_ms);
     assert_eq!(merged[0].tool_overhead_tokens, Some(33));
@@ -666,7 +673,7 @@ fn merge_dashboard_token_events_keeps_distinct_live_context_packs() {
         tool_overhead_tokens: Some(33),
     };
 
-    let merged = super::merge_dashboard_token_events(vec![first.clone()], vec![second.clone()]);
+    let merged = super::merge_dashboard_token_events(&[first.clone()], vec![second.clone()]);
     assert_eq!(merged.len(), 2);
     assert!(merged.iter().any(|event| event.event_id == first.event_id));
     assert!(merged.iter().any(|event| event.event_id == second.event_id));
@@ -1484,21 +1491,21 @@ fn settlement_contract_and_statement_preview_stay_report_only() {
     }];
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
 
     assert_eq!(
         settlement_contract["statement_version"],
@@ -1671,21 +1678,21 @@ fn statement_preview_marks_scope_as_provisionally_stable_when_window_elapsed() {
     }];
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 4_000_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        4_000_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 4_000_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
 
     assert_eq!(
         preview["provisional_close_state"],
@@ -1769,21 +1776,21 @@ fn statement_preview_uses_observed_whole_cycle_lower_bound_for_internal_meter() 
     }];
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
 
     assert_eq!(preview["internal_delivered_tokens"], 200);
     assert_eq!(preview["internal_recovery_tokens"], 10);
@@ -1831,20 +1838,20 @@ fn statement_preview_adds_turn_attached_assistant_generation_to_internal_meter()
     }];
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        Some(&super::AssistantGenerationScopeObservation {
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: Some(&super::AssistantGenerationScopeObservation {
             target_group_count: 1,
             observed_group_count: 1,
             observed_tokens: 45,
@@ -1860,7 +1867,7 @@ fn statement_preview_adds_turn_attached_assistant_generation_to_internal_meter()
             matched_direct_turn_ids: ["thread-1:turn-1".to_string()].into_iter().collect(),
             matched_rollout_turn_ids: std::collections::BTreeSet::new(),
         }),
-    );
+    });
 
     assert_eq!(
         preview["internal_observed_whole_cycle_lower_bound_tokens"],
@@ -2025,31 +2032,31 @@ fn reconciliation_preview_keeps_external_values_null_until_truth_is_bound() {
     }];
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 3_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        3_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
-    let reconciliation = build_reconciliation_preview(
-        "current_session",
-        "текущая сессия",
-        &preview,
-        &contract,
-        &sources,
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 3_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
+    let reconciliation = build_reconciliation_preview(ReconciliationPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        statement_preview: &preview,
+        contract: &contract,
+        external_sources: &sources,
+        provider_usage_binding: &provider_usage_binding,
+        provider_invoice_binding: &provider_invoice_binding,
+        rate_card: &rate_card,
+    });
 
     assert_eq!(
         reconciliation["reconciliation_state"],
@@ -2203,31 +2210,31 @@ fn margin_scope_keeps_money_values_null_until_inputs_are_real() {
     }];
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 9_000, &events);
-    let preview = build_statement_preview(
-        "lifetime",
-        "всё время записи",
-        9_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
-    let reconciliation = build_reconciliation_preview(
-        "lifetime",
-        "всё время записи",
-        &preview,
-        &contract,
-        &sources,
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "lifetime",
+        scope_label: "всё время записи",
+        now_epoch_ms: 9_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
+    let reconciliation = build_reconciliation_preview(ReconciliationPreviewInput {
+        scope_code: "lifetime",
+        scope_label: "всё время записи",
+        statement_preview: &preview,
+        contract: &contract,
+        external_sources: &sources,
+        provider_usage_binding: &provider_usage_binding,
+        provider_invoice_binding: &provider_invoice_binding,
+        rate_card: &rate_card,
+    });
     let infra_cost_source = json!({
         "status": "not_configured"
     });
@@ -2337,31 +2344,31 @@ fn reconciliation_preview_marks_aligned_external_usage_when_tokens_match() {
     );
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
-    let reconciliation = build_reconciliation_preview(
-        "current_session",
-        "текущая сессия",
-        &preview,
-        &contract,
-        &json!({}),
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
+    let reconciliation = build_reconciliation_preview(ReconciliationPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        statement_preview: &preview,
+        contract: &contract,
+        external_sources: &json!({}),
+        provider_usage_binding: &provider_usage_binding,
+        provider_invoice_binding: &provider_invoice_binding,
+        rate_card: &rate_card,
+    });
 
     assert_eq!(
         reconciliation["reconciliation_state"],
@@ -2489,31 +2496,31 @@ fn margin_scope_computes_money_preview_when_inputs_are_bound() {
     );
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
-    let reconciliation = build_reconciliation_preview(
-        "current_session",
-        "текущая сессия",
-        &preview,
-        &contract,
-        &json!({}),
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
+    let reconciliation = build_reconciliation_preview(ReconciliationPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        statement_preview: &preview,
+        contract: &contract,
+        external_sources: &json!({}),
+        provider_usage_binding: &provider_usage_binding,
+        provider_invoice_binding: &provider_invoice_binding,
+        rate_card: &rate_card,
+    });
     let infra_cost_profile = json!({
         "status": "priced_bound",
         "bound_currency_profile": "USD",
@@ -2661,31 +2668,31 @@ fn reconciliation_preview_marks_scope_period_mismatch_when_provider_usage_window
     );
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
-    let reconciliation = build_reconciliation_preview(
-        "current_session",
-        "текущая сессия",
-        &preview,
-        &contract,
-        &json!({}),
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
+    let reconciliation = build_reconciliation_preview(ReconciliationPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        statement_preview: &preview,
+        contract: &contract,
+        external_sources: &json!({}),
+        provider_usage_binding: &provider_usage_binding,
+        provider_invoice_binding: &provider_invoice_binding,
+        rate_card: &rate_card,
+    });
 
     assert_eq!(
         reconciliation["provider_usage_scope_alignment_state"],
@@ -2777,31 +2784,31 @@ fn reconciliation_and_margin_block_on_provider_identity_mismatch() {
     );
     let freshness =
         build_metering_freshness_summary(&contract, &measurement_fixture(), 2_000, &events);
-    let preview = build_statement_preview(
-        "current_session",
-        "текущая сессия",
-        2_000,
-        &events,
-        &profile,
-        &summary,
-        &contract,
-        &adjustment_registry,
-        &rate_card,
-        &reconciliation_contract,
-        &freshness,
-        &[],
-        None,
-    );
-    let reconciliation = build_reconciliation_preview(
-        "current_session",
-        "текущая сессия",
-        &preview,
-        &contract,
-        &json!({}),
-        &provider_usage_binding,
-        &provider_invoice_binding,
-        &rate_card,
-    );
+    let preview = build_statement_preview(StatementPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        now_epoch_ms: 2_000,
+        events: &events,
+        profile: &profile,
+        summary: &summary,
+        contract: &contract,
+        adjustment_registry: &adjustment_registry,
+        rate_card: &rate_card,
+        reconciliation_contract: &reconciliation_contract,
+        metering_freshness: &freshness,
+        rollout_observations: &[],
+        assistant_scope: None,
+    });
+    let reconciliation = build_reconciliation_preview(ReconciliationPreviewInput {
+        scope_code: "current_session",
+        scope_label: "текущая сессия",
+        statement_preview: &preview,
+        contract: &contract,
+        external_sources: &json!({}),
+        provider_usage_binding: &provider_usage_binding,
+        provider_invoice_binding: &provider_invoice_binding,
+        rate_card: &rate_card,
+    });
     let infra_cost_profile = json!({
         "status": "priced_bound",
         "bound_currency_profile": "USD",
@@ -3816,16 +3823,16 @@ fn contractual_evidence_pack_carries_hashes_and_scope_previews() {
         },
     ];
 
-    let pack = build_contractual_evidence_pack(
-        &report,
-        "lifetime",
-        "всё время записи",
-        &events,
-        &contract,
-        &profile,
-        false,
-        777,
-    )
+    let pack = build_contractual_evidence_pack(ContractualEvidencePackInput {
+        report: &report,
+        scope_code: "lifetime",
+        scope_label: "всё время записи",
+        scope_events: &events,
+        contract: &contract,
+        profile: &profile,
+        include_verify_events: false,
+        generated_at_epoch_ms: 777,
+    })
     .expect("evidence pack");
 
     let payload = &pack["contractual_evidence_pack"];
@@ -4539,7 +4546,10 @@ fn product_headline_missing_pair_returns_unknown_without_division() {
     assert!(headline["saved_tokens"].is_null());
     assert!(headline["value_percent"].is_null());
     assert_eq!(headline["value_text"].as_str(), Some("Amai savings: н/д"));
-    assert_eq!(headline["public_savings_projection"]["preliminary"], json!(false));
+    assert_eq!(
+        headline["public_savings_projection"]["preliminary"],
+        json!(false)
+    );
 }
 
 #[test]
@@ -4564,7 +4574,10 @@ fn product_headline_preliminary_overspend_stays_waiting_and_surfaces_pair_truth(
     assert_eq!(headline["confidence"], "preliminary_summary_pair");
     assert_eq!(headline["saved_tokens"], json!(-250));
     assert_eq!(headline["value_percent"], json!(-25.0));
-    assert_eq!(headline["public_savings_projection"]["preliminary"], json!(true));
+    assert_eq!(
+        headline["public_savings_projection"]["preliminary"],
+        json!(true)
+    );
     assert_eq!(
         headline["public_savings_projection"]["pair_source"],
         "measured_scope_summary_pair"
@@ -4724,6 +4737,342 @@ fn product_headline_returns_unknown_when_only_effective_metric_exists_without_pa
     );
 }
 
+fn legacy_agent_cycle_timeline_for_test(
+    events: &[TokenBudgetEvent],
+    live_only: bool,
+    verified_only: bool,
+    max_points: usize,
+) -> serde_json::Value {
+    // Literal oracle of the pre-optimization implementation: hold every event reference,
+    // produce one JSON point per eligible event, then downsample the completed Vec<Value>.
+    let filtered = events
+        .iter()
+        .filter(|event| {
+            (!live_only || event.traffic_class == "live") && (!verified_only || event.quality_ok)
+        })
+        .collect::<Vec<_>>();
+    if filtered.is_empty() {
+        return serde_json::Value::Array(Vec::new());
+    }
+    let mut without_amai_cumulative = 0_u64;
+    let mut with_amai_cumulative = 0_u64;
+    let mut points = Vec::with_capacity(filtered.len());
+    for (index, event) in filtered.into_iter().enumerate() {
+        without_amai_cumulative = without_amai_cumulative.saturating_add(event.naive_tokens);
+        with_amai_cumulative = with_amai_cumulative
+            .saturating_add(event.context_tokens)
+            .saturating_add(event.recovery_tokens);
+        let measured_saved_tokens = without_amai_cumulative as i64 - with_amai_cumulative as i64;
+        points.push(json!({
+            "point_index": index + 1,
+            "timestamp_epoch_ms": event.created_at_epoch_ms,
+            "event_id": event.event_id,
+            "query_type": event.query_type,
+            "cold_warm_state": event.cold_warm_state,
+            "answer_like": super::token_budget_runtime_analytics::is_answer_like_event(event),
+            "without_amai_measured_tokens": without_amai_cumulative,
+            "with_amai_measured_tokens": with_amai_cumulative,
+            "measured_saved_tokens": measured_saved_tokens,
+            "measured_saved_pct": super::token_budget_runtime_contextual::percent_from_signed(
+                measured_saved_tokens,
+                without_amai_cumulative,
+            ),
+        }));
+    }
+    legacy_agent_cycle_timeline_downsample_for_test(points, max_points)
+}
+
+fn legacy_agent_cycle_timeline_downsample_for_test(
+    points: Vec<serde_json::Value>,
+    max_points: usize,
+) -> serde_json::Value {
+    if points.len() <= max_points || max_points < 2 {
+        return serde_json::Value::Array(points);
+    }
+    let last_index = points.len() - 1;
+    let step = last_index as f64 / (max_points - 1) as f64;
+    let mut sampled = Vec::with_capacity(max_points);
+    let mut last_taken = None::<usize>;
+    for bucket in 0..max_points {
+        let index = if bucket == max_points - 1 {
+            last_index
+        } else {
+            (bucket as f64 * step).round() as usize
+        }
+        .min(last_index);
+        if last_taken == Some(index) {
+            continue;
+        }
+        sampled.push(points[index].clone());
+        last_taken = Some(index);
+    }
+    if last_taken != Some(last_index) {
+        sampled.push(points[last_index].clone());
+    }
+    serde_json::Value::Array(sampled)
+}
+
+#[test]
+fn agent_cycle_two_pass_timeline_matches_legacy_full_json_oracle() {
+    let events = (0..600)
+        .map(|index| {
+            token_event! {
+                created_at_epoch_ms: (index * 1_000) as i64,
+                event_id: format!("timeline-event-{index:04}"),
+                correlation_id: format!("timeline-correlation-{index:04}"),
+                session_id: format!("timeline-session-{}", index / 25),
+                traffic_class: if index % 5 == 0 { "proof".to_string() } else { "live".to_string() },
+                quality_ok: index % 3 != 0,
+                cold_warm_state: ["cold", "warm", "mixed"][index % 3].to_string(),
+                naive_tokens: (100 + (index % 97)) as u64,
+                context_tokens: (20 + (index % 31)) as u64,
+                recovery_tokens: (index % 11) as u64,
+                query: format!("synthetic timeline query {index}"),
+                query_hash: format!("timeline-hash-{index}"),
+                quality_tier: if index % 4 != 0 { "answer_proxy".to_string() } else { "partial".to_string() },
+                target_kind: "file".to_string(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let row_counts = [0, 1, 2, 3, 7, 127, 128, 129, 255, 256, 257, 513, 600];
+    let max_points_values = [0, 1, 2, 3, 7, 8, 127, 128, 129, 256, 512, 700];
+    for row_count in row_counts {
+        let fixture = &events[..row_count];
+        for live_only in [false, true] {
+            for verified_only in [false, true] {
+                for max_points in max_points_values {
+                    let actual = super::agent_cycle_surfaces::build_agent_cycle_timeline(
+                        fixture,
+                        live_only,
+                        verified_only,
+                        max_points,
+                    );
+                    let expected = legacy_agent_cycle_timeline_for_test(
+                        fixture,
+                        live_only,
+                        verified_only,
+                        max_points,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "timeline differs for rows={row_count}, live_only={live_only}, verified_only={verified_only}, max_points={max_points}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual RSS stress; run target/debug/deps/amai with AMAI_TIMELINE_STRESS_MODE=legacy|two_pass"]
+fn agent_cycle_timeline_memory_stress_manual() {
+    let row_count = std::env::var("AMAI_TIMELINE_STRESS_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (128..=250_000).contains(rows))
+        .unwrap_or(100_000);
+    let mode =
+        std::env::var("AMAI_TIMELINE_STRESS_MODE").unwrap_or_else(|_| "two_pass".to_string());
+    let events = (0..row_count)
+        .map(|index| {
+            token_event! {
+                created_at_epoch_ms: (index * 1_000) as i64,
+                event_id: format!("timeline-stress-event-{index:08}"),
+                correlation_id: format!("timeline-stress-correlation-{index:08}"),
+                session_id: format!("timeline-stress-session-{}", index / 100),
+                traffic_class: "live".to_string(),
+                quality_ok: index % 3 != 0,
+                query_type: if index % 2 == 0 { "code_lookup".to_string() } else { "symbol_lookup".to_string() },
+                cold_warm_state: ["cold", "warm", "mixed"][index % 3].to_string(),
+                quality_tier: if index % 4 != 0 { "answer_proxy".to_string() } else { "partial".to_string() },
+                naive_tokens: (100 + (index % 97)) as u64,
+                context_tokens: (20 + (index % 31)) as u64,
+                recovery_tokens: (index % 11) as u64,
+                query: format!("synthetic timeline query {index}"),
+                query_hash: format!("timeline-stress-hash-{index}"),
+                target_kind: "file".to_string(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let points = match mode.as_str() {
+        "legacy" => legacy_agent_cycle_timeline_for_test(&events, true, false, 256),
+        "two_pass" => {
+            super::agent_cycle_surfaces::build_agent_cycle_timeline(&events, true, false, 256)
+        }
+        other => panic!("unsupported AMAI_TIMELINE_STRESS_MODE={other:?}; use legacy or two_pass"),
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    println!(
+        "timeline_rss_stress mode={mode} input_rows={row_count} output_points={} elapsed_ms={elapsed_ms} first_point={} last_point={}",
+        points.as_array().map_or(0, Vec::len),
+        points
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&serde_json::Value::Null),
+        points
+            .as_array()
+            .and_then(|items| items.last())
+            .unwrap_or(&serde_json::Value::Null),
+    );
+    assert_eq!(points.as_array().map(Vec::len), Some(256));
+}
+
+#[test]
+fn agent_cycle_borrowed_live_summary_matches_cloned_live_oracle() {
+    let measurement = measurement_fixture();
+    let contract = contract_fixture();
+    let now_epoch_ms = 2_000_000_000_000_i64;
+    let events = vec![
+        token_event! {
+            event_id: "live-retrieval".to_string(),
+            correlation_id: "live-retrieval-correlation".to_string(),
+            created_at_epoch_ms: 10,
+            occurred_at_epoch_ms: 10,
+            ingested_at_epoch_ms: 10,
+            traffic_class: "live".to_string(),
+            source_kind: "live_context_pack".to_string(),
+            payload_origin: "context_pack_token_budget_v13".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            query_type: "code_lookup".to_string(),
+            target_kind: "file".to_string(),
+            naive_tokens: 100,
+            context_tokens: 40,
+            saved_tokens: 60,
+            effective_saved_tokens: 60,
+            quality_ok: true,
+            client_prompt_tokens: Some(8),
+            tool_overhead_tokens: Some(2),
+        },
+        token_event! {
+            event_id: "non-live-boundary".to_string(),
+            correlation_id: "non-live-boundary-correlation".to_string(),
+            created_at_epoch_ms: 20,
+            occurred_at_epoch_ms: 20,
+            ingested_at_epoch_ms: 20,
+            traffic_class: "proof".to_string(),
+            source_kind: "proof_external_memory_runtime".to_string(),
+            payload_origin: "proof_external_memory_runtime".to_string(),
+            measurement_scope: "whole_cycle_observed_lower_bound".to_string(),
+            query_type: "continuity_restore".to_string(),
+            target_kind: "continuity_restore".to_string(),
+            pre_amai_baseline_source: Some(json!({
+                "source_family": "truthful_pre_amai_baseline_source",
+                "source_kind": "proof_fixture_only",
+            })),
+            naive_tokens: 900,
+            context_tokens: 700,
+            saved_tokens: 200,
+            effective_saved_tokens: 200,
+            quality_ok: true,
+        },
+    ];
+    let cloned_live = events
+        .iter()
+        .filter(|event| event.traffic_class == "live")
+        .cloned()
+        .collect::<Vec<_>>();
+    let legacy_summary = summarize_events(&cloned_live, now_epoch_ms, &measurement, &contract);
+    let borrowed_summary = super::token_budget_runtime_analytics::summarize_events_where(
+        &events,
+        now_epoch_ms,
+        &measurement,
+        &contract,
+        |event| event.traffic_class == "live",
+    );
+    assert_eq!(borrowed_summary, legacy_summary);
+
+    let legacy_alignment = super::build_client_limit_meter_alignment(
+        &contract,
+        "agent_cycle_scope",
+        &legacy_summary,
+        Some(&cloned_live),
+        None,
+        None,
+    );
+    let borrowed_alignment = super::build_client_limit_meter_alignment(
+        &contract,
+        "agent_cycle_scope",
+        &borrowed_summary,
+        Some(&events),
+        None,
+        None,
+    );
+    assert_eq!(borrowed_alignment, legacy_alignment);
+}
+
+#[test]
+#[ignore = "manual RSS stress; run the root test binary separately with AMAI_AGENT_CYCLE_SUMMARY_MODE=legacy|borrowed"]
+fn agent_cycle_borrowed_live_summary_memory_stress_manual() {
+    let row_count = std::env::var("AMAI_AGENT_CYCLE_SUMMARY_STRESS_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (128..=250_000).contains(rows))
+        .unwrap_or(100_000);
+    let mode =
+        std::env::var("AMAI_AGENT_CYCLE_SUMMARY_MODE").unwrap_or_else(|_| "borrowed".to_string());
+    assert!(mode == "legacy" || mode == "borrowed");
+
+    let events = (0..row_count)
+        .map(|index| {
+            let is_live = index % 4 != 1;
+            token_event! {
+                event_id: format!("scope-event-{index:08}"),
+                correlation_id: format!("scope-correlation-{index:08}"),
+                created_at_epoch_ms: index as i64 + 1,
+                occurred_at_epoch_ms: index as i64 + 1,
+                ingested_at_epoch_ms: index as i64 + 2,
+                session_id: format!("scope-session-{}", index / 100),
+                traffic_class: if is_live { "live".to_string() } else { "proof".to_string() },
+                source_kind: if is_live { "live_context_pack".to_string() } else { "proof_external_memory_runtime".to_string() },
+                payload_origin: if is_live { "context_pack_token_budget_v13".to_string() } else { "proof_external_memory_runtime".to_string() },
+                measurement_scope: "retrieval_lower_bound".to_string(),
+                query_type: if index % 2 == 0 { "code_lookup".to_string() } else { "symbol_lookup".to_string() },
+                target_kind: "file".to_string(),
+                query: format!("scope query {index} {}", "q".repeat(2_048)),
+                client_prompt_tokens: Some(20),
+                naive_tokens: (2_000 + index % 97) as u64,
+                context_tokens: (700 + index % 53) as u64,
+                recovery_tokens: (index % 17) as u64,
+                saved_tokens: (1_000 + index % 211) as u64,
+                effective_saved_tokens: (900 + index % 211) as i64,
+                quality_ok: index % 3 != 0,
+                quality_tier: if index % 5 == 0 { "answer_proxy".to_string() } else { "partial".to_string() },
+                latency_ms: (index % 800) as f64,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let measurement = measurement_fixture();
+    let contract = contract_fixture();
+    let now_epoch_ms = 2_000_000_000_000_i64;
+    let started = std::time::Instant::now();
+    let summary = if mode == "legacy" {
+        let live_events = events
+            .iter()
+            .filter(|event| event.traffic_class == "live")
+            .cloned()
+            .collect::<Vec<_>>();
+        summarize_events(&live_events, now_epoch_ms, &measurement, &contract)
+    } else {
+        super::token_budget_runtime_analytics::summarize_events_where(
+            &events,
+            now_epoch_ms,
+            &measurement,
+            &contract,
+            |event| event.traffic_class == "live",
+        )
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    let summary_hash = hex_sha256(&serde_json::to_vec(&summary).expect("serialize summary"));
+    let expected_live = (0..row_count).filter(|index| index % 4 != 1).count() as u64;
+    assert_eq!(summary["events_total"].as_u64(), Some(expected_live));
+    println!(
+        "[amai-agent-cycle-summary-rss] mode={mode} input_rows={row_count} live_rows={expected_live} hash={summary_hash} elapsed_ms={elapsed_ms}"
+    );
+}
+
 #[test]
 fn agent_cycle_economics_exposes_partial_lower_bound_and_timelines() {
     let measurement = MeasurementConfig {
@@ -4843,19 +5192,19 @@ fn agent_cycle_economics_exposes_partial_lower_bound_and_timelines() {
         },
     ];
 
-    let economics = super::build_agent_cycle_economics(
-        &measurement,
-        &contract_fixture(),
-        25,
-        &events,
-        Some(&events),
-        &events,
-        "Обычная рабочая машина",
-        &[],
-        &super::AssistantGenerationScopeObservation::default(),
-        None,
-        None,
-    );
+    let economics = super::build_agent_cycle_economics(super::AgentCycleEconomicsInput {
+        measurement: &measurement,
+        contract: &contract_fixture(),
+        now_epoch_ms: 25,
+        current_session_events: &events,
+        rolling_window_events: Some(&events),
+        lifetime_events: &events,
+        rolling_window_label: "Обычная рабочая машина",
+        rollout_observations: &[],
+        current_session_assistant_scope: &super::AssistantGenerationScopeObservation::default(),
+        rolling_window_assistant_scope: None,
+        lifetime_assistant_scope: None,
+    });
 
     assert_eq!(economics["model_version"], "agent-cycle-lower-bound-v4");
     assert_eq!(economics["status"], "partial_lower_bound");
@@ -7117,6 +7466,42 @@ fn set_recovery_penalty_refreshes_canonical_accounting() {
 }
 
 #[test]
+fn current_session_projection_cache_shares_active_slice_without_pinning_it() {
+    let history = std::sync::Arc::new(vec![
+        token_event! {
+            created_at_epoch_ms: 100,
+            event_id: "projection-old".to_string(),
+            session_id: "".to_string(),
+        },
+        token_event! {
+            created_at_epoch_ms: 180_100,
+            event_id: "projection-latest".to_string(),
+            session_id: "".to_string(),
+        },
+    ]);
+    let short_gap = current_session_events_shared(&history, 60_000);
+    let same_short_gap = current_session_events_shared(&history, 60_000);
+    assert!(std::sync::Arc::ptr_eq(&short_gap, &same_short_gap));
+    assert_eq!(short_gap.len(), 1);
+    assert_eq!(short_gap[0].event_id, "projection-latest");
+
+    let long_gap = current_session_events_shared(&history, 5 * 60_000);
+    assert!(!std::sync::Arc::ptr_eq(&short_gap, &long_gap));
+    assert!(
+        std::sync::Arc::ptr_eq(&history, &long_gap),
+        "if current session covers the whole history, reuse the original Arc"
+    );
+    assert_eq!(long_gap.len(), 2);
+    let weak_short = std::sync::Arc::downgrade(&short_gap);
+    drop(short_gap);
+    drop(same_short_gap);
+    assert!(
+        weak_short.upgrade().is_none(),
+        "projection registry must not pin a session vector"
+    );
+}
+
+#[test]
 fn current_session_events_prefers_latest_session_id_over_time_gap_chain() {
     let events = vec![
         token_event! {
@@ -7185,7 +7570,7 @@ fn current_session_events_falls_back_to_gap_for_legacy_empty_session_id() {
 }
 
 #[test]
-fn recent_current_session_slice_complete_when_session_boundary_is_present() {
+fn recent_current_session_slice_complete_rejects_explicit_session_even_with_tail_boundary() {
     let events = vec![
         token_event! {
             created_at_epoch_ms: 10,
@@ -7213,9 +7598,10 @@ fn recent_current_session_slice_complete_when_session_boundary_is_present() {
         },
     ];
 
-    assert!(super::recent_current_session_slice_complete(
-        &events, 4, 4, 60_000
-    ));
+    assert!(
+        !super::recent_current_session_slice_complete(&events, 4, 4, 60_000),
+        "an older occurrence of the latest session_id may exist outside the fetched tail"
+    );
 }
 
 #[test]
@@ -8159,6 +8545,527 @@ fn baseline_strategy_breakdown_exposes_allowed_class_and_coverage() {
     assert_eq!(naive["coverage"]["included_events"], 1);
     assert_eq!(semantic["allowed_class"], true);
     assert_eq!(semantic["coverage"]["excluded_events"], 1);
+}
+
+#[test]
+fn category_breakdowns_match_legacy_full_clone_oracle() {
+    let measurement = measurement_fixture();
+    let contract = contract_fixture();
+    let events = vec![
+        token_event! {
+            event_id: "event-1".to_string(),
+            created_at_epoch_ms: 10,
+            source_kind: "source-b".to_string(),
+            query_type: "symbol_lookup".to_string(),
+            baseline_strategy: "naive_top_files".to_string(),
+            cold_warm_state: "warm".to_string(),
+            traffic_class: "live".to_string(),
+            quality_ok: true,
+            saved_tokens: 90,
+            naive_tokens: 100,
+            context_tokens: 10,
+            effective_saved_tokens: 90,
+        },
+        token_event! {
+            event_id: "event-2".to_string(),
+            created_at_epoch_ms: 20,
+            source_kind: "source-a".to_string(),
+            query_type: "code_lookup".to_string(),
+            baseline_strategy: "semantic_top_k".to_string(),
+            cold_warm_state: "cold".to_string(),
+            traffic_class: "proof".to_string(),
+            quality_ok: false,
+            saved_tokens: 55,
+            naive_tokens: 100,
+            context_tokens: 45,
+            effective_saved_tokens: 50,
+        },
+        token_event! {
+            event_id: "event-3".to_string(),
+            created_at_epoch_ms: 30,
+            source_kind: "source-b".to_string(),
+            query_type: "code_lookup".to_string(),
+            baseline_strategy: "naive_top_files".to_string(),
+            cold_warm_state: "cold".to_string(),
+            traffic_class: "live".to_string(),
+            quality_ok: false,
+            saved_tokens: 60,
+            naive_tokens: 120,
+            context_tokens: 60,
+            effective_saved_tokens: 58,
+        },
+        token_event! {
+            event_id: "event-4".to_string(),
+            created_at_epoch_ms: 40,
+            source_kind: "source-c".to_string(),
+            query_type: "symbol_lookup".to_string(),
+            baseline_strategy: "semantic_top_k".to_string(),
+            cold_warm_state: "warm".to_string(),
+            traffic_class: "live".to_string(),
+            quality_ok: true,
+            saved_tokens: 33,
+            naive_tokens: 80,
+            context_tokens: 47,
+            effective_saved_tokens: 33,
+        },
+        token_event! {
+            event_id: "event-5".to_string(),
+            created_at_epoch_ms: 50,
+            source_kind: "source-a".to_string(),
+            query_type: "code_lookup".to_string(),
+            baseline_strategy: "baseline-x".to_string(),
+            cold_warm_state: "mixed".to_string(),
+            traffic_class: "live".to_string(),
+            quality_ok: true,
+            saved_tokens: 72,
+            naive_tokens: 90,
+            context_tokens: 18,
+            effective_saved_tokens: 70,
+        },
+    ];
+
+    let mut source_groups = BTreeMap::<String, Vec<TokenBudgetEvent>>::new();
+    let mut query_groups = BTreeMap::<String, Vec<TokenBudgetEvent>>::new();
+    let mut baseline_groups = BTreeMap::<String, Vec<TokenBudgetEvent>>::new();
+    let mut temperature_groups = BTreeMap::<String, Vec<TokenBudgetEvent>>::new();
+    for event in &events {
+        source_groups
+            .entry(event.source_kind.clone())
+            .or_default()
+            .push(event.clone());
+        query_groups
+            .entry(event.query_type.clone())
+            .or_default()
+            .push(event.clone());
+        baseline_groups
+            .entry(event.baseline_strategy.clone())
+            .or_default()
+            .push(event.clone());
+        temperature_groups
+            .entry(event.cold_warm_state.clone())
+            .or_default()
+            .push(event.clone());
+    }
+
+    let expected_source = serde_json::Value::Array(
+        source_groups
+            .into_iter()
+            .map(|(source_kind, items)| {
+                json!({
+                    "source_kind": source_kind,
+                    "summary": summarize_events(
+                        &items,
+                        items.last().map(|item| item.created_at_epoch_ms).unwrap_or_default(),
+                        &measurement,
+                        &contract,
+                    ),
+                })
+            })
+            .collect(),
+    );
+    let expected_query = serde_json::Value::Array(
+        query_groups
+            .into_iter()
+            .map(|(query_type, items)| {
+                let summary = summarize_events(
+                    &items,
+                    items
+                        .last()
+                        .map(|item| item.created_at_epoch_ms)
+                        .unwrap_or_default(),
+                    &measurement,
+                    &contract,
+                );
+                json!({
+                    "query_type": query_type,
+                    "events_count": summary["events_count"],
+                    "counted_events": summary["counted_events"],
+                    "task_success_like_counted_events": summary["task_success_like_counted_events"],
+                    "answer_like_counted_events": summary["answer_like_counted_events"],
+                    "verified_effective_savings_pct": summary["verified_effective_savings_pct"],
+                    "verified_task_like_savings_pct": summary["verified_task_like_savings_pct"],
+                    "verified_answer_like_savings_pct": summary["verified_answer_like_savings_pct"],
+                    "quality_ok_rate": summary["quality_ok_rate"],
+                    "task_success_like_rate": summary["task_success_like_rate"],
+                    "answer_like_rate": summary["answer_like_rate"],
+                    "fallback_rate": summary["fallback_rate"],
+                    "sample_count": summary["sample_count"],
+                    "current_latency_ms": summary["current_latency_ms"],
+                    "p50_latency_ms": summary["p50_latency_ms"],
+                    "p95_latency_ms": summary["p95_latency_ms"],
+                    "p99_latency_ms": summary["p99_latency_ms"],
+                    "max_latency_ms": summary["max_latency_ms"],
+                })
+            })
+            .collect(),
+    );
+    let allowed = super::allowed_baseline_classes()
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let expected_baseline = serde_json::Value::Array(
+        baseline_groups
+            .into_iter()
+            .map(|(baseline_strategy, items)| {
+                let summary = summarize_events(
+                    &items,
+                    items
+                        .last()
+                        .map(|item| item.created_at_epoch_ms)
+                        .unwrap_or_default(),
+                    &measurement,
+                    &contract,
+                );
+                json!({
+                    "baseline_strategy": baseline_strategy,
+                    "allowed_class": allowed.contains(baseline_strategy.as_str()),
+                    "events_count": summary["events_count"],
+                    "counted_events": summary["counted_events"],
+                    "verified_effective_savings_pct": summary["verified_effective_savings_pct"],
+                    "quality_ok_rate": summary["quality_ok_rate"],
+                    "coverage": summary["coverage"],
+                })
+            })
+            .collect(),
+    );
+    let expected_temperature = serde_json::Value::Array(
+        temperature_groups
+            .into_iter()
+            .map(|(state, items)| {
+                let summary = summarize_events(
+                    &items,
+                    items
+                        .last()
+                        .map(|item| item.created_at_epoch_ms)
+                        .unwrap_or_default(),
+                    &measurement,
+                    &contract,
+                );
+                json!({
+                    "state": state,
+                    "events_count": summary["events_count"],
+                    "counted_events": summary["counted_events"],
+                    "verified_effective_savings_pct": summary["verified_effective_savings_pct"],
+                    "median_recovery_tokens": summary["median_recovery_tokens"],
+                    "sample_count": summary["sample_count"],
+                    "current_latency_ms": summary["current_latency_ms"],
+                    "p50_latency_ms": summary["p50_latency_ms"],
+                    "p95_latency_ms": summary["p95_latency_ms"],
+                    "p99_latency_ms": summary["p99_latency_ms"],
+                    "max_latency_ms": summary["max_latency_ms"],
+                })
+            })
+            .collect(),
+    );
+
+    assert_eq!(
+        super::source_breakdown(&events, &measurement, &contract),
+        expected_source
+    );
+    assert_eq!(
+        super::query_slice_breakdown(&events, &measurement, &contract),
+        expected_query
+    );
+    assert_eq!(
+        super::baseline_strategy_breakdown(&events, &measurement, &contract),
+        expected_baseline
+    );
+    assert_eq!(
+        super::temperature_slice_breakdown(&events, &measurement, &contract),
+        expected_temperature
+    );
+}
+
+#[test]
+fn source_breakdown_optional_rss_stress_fixture() {
+    // Optional process-level RSS harness. It is inert in the normal suite unless both
+    // AMAI_BREAKDOWN_STRESS_ROWS and AMAI_BREAKDOWN_STRESS_MODE are supplied.
+    let Ok(rows) = std::env::var("AMAI_BREAKDOWN_STRESS_ROWS") else {
+        return;
+    };
+    let Ok(mode) = std::env::var("AMAI_BREAKDOWN_STRESS_MODE") else {
+        return;
+    };
+    let rows = rows
+        .parse::<usize>()
+        .expect("AMAI_BREAKDOWN_STRESS_ROWS must be an integer");
+    assert!((1..=100_000).contains(&rows));
+    assert!(mode == "legacy" || mode == "new");
+
+    let events = (0..rows)
+        .map(|index| {
+            token_event! {
+                event_id: format!("event-{index:08}"),
+                created_at_epoch_ms: index as i64 + 1,
+                source_kind: format!("source-{}", index % 6),
+                query_type: format!("query-{}", index % 12),
+                baseline_strategy: format!("baseline-{}", index % 3),
+                cold_warm_state: format!("state-{}", index % 4),
+                traffic_class: if index % 4 == 0 { "live".to_string() } else { "proof".to_string() },
+                quality_ok: index % 3 != 0,
+                client_prompt_tokens: Some(20),
+                naive_tokens: 2_000,
+                context_tokens: 700 + (index % 100) as u64,
+                saved_tokens: 1_000 + (index % 200) as u64,
+                effective_saved_tokens: 900 + (index % 200) as i64,
+                query: String::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let measurement = measurement_fixture();
+    let contract = contract_fixture();
+
+    let output = if mode == "new" {
+        super::source_breakdown(&events, &measurement, &contract)
+    } else {
+        let mut grouped = BTreeMap::<String, Vec<TokenBudgetEvent>>::new();
+        for event in &events {
+            grouped
+                .entry(event.source_kind.clone())
+                .or_default()
+                .push(event.clone());
+        }
+        serde_json::Value::Array(
+            grouped
+                .into_iter()
+                .map(|(source_kind, items)| {
+                    json!({
+                        "source_kind": source_kind,
+                        "summary": summarize_events(
+                            &items,
+                            items.last().map(|item| item.created_at_epoch_ms).unwrap_or_default(),
+                            &measurement,
+                            &contract,
+                        ),
+                    })
+                })
+                .collect(),
+        )
+    };
+    assert_eq!(output.as_array().map(Vec::len), Some(6));
+    eprintln!(
+        "[amai-breakdown-rss] mode={mode} rows={} groups={}",
+        events.len(),
+        output.as_array().map_or(0, Vec::len)
+    );
+}
+
+fn legacy_latency_slice_breakdown_for_test<F>(
+    events: &[TokenBudgetEvent],
+    include: F,
+) -> serde_json::Value
+where
+    F: Fn(&TokenBudgetEvent) -> bool,
+{
+    let active_live_origin = [
+        "context_pack_token_budget_v13",
+        "context_pack_token_budget_v12",
+        "context_pack_token_budget_v11",
+        "context_pack_token_budget_v10",
+        "context_pack_token_budget_v9",
+        "context_pack_token_budget_v8",
+        "context_pack_token_budget_v7",
+        "context_pack_token_budget_v6",
+        "context_pack_token_budget_v5",
+        "context_pack_token_budget_v4",
+        "context_pack_token_budget_v3",
+        "context_pack_token_budget_v2",
+    ]
+    .into_iter()
+    .find(|origin| {
+        events.iter().any(|event| {
+            include(event)
+                && event.measurement_scope == "retrieval_lower_bound"
+                && event.payload_origin == *origin
+        })
+    });
+    let mut grouped = BTreeMap::<String, Vec<f64>>::new();
+    let mut current_latency = BTreeMap::<String, f64>::new();
+    for event in events.iter().filter(|event| include(event)) {
+        if event.measurement_scope != "retrieval_lower_bound" {
+            continue;
+        }
+        if event.traffic_class == "live" && !event.quality_ok {
+            continue;
+        }
+        if event.traffic_class == "live"
+            && active_live_origin.is_some()
+            && Some(event.payload_origin.as_str()) != active_live_origin
+        {
+            continue;
+        }
+        if !event.latency_ms.is_finite() {
+            continue;
+        }
+        grouped
+            .entry("mixed".to_string())
+            .or_default()
+            .push(event.latency_ms);
+        current_latency.insert("mixed".to_string(), event.latency_ms);
+        let state = super::normalize_latency_state(&event.cold_warm_state);
+        grouped
+            .entry(state.to_string())
+            .or_default()
+            .push(event.latency_ms);
+        current_latency.insert(state.to_string(), event.latency_ms);
+    }
+    let order = ["mixed", "hot", "cold", "benchmark"];
+    let mut slices = Vec::new();
+    for state in order {
+        if let Some(values) = grouped.get(state) {
+            slices.push(super::latency_slice_json(
+                state,
+                current_latency.get(state).copied().unwrap_or_default(),
+                values,
+            ));
+        }
+    }
+    for (state, values) in grouped {
+        if order.contains(&state.as_str()) {
+            continue;
+        }
+        slices.push(super::latency_slice_json(
+            &state,
+            current_latency.get(&state).copied().unwrap_or_default(),
+            &values,
+        ));
+    }
+    serde_json::Value::Array(slices)
+}
+
+#[test]
+#[ignore = "manual RSS stress; execute the test binary separately with AMAI_LATENCY_SLICE_STRESS_MODE=legacy|bucket_merge"]
+fn latency_slice_bucket_merge_memory_stress_manual() {
+    let rows = std::env::var("AMAI_LATENCY_SLICE_STRESS_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (128..=500_000).contains(rows))
+        .unwrap_or(100_000);
+    let mode = std::env::var("AMAI_LATENCY_SLICE_STRESS_MODE")
+        .unwrap_or_else(|_| "bucket_merge".to_string());
+    assert!(mode == "legacy" || mode == "bucket_merge");
+
+    let events = (0..rows)
+        .map(|index| {
+            let traffic_class = if index % 5 == 0 { "live" } else { "proof" };
+            token_event! {
+                event_id: format!("latency-stress-{index:08}"),
+                correlation_id: format!("latency-stress-corr-{index:08}"),
+                created_at_epoch_ms: index as i64 + 1,
+                occurred_at_epoch_ms: index as i64 + 1,
+                ingested_at_epoch_ms: index as i64 + 2,
+                traffic_class: traffic_class.to_string(),
+                quality_ok: index % 7 != 0,
+                measurement_scope: if index % 9 == 0 { "whole_cycle_observed_lower_bound".to_string() } else { "retrieval_lower_bound".to_string() },
+                payload_origin: match index % 4 {
+                    0 => "context_pack_token_budget_v13".to_string(),
+                    1 => "context_pack_token_budget_v10".to_string(),
+                    2 => "proof_external_memory_runtime".to_string(),
+                    _ => "context_pack_token_budget_v12".to_string(),
+                },
+                cold_warm_state: match index % 4 {
+                    0 => "warm".to_string(),
+                    1 => "cold".to_string(),
+                    2 => "benchmark".to_string(),
+                    _ => "unexpected-state".to_string(),
+                },
+                latency_ms: if index % 17 == 0 { 0.5 } else { (index % 23) as f64 },
+                query: String::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let result = if mode == "legacy" {
+        legacy_latency_slice_breakdown_for_test(&events, |_| true)
+    } else {
+        super::latency_slice_breakdown(&events)
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    let hash = hex_sha256(&serde_json::to_vec(&result).expect("serialize latency slices"));
+    assert!(result.as_array().is_some_and(|slices| !slices.is_empty()));
+    println!(
+        "[amai-latency-slice-rss] mode={mode} input_rows={rows} slices={} hash={hash} elapsed_ms={elapsed_ms}",
+        result.as_array().map_or(0, Vec::len)
+    );
+}
+
+#[test]
+fn latency_slice_bucket_merge_matches_legacy_json_oracle() {
+    for row_count in [0_usize, 1, 2, 3, 7, 31, 127, 128, 129, 257, 600] {
+        let events = (0..row_count)
+            .map(|index| {
+                token_event! {
+                    event_id: format!("latency-event-{index:08}"),
+                    correlation_id: format!("latency-correlation-{index:08}"),
+                    created_at_epoch_ms: index as i64 + 1,
+                    occurred_at_epoch_ms: index as i64 + 1,
+                    ingested_at_epoch_ms: index as i64 + 2,
+                    traffic_class: if index % 3 == 0 { "live".to_string() } else { "proof".to_string() },
+                    quality_ok: index % 5 != 0,
+                    measurement_scope: if index % 5 == 0 { "whole_cycle_observed_lower_bound".to_string() } else { "retrieval_lower_bound".to_string() },
+                    payload_origin: match index % 4 {
+                        0 => "context_pack_token_budget_v13".to_string(),
+                        1 => "context_pack_token_budget_v10".to_string(),
+                        2 => "proof_external_memory_runtime".to_string(),
+                        _ => "context_pack_token_budget_v12".to_string(),
+                    },
+                    cold_warm_state: match index % 4 {
+                        0 => "warm".to_string(),
+                        1 => "cold".to_string(),
+                        2 => "benchmark".to_string(),
+                        _ => "unexpected-state".to_string(),
+                    },
+                    latency_ms: if index % 17 == 0 { 0.5 } else { (index % 23) as f64 },
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            super::latency_slice_breakdown(&events),
+            legacy_latency_slice_breakdown_for_test(&events, |_| true),
+            "unfiltered latency slice differs at row_count={row_count}"
+        );
+        assert_eq!(
+            super::agent_cycle_surfaces::latency_slice_breakdown_where(&events, &|event| event
+                .traffic_class
+                == "live",),
+            legacy_latency_slice_breakdown_for_test(&events, |event| event.traffic_class == "live"),
+            "live-only latency slice differs at row_count={row_count}"
+        );
+    }
+}
+
+#[test]
+fn latency_slice_mixed_percentiles_preserve_source_order_for_signed_zero_ties() {
+    let events = vec![
+        token_event! {
+            event_id: "hot-negative-zero".to_string(),
+            correlation_id: "hot-negative-zero".to_string(),
+            created_at_epoch_ms: 1,
+            occurred_at_epoch_ms: 1,
+            ingested_at_epoch_ms: 1,
+            traffic_class: "proof".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            cold_warm_state: "warm".to_string(),
+            latency_ms: -0.0,
+        },
+        token_event! {
+            event_id: "cold-positive-zero".to_string(),
+            correlation_id: "cold-positive-zero".to_string(),
+            created_at_epoch_ms: 2,
+            occurred_at_epoch_ms: 2,
+            ingested_at_epoch_ms: 2,
+            traffic_class: "proof".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            cold_warm_state: "cold".to_string(),
+            latency_ms: 0.0,
+        },
+    ];
+    let expected = legacy_latency_slice_breakdown_for_test(&events, |_| true);
+    let actual = super::agent_cycle_surfaces::latency_slice_breakdown(&events);
+    assert_eq!(
+        serde_json::to_string(&actual).expect("serialize optimized latency slices"),
+        serde_json::to_string(&expected).expect("serialize legacy latency slices"),
+        "equal numeric values must retain stable source order, including signed-zero JSON representation"
+    );
 }
 
 #[test]
@@ -9246,6 +10153,65 @@ fn dashboard_same_meter_sync_signature_tracks_missing_whole_cycle_targets() {
 }
 
 #[test]
+fn borrowed_active_same_meter_scope_union_matches_legacy_cloned_union() {
+    let session_events = vec![
+        token_event! {
+            event_id: "session-a".to_string(),
+            context_pack_id: Some("cp-a".to_string()),
+            traffic_class: "live".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            assistant_generation_tokens: None,
+            tool_overhead_tokens: None,
+        },
+        token_event! {
+            event_id: "shared-id".to_string(),
+            context_pack_id: Some("cp-session-wins".to_string()),
+            traffic_class: "live".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            assistant_generation_tokens: None,
+            tool_overhead_tokens: None,
+        },
+    ];
+    let rolling_events = vec![
+        token_event! {
+            event_id: "shared-id".to_string(),
+            context_pack_id: Some("cp-rolling-duplicate".to_string()),
+            traffic_class: "live".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            assistant_generation_tokens: None,
+            tool_overhead_tokens: None,
+        },
+        token_event! {
+            event_id: "rolling-b".to_string(),
+            context_pack_id: Some("cp-b".to_string()),
+            traffic_class: "live".to_string(),
+            measurement_scope: "retrieval_lower_bound".to_string(),
+            assistant_generation_tokens: Some(5),
+            tool_overhead_tokens: Some(3),
+        },
+    ];
+    let borrowed = super::active_same_meter_scope_event_refs(&session_events, &rolling_events);
+    let cloned = super::active_same_meter_scope_events(&session_events, &rolling_events);
+    assert_eq!(
+        borrowed
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        cloned
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        "borrowed union must preserve insertion order and event_id first-wins behavior"
+    );
+    let borrowed_signature = super::dashboard_same_meter_sync_signature_from_event_refs(
+        borrowed.iter().copied(),
+        "rollout-test",
+    );
+    let cloned_signature = dashboard_same_meter_sync_signature(&cloned, "rollout-test");
+    assert_eq!(borrowed_signature, cloned_signature);
+}
+
+#[test]
 fn shared_dashboard_same_meter_sync_signature_roundtrips() {
     let temp_root = std::env::temp_dir().join(format!(
         "amai-dashboard-same-meter-sync-cache-{}",
@@ -9358,36 +10324,42 @@ fn dashboard_report_signature_ignores_wall_clock_when_inputs_match() {
     }];
     let scope = AssistantGenerationScopeObservation::default();
     let left = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
     let right = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
 
     assert_eq!(left, right);
@@ -9449,36 +10421,42 @@ fn dashboard_report_signature_changes_when_assistant_scope_changes() {
         ..AssistantGenerationScopeObservation::default()
     };
     let left = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &base_scope,
-        Some(&base_scope),
-        &base_scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &base_scope,
+            rolling_window_assistant_scope: Some(&base_scope),
+            lifetime_assistant_scope: &base_scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
     let right = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &changed_scope,
-        Some(&base_scope),
-        &base_scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &changed_scope,
+            rolling_window_assistant_scope: Some(&base_scope),
+            lifetime_assistant_scope: &base_scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
 
     assert_ne!(left, right);
@@ -9565,36 +10543,42 @@ fn dashboard_report_signature_changes_when_exact_client_limits_change() {
         },
     };
     let left = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        Some(&baseline_limits),
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: Some(&baseline_limits),
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
     let right = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        Some(&changed_limits),
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: Some(&changed_limits),
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
 
     assert_ne!(left, right);
@@ -9651,36 +10635,42 @@ fn dashboard_report_signature_changes_when_live_response_latency_changes() {
     }];
     let scope = AssistantGenerationScopeObservation::default();
     let left = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({"rolling_window": {"latency_slices": []}}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({"rolling_window": {"latency_slices": []}}),
+            client_budget_target_percent: 90,
+        },
     ));
     let right = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({"rolling_window": {"latency_slices": [{"state": "cold", "sample_count": 1, "p50_latency_ms": 5.0}]}}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({"rolling_window": {"latency_slices": [{"state": "cold", "sample_count": 1, "p50_latency_ms": 5.0}]}}),
+            client_budget_target_percent: 90,
+        },
     ));
 
     assert_ne!(left, right);
@@ -9835,16 +10825,16 @@ fn live_response_latency_rolling_window_is_project_scoped_not_thread_scoped() {
         },
     ];
 
-    let surface = super::build_live_response_latency_surface(
+    let surface = super::build_live_response_latency_surface(LiveResponseLatencySurfaceInput {
         repo_root,
-        Some("amai"),
-        Some("continuity"),
-        &events,
-        Some(24),
-        5,
-        60,
-        60_000,
-    )
+        project_code: Some("amai"),
+        namespace_code: Some("continuity"),
+        rolling_window_events: &events,
+        rolling_window_hours: Some(24),
+        session_gap_minutes: 5,
+        current_series_minutes: 60,
+        now_epoch_ms: 60_000,
+    })
     .expect("surface");
 
     assert_eq!(surface["rolling_window"]["sample_count"], json!(2));
@@ -9860,16 +10850,25 @@ fn dashboard_token_events_signature_changes_with_snapshot_summary() {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("payload-fingerprint-before-upsert".to_string()),
     }];
     let changed_count = vec![ObservabilitySnapshotKindSummary {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 11,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("payload-fingerprint-after-count-change".to_string()),
     }];
     let changed_latest = vec![ObservabilitySnapshotKindSummary {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(101),
+        content_fingerprint: Some("payload-fingerprint-after-timestamp-change".to_string()),
+    }];
+    let changed_payload_same_summary = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 10,
+        latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("payload-fingerprint-after-upsert".to_string()),
     }];
 
     let base_sig = dashboard_token_events_signature_from_summary(&["token_budget_event"], &base);
@@ -9880,6 +10879,13 @@ fn dashboard_token_events_signature_changes_with_snapshot_summary() {
     assert_ne!(
         base_sig,
         dashboard_token_events_signature_from_summary(&["token_budget_event"], &changed_latest)
+    );
+    assert_ne!(
+        base_sig,
+        dashboard_token_events_signature_from_summary(
+            &["token_budget_event"],
+            &changed_payload_same_summary
+        )
     );
     assert_ne!(
         dashboard_token_events_signature_from_summary(&["token_budget_event"], &base),
@@ -9893,6 +10899,7 @@ fn dashboard_token_events_signature_changes_with_snapshot_kinds() {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: None,
     }];
 
     assert_ne!(
@@ -9910,6 +10917,7 @@ fn dashboard_token_events_signature_changes_with_invalidation_epoch() {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: None,
     }];
 
     let left = super::dashboard_token_events_signature(&["token_budget_event"], &summary, 0);
@@ -9931,21 +10939,89 @@ fn dashboard_event_snapshot_kinds_drop_verify_rows_for_default_live_path() {
 }
 
 #[test]
-fn dashboard_token_events_delta_limit_detects_small_append_only_tail() {
+fn dashboard_token_events_delta_limit_forces_full_read_on_small_append() {
     let previous = vec![ObservabilitySnapshotKindSummary {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: None,
     }];
     let current = vec![ObservabilitySnapshotKindSummary {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 12,
         latest_created_at_epoch_ms: Some(120),
+        content_fingerprint: None,
     }];
 
     assert_eq!(
         dashboard_token_events_delta_limit(&previous, &current, 32),
-        Some(2)
+        None,
+        "new rows change the content fingerprint, so COUNT + MAX(created_at) must not authorize a bounded tail"
+    );
+}
+
+#[test]
+fn dashboard_token_events_delta_limit_forces_full_read_on_large_append() {
+    let previous = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 10,
+        latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: None,
+    }];
+    let current = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 1_010,
+        latest_created_at_epoch_ms: Some(120),
+        content_fingerprint: None,
+    }];
+
+    // The count delta is not a commit-ordered cursor; a new fingerprint forces a full read.
+    assert_eq!(
+        dashboard_token_events_delta_limit(&previous, &current, 32),
+        None
+    );
+}
+
+#[test]
+fn dashboard_token_events_delta_limit_forces_full_read_on_payload_only_upsert() {
+    let previous = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 10,
+        latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("payload-v1".to_string()),
+    }];
+    let current = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 10,
+        latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("payload-v2".to_string()),
+    }];
+
+    assert_eq!(
+        dashboard_token_events_delta_limit(&previous, &current, 32),
+        None
+    );
+}
+
+#[test]
+fn dashboard_token_events_delta_limit_rejects_count_change_with_same_fingerprint() {
+    let previous = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 10,
+        latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("same-full-content-fingerprint".to_string()),
+    }];
+    let inconsistent = vec![ObservabilitySnapshotKindSummary {
+        snapshot_kind: "token_budget_event".to_string(),
+        snapshots_count: 11,
+        latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: Some("same-full-content-fingerprint".to_string()),
+    }];
+
+    assert_eq!(
+        dashboard_token_events_delta_limit(&previous, &inconsistent, 32),
+        None,
+        "an inconsistent COUNT / full-content fingerprint must fail closed rather than assume tail-only append"
     );
 }
 
@@ -9955,16 +11031,19 @@ fn dashboard_token_events_delta_limit_rejects_non_append_changes() {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: None,
     }];
     let decreased = vec![ObservabilitySnapshotKindSummary {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 9,
         latest_created_at_epoch_ms: Some(100),
+        content_fingerprint: None,
     }];
     let regressed_latest = vec![ObservabilitySnapshotKindSummary {
         snapshot_kind: "token_budget_event".to_string(),
         snapshots_count: 10,
         latest_created_at_epoch_ms: Some(99),
+        content_fingerprint: None,
     }];
 
     assert_eq!(
@@ -9975,6 +11054,543 @@ fn dashboard_token_events_delta_limit_rejects_non_append_changes() {
         dashboard_token_events_delta_limit(&previous, &regressed_latest, 32),
         None
     );
+}
+
+#[test]
+fn personal_kpi_window_combines_scope_and_time_filters_without_intermediate_history() {
+    let selector = super::active_agent_support::PersonalKpiSelector {
+        project_code: "amai".to_string(),
+        namespace_code: "continuity".to_string(),
+        agent_scope: "amai::continuity::default".to_string(),
+        thread_id: Some("thread-keep".to_string()),
+    };
+    let events = vec![
+        token_event! {
+            event_id: "keep-too-old".to_string(),
+            created_at_epoch_ms: 90,
+            project: "amai".to_string(),
+            namespace: "continuity".to_string(),
+            agent_scope: "amai::continuity::default".to_string(),
+            thread_id: Some("thread-keep".to_string()),
+        },
+        token_event! {
+            event_id: "keep-current".to_string(),
+            created_at_epoch_ms: 100,
+            project: "amai".to_string(),
+            namespace: "continuity".to_string(),
+            agent_scope: "amai::continuity::default".to_string(),
+            thread_id: Some("thread-keep".to_string()),
+        },
+        token_event! {
+            event_id: "wrong-thread".to_string(),
+            created_at_epoch_ms: 110,
+            project: "amai".to_string(),
+            namespace: "continuity".to_string(),
+            agent_scope: "amai::continuity::default".to_string(),
+            thread_id: Some("thread-other".to_string()),
+        },
+        token_event! {
+            event_id: "wrong-project".to_string(),
+            created_at_epoch_ms: 120,
+            project: "other".to_string(),
+            namespace: "continuity".to_string(),
+            agent_scope: "amai::continuity::default".to_string(),
+            thread_id: Some("thread-keep".to_string()),
+        },
+        token_event! {
+            event_id: "keep-future".to_string(),
+            created_at_epoch_ms: 130,
+            project: "amai".to_string(),
+            namespace: "continuity".to_string(),
+            agent_scope: "amai::continuity::default".to_string(),
+            thread_id: Some("thread-keep".to_string()),
+        },
+    ];
+
+    // Preserve the pre-optimization two-stage selector as a differential oracle.
+    let scoped =
+        super::personal_kpi_window::filter_events_for_personal_kpi_selector(&events, &selector);
+    let expected = super::personal_kpi_window::rolling_window_events_for_duration(&scoped, 100, 0);
+    let actual = super::personal_kpi_window::personal_kpi_window_events_for_hours(
+        &events,
+        Some(&selector),
+        100,
+        0,
+    );
+    let ids = |items: &[TokenBudgetEvent]| {
+        items
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&actual), ids(&expected));
+    assert_eq!(
+        ids(&actual),
+        vec!["keep-current".to_string(), "keep-future".to_string()]
+    );
+
+    let actual_indices = super::personal_kpi_window::personal_kpi_window_event_indices_for_hours(
+        &events,
+        Some(&selector),
+        100,
+        0,
+    );
+    let indexed_ids = actual_indices
+        .iter()
+        .map(|index| events[*index].event_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(indexed_ids, ids(&actual));
+    assert_eq!(
+        super::dashboard_report_events_signature_from_indices(&events, &actual_indices),
+        super::dashboard_report_events_signature(&actual),
+        "index-backed report signatures must match the previous owned-window signature"
+    );
+}
+
+#[test]
+fn incremental_merge_matches_full_history_rust_report_slices() {
+    let base_rows = std::env::var("AMAI_TOKEN_CACHE_ORACLE_BASE_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (128..=50_000).contains(rows))
+        .unwrap_or(2_048);
+    let appended_rows = std::env::var("AMAI_TOKEN_CACHE_ORACLE_APPENDED_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (1..=1_000).contains(rows))
+        .unwrap_or(64);
+    let total_rows = base_rows.saturating_add(appended_rows);
+    const SESSION_GAP_MS: i64 = 90 * 60_000;
+    let now_epoch_ms = 2_000_000_000_000_i64;
+    let first_event_epoch_ms = now_epoch_ms - total_rows as i64 * 60_000;
+
+    let make_event = |index: usize| {
+        let created_at_epoch_ms = first_event_epoch_ms + index as i64 * 60_000;
+        let is_live = index % 4 != 1;
+        token_event! {
+            snapshot_id: Some(Uuid::from_u128(index as u128 + 1)),
+            created_at_epoch_ms: created_at_epoch_ms,
+            occurred_at_epoch_ms: created_at_epoch_ms,
+            ingested_at_epoch_ms: created_at_epoch_ms + 10,
+            event_id: format!("event-{index:08}"),
+            correlation_id: format!("correlation-{index:08}"),
+            context_pack_id: if is_live { Some(format!("context-{index:08}")) } else { None },
+            session_id: if index >= base_rows.saturating_sub(48) {
+                "session-current".to_string()
+            } else {
+                format!("session-{}", index / 100)
+            },
+            traffic_class: if is_live { "live".to_string() } else { "proof".to_string() },
+            source_kind: if is_live { "live_context_pack".to_string() } else { "proof_external_memory_runtime".to_string() },
+            saved_tokens: (index % 251) as u64,
+            naive_tokens: 4_000,
+            context_tokens: 1_500,
+            client_prompt_tokens: Some(20),
+            query: format!("synthetic query {index}"),
+            query_hash: if index == base_rows - 1 || index == base_rows {
+                "followup-boundary-hash".to_string()
+            } else {
+                format!("hash-{index}")
+            },
+            query_type: "code_lookup".to_string(),
+            target_kind: "file".to_string(),
+            needed_followup: index == base_rows - 1,
+            payload_origin: if is_live { "context_pack_token_budget".to_string() } else { "proof_external_memory_runtime".to_string() },
+        }
+    };
+
+    let cached_events = (0..base_rows).map(make_event).collect::<Vec<_>>();
+    let appended_events = (base_rows..total_rows).map(make_event).collect::<Vec<_>>();
+    let mut full_history = (0..total_rows).map(make_event).collect::<Vec<_>>();
+    let mut incremental_history =
+        super::merge_dashboard_token_events(&cached_events, appended_events);
+
+    assert_eq!(incremental_history.len(), total_rows);
+    full_history.sort_by_key(|event| event.created_at_epoch_ms);
+    incremental_history.sort_by_key(|event| event.created_at_epoch_ms);
+    let event_identity = |events: &[TokenBudgetEvent]| {
+        events
+            .iter()
+            .map(|event| {
+                (
+                    event.event_id.clone(),
+                    event.snapshot_id,
+                    event.created_at_epoch_ms,
+                    event.saved_tokens,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        event_identity(&incremental_history),
+        event_identity(&full_history)
+    );
+
+    let measurement = measurement_fixture();
+    let contract = contract_fixture();
+    for include_verify_events in [false, true] {
+        let mut incremental_visible =
+            super::filter_dashboard_token_events(&incremental_history, include_verify_events);
+        let mut full_visible =
+            super::filter_dashboard_token_events(&full_history, include_verify_events);
+        incremental_visible.sort_by_key(|event| event.created_at_epoch_ms);
+        full_visible.sort_by_key(|event| event.created_at_epoch_ms);
+        let incremental_reconciled =
+            reconcile_followup_recovery_owned(incremental_visible, SESSION_GAP_MS);
+        let full_reconciled = reconcile_followup_recovery(&full_visible, SESSION_GAP_MS);
+        let followup_id = format!("event-{base_rows:08}");
+        let prior_id = format!("event-{:08}", base_rows - 1);
+        for reconciled in [&incremental_reconciled, &full_reconciled] {
+            let current = reconciled
+                .iter()
+                .find(|event| event.event_id == followup_id)
+                .expect("boundary follow-up event must survive admission");
+            let prior = reconciled
+                .iter()
+                .find(|event| event.event_id == prior_id)
+                .expect("boundary needed-follow-up event must survive admission");
+            assert_eq!(
+                current.followup_of_event_id.as_deref(),
+                Some(prior_id.as_str())
+            );
+            assert_eq!(
+                prior.resolved_by_event_id.as_deref(),
+                Some(followup_id.as_str())
+            );
+            assert_eq!(
+                current.recovery_tokens,
+                prior.context_tokens + prior.recovery_tokens
+            );
+        }
+
+        let incremental_current = current_session_events(&incremental_reconciled, SESSION_GAP_MS);
+        let full_current = current_session_events(&full_reconciled, SESSION_GAP_MS);
+        let incremental_rolling_start =
+            super::personal_kpi_window::rolling_window_start_index_for_sorted_events(
+                &incremental_reconciled,
+                now_epoch_ms,
+                24,
+            );
+        let full_rolling_start =
+            super::personal_kpi_window::rolling_window_start_index_for_sorted_events(
+                &full_reconciled,
+                now_epoch_ms,
+                24,
+            );
+        let incremental_rolling_slice = &incremental_reconciled[incremental_rolling_start..];
+        let full_rolling_slice = &full_reconciled[full_rolling_start..];
+        // The production report borrows this suffix rather than cloning its TokenBudgetEvents.
+        // Compare the borrowed slice against the existing clone-producing selector as the oracle.
+        let incremental_rolling = super::personal_kpi_window::rolling_window_events_for_duration(
+            &incremental_reconciled,
+            now_epoch_ms,
+            24,
+        );
+        let full_rolling = super::personal_kpi_window::rolling_window_events_for_duration(
+            &full_reconciled,
+            now_epoch_ms,
+            24,
+        );
+        assert_eq!(
+            event_identity(incremental_rolling_slice),
+            event_identity(&incremental_rolling),
+            "borrowed rolling suffix differs from selector for include_verify_events={include_verify_events}"
+        );
+        assert_eq!(
+            event_identity(full_rolling_slice),
+            event_identity(&full_rolling),
+            "full-history borrowed rolling suffix differs from selector for include_verify_events={include_verify_events}"
+        );
+        assert_eq!(
+            summarize_events(
+                incremental_rolling_slice,
+                now_epoch_ms,
+                &measurement,
+                &contract
+            ),
+            summarize_events(&incremental_rolling, now_epoch_ms, &measurement, &contract),
+            "borrowed rolling summary differs from selector for include_verify_events={include_verify_events}"
+        );
+
+        assert_eq!(
+            event_identity(&incremental_current),
+            event_identity(&full_current),
+            "current-session event slice differs with include_verify_events={include_verify_events}"
+        );
+        assert_eq!(
+            event_identity(&incremental_rolling),
+            event_identity(&full_rolling),
+            "rolling-window event slice differs with include_verify_events={include_verify_events}"
+        );
+        assert_eq!(
+            summarize_events(&incremental_current, now_epoch_ms, &measurement, &contract),
+            summarize_events(&full_current, now_epoch_ms, &measurement, &contract),
+            "current-session metrics differ with include_verify_events={include_verify_events}"
+        );
+        assert_eq!(
+            summarize_events(&incremental_rolling, now_epoch_ms, &measurement, &contract),
+            summarize_events(&full_rolling, now_epoch_ms, &measurement, &contract),
+            "rolling-window metrics differ with include_verify_events={include_verify_events}"
+        );
+        assert_eq!(
+            summarize_events(
+                &incremental_reconciled,
+                now_epoch_ms,
+                &measurement,
+                &contract
+            ),
+            summarize_events(&full_reconciled, now_epoch_ms, &measurement, &contract),
+            "lifetime metrics differ with include_verify_events={include_verify_events}"
+        );
+    }
+}
+
+#[test]
+fn borrowed_shadow_keys_preserve_legacy_colon_joined_identity_behavior() {
+    let older_live = token_event! {
+        snapshot_id: Some(Uuid::from_u128(1)),
+        created_at_epoch_ms: 10,
+        ingested_at_epoch_ms: 10,
+        event_id: "shared-live-id".to_string(),
+        project: "amai:extra".to_string(),
+        namespace: "continuity".to_string(),
+        agent_scope: "agent".to_string(),
+        measurement_scope: "scope".to_string(),
+        source_kind: "live_context_pack".to_string(),
+        traffic_class: "live".to_string(),
+        context_pack_id: None,
+    };
+    let newer_live = token_event! {
+        snapshot_id: Some(Uuid::from_u128(2)),
+        created_at_epoch_ms: 20,
+        ingested_at_epoch_ms: 20,
+        event_id: "shared-live-id".to_string(),
+        project: "amai".to_string(),
+        namespace: "extra:continuity".to_string(),
+        agent_scope: "agent".to_string(),
+        measurement_scope: "scope".to_string(),
+        source_kind: "live_context_pack".to_string(),
+        traffic_class: "live".to_string(),
+        context_pack_id: None,
+    };
+    let filtered_live = suppress_shadowed_live_events(&[older_live, newer_live]);
+    assert_eq!(filtered_live.len(), 1);
+    assert_eq!(filtered_live[0].project, "amai");
+
+    let shadowed_live = token_event! {
+        snapshot_id: Some(Uuid::from_u128(3)),
+        created_at_epoch_ms: 10,
+        ingested_at_epoch_ms: 10,
+        event_id: "live-correlation-id".to_string(),
+        correlation_id: "shared-correlation".to_string(),
+        project: "project:prefix".to_string(),
+        namespace: "tail".to_string(),
+        agent_scope: "agent".to_string(),
+        measurement_scope: "scope".to_string(),
+        source_kind: "live_context_pack".to_string(),
+        traffic_class: "live".to_string(),
+        context_pack_id: Some("unique-context".to_string()),
+    };
+    let proof_shadow = token_event! {
+        snapshot_id: Some(Uuid::from_u128(4)),
+        created_at_epoch_ms: 20,
+        ingested_at_epoch_ms: 20,
+        event_id: "proof-correlation-id".to_string(),
+        correlation_id: "shared-correlation".to_string(),
+        project: "project".to_string(),
+        namespace: "prefix:tail".to_string(),
+        agent_scope: "agent".to_string(),
+        measurement_scope: "scope".to_string(),
+        source_kind: "proof_external_memory_runtime".to_string(),
+        traffic_class: "proof".to_string(),
+        context_pack_id: None,
+    };
+    let filtered_shadow = suppress_shadowed_live_events(&[shadowed_live, proof_shadow]);
+    assert_eq!(filtered_shadow.len(), 1);
+    assert_eq!(filtered_shadow[0].traffic_class, "proof");
+}
+
+#[test]
+fn compact_event_shadow_id_preserves_legacy_lexical_order() {
+    let base = |snapshot_id: Option<Uuid>, event_id: &str| {
+        token_event! {
+            snapshot_id: snapshot_id,
+            created_at_epoch_ms: 10,
+            occurred_at_epoch_ms: 10,
+            ingested_at_epoch_ms: 20,
+            event_id: event_id.to_string(),
+            saved_tokens: 1,
+            naive_tokens: 4,
+            context_tokens: 2,
+        }
+    };
+    let values = [
+        base(Some(Uuid::from_u128(1)), "snap-low"),
+        base(Some(Uuid::from_u128(2)), "snap-high"),
+        base(None, "00000000-0000-0000-0000-000000000001"),
+        base(None, "zzzz-fallback"),
+    ];
+    let legacy_version = |event: &TokenBudgetEvent| {
+        (
+            event.created_at_epoch_ms,
+            event.ingested_at_epoch_ms,
+            event
+                .snapshot_id
+                .map(|snapshot_id| snapshot_id.to_string())
+                .unwrap_or_else(|| event.event_id.clone()),
+        )
+    };
+    for left in &values {
+        for right in &values {
+            assert_eq!(
+                event_shadow_version_key(left).cmp(&event_shadow_version_key(right)),
+                legacy_version(left).cmp(&legacy_version(right)),
+                "compact shadow IDs must preserve old canonical-string ordering"
+            );
+        }
+    }
+}
+
+#[test]
+fn cached_arc_filter_matches_owned_filter_without_cloning_raw_history() {
+    let make_event = |index: usize| {
+        let is_live = index % 4 != 1;
+        token_event! {
+            snapshot_id: Some(Uuid::from_u128(index as u128 + 1)),
+            created_at_epoch_ms: index as i64 * 60_000,
+            occurred_at_epoch_ms: index as i64 * 60_000,
+            ingested_at_epoch_ms: index as i64 * 60_000 + 10,
+            event_id: format!("cached-arc-event-{index:04}"),
+            correlation_id: format!("cached-arc-correlation-{index:04}"),
+            context_pack_id: if is_live { Some(format!("cached-arc-context-{index:04}")) } else { None },
+            traffic_class: if is_live { "live".to_string() } else { "proof".to_string() },
+            source_kind: if is_live { "live_context_pack".to_string() } else { "proof_external_memory_runtime".to_string() },
+            saved_tokens: index as u64,
+            naive_tokens: 4_000,
+            context_tokens: 1_500,
+            query: format!("cached arc query {index}"),
+            query_hash: format!("cached-arc-hash-{index}"),
+            query_type: "code_lookup".to_string(),
+            target_kind: "file".to_string(),
+            payload_origin: if is_live { "context_pack_token_budget".to_string() } else { "proof_external_memory_runtime".to_string() },
+        }
+    };
+    let raw_events = (0..256).map(make_event).collect::<Vec<_>>();
+    let expected = filter_dashboard_token_events_owned(raw_events.clone(), false);
+    let unique =
+        filter_cached_dashboard_token_events(std::sync::Arc::new(raw_events.clone()), false);
+    assert_eq!(
+        unique
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        "unique Arc must take the in-place ownership path"
+    );
+
+    let shared = std::sync::Arc::new(raw_events);
+    let retained = std::sync::Arc::clone(&shared);
+    let borrowed = filter_cached_dashboard_token_events(shared, false);
+    assert_eq!(
+        borrowed
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        "shared Arc fallback must preserve borrowed filter semantics"
+    );
+    assert_eq!(retained.len(), 256, "read-only cache Arc remains intact");
+}
+
+#[test]
+fn owned_dashboard_token_event_pipeline_keeps_single_history_vector() {
+    let rows = std::env::var("AMAI_TOKEN_CACHE_PIPELINE_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (128..=50_000).contains(rows))
+        .unwrap_or(2_048);
+    const SESSION_GAP_MS: i64 = 90 * 60_000;
+    let single_session = std::env::var("AMAI_TOKEN_CACHE_PIPELINE_SINGLE_SESSION")
+        .is_ok_and(|value| value.trim() == "1");
+    let now_epoch_ms = 2_000_000_000_000_i64;
+    let first_event_epoch_ms = now_epoch_ms - rows as i64 * 60_000;
+    let raw_events = (0..rows)
+        .map(|index| {
+            let created_at_epoch_ms = first_event_epoch_ms + index as i64 * 60_000;
+            let is_live = index % 4 != 1;
+            token_event! {
+                snapshot_id: Some(Uuid::from_u128(index as u128 + 1)),
+                created_at_epoch_ms: created_at_epoch_ms,
+                occurred_at_epoch_ms: created_at_epoch_ms,
+                ingested_at_epoch_ms: created_at_epoch_ms + 10,
+                event_id: format!("pipeline-event-{index:08}"),
+                correlation_id: format!("pipeline-correlation-{index:08}"),
+                context_pack_id: if is_live { Some(format!("pipeline-context-{index:08}")) } else { None },
+                session_id: if single_session {
+                    "pipeline-one-session".to_string()
+                } else {
+                    format!("pipeline-session-{}", index / 100)
+                },
+                traffic_class: if is_live { "live".to_string() } else { "proof".to_string() },
+                source_kind: if is_live { "live_context_pack".to_string() } else { "proof_external_memory_runtime".to_string() },
+                saved_tokens: (index % 251) as u64,
+                naive_tokens: 4_000,
+                context_tokens: 1_500,
+                client_prompt_tokens: Some(20),
+                query: format!("synthetic pipeline query {index}"),
+                query_hash: format!("pipeline-hash-{index}"),
+                query_type: "code_lookup".to_string(),
+                target_kind: "file".to_string(),
+                needed_followup: false,
+                payload_origin: if is_live { "context_pack_token_budget".to_string() } else { "proof_external_memory_runtime".to_string() },
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // This mirrors the single-history production path: admission mutates the owned vector,
+    // follow-up reconciliation is in place, then current/rolling views are derived.
+    let mut events = filter_dashboard_token_events_owned(raw_events, true);
+    events.sort_by_key(|event| event.created_at_epoch_ms);
+    let events = std::sync::Arc::new(reconcile_followup_recovery_owned(events, SESSION_GAP_MS));
+    let current = current_session_events_shared(&events, SESSION_GAP_MS);
+    if single_session {
+        assert!(
+            std::sync::Arc::ptr_eq(&events, &current),
+            "a current session covering the full history should reuse the history Arc"
+        );
+    }
+    let rolling_start = super::personal_kpi_window::rolling_window_start_index_for_sorted_events(
+        &events,
+        now_epoch_ms,
+        24,
+    );
+    let rolling = &events[rolling_start..];
+    let measurement = measurement_fixture();
+    let contract = contract_fixture();
+    let lifetime_summary = summarize_events(&events, now_epoch_ms, &measurement, &contract);
+    let current_summary = summarize_events(&current, now_epoch_ms, &measurement, &contract);
+    let rolling_summary = summarize_events(&rolling, now_epoch_ms, &measurement, &contract);
+
+    assert!(!events.is_empty());
+    assert!(!current.is_empty());
+    assert!(!rolling.is_empty());
+    assert!(lifetime_summary.is_object());
+    assert!(current_summary.is_object());
+    assert!(rolling_summary.is_object());
+    std::hint::black_box((
+        events.len(),
+        current.len(),
+        rolling.len(),
+        lifetime_summary,
+        current_summary,
+        rolling_summary,
+    ));
 }
 
 #[test]
@@ -10056,6 +11672,218 @@ fn dashboard_assistant_scope_source_signature_ignores_unrelated_global_snapshot_
     );
 
     assert_eq!(left, right);
+}
+
+fn legacy_followup_recovery_scan_for_test(
+    events: &[TokenBudgetEvent],
+    session_gap_ms: i64,
+) -> Vec<TokenBudgetEvent> {
+    legacy_followup_recovery_scan_owned_for_test(events.to_vec(), session_gap_ms)
+}
+
+fn legacy_followup_recovery_scan_owned_for_test(
+    mut reconciled: Vec<TokenBudgetEvent>,
+    session_gap_ms: i64,
+) -> Vec<TokenBudgetEvent> {
+    // Literal pre-index algorithm, but take ownership so the RSS/time comparison isolates the
+    // candidate index rather than the already-removed source Vec clone.
+    for current_index in 1..reconciled.len() {
+        if reconciled[current_index].traffic_class != "live"
+            || reconciled[current_index].followup_of_event_id.is_some()
+        {
+            continue;
+        }
+        let current_ts = reconciled[current_index].created_at_epoch_ms;
+        let current_project = reconciled[current_index].project.clone();
+        let current_namespace = reconciled[current_index].namespace.clone();
+        let current_key = super::followup_event_key(&reconciled[current_index]);
+        for previous_index in (0..current_index).rev() {
+            if current_ts.saturating_sub(reconciled[previous_index].created_at_epoch_ms)
+                > session_gap_ms
+            {
+                break;
+            }
+            if reconciled[previous_index].traffic_class != "live"
+                || !reconciled[previous_index].needed_followup
+                || reconciled[previous_index].resolved_by_event_id.is_some()
+            {
+                continue;
+            }
+            if reconciled[previous_index].project != current_project
+                || reconciled[previous_index].namespace != current_namespace
+            {
+                continue;
+            }
+            if !super::followup_queries_related(
+                super::followup_event_key(&reconciled[previous_index]),
+                current_key,
+            ) {
+                continue;
+            }
+            let recovery_tokens = reconciled[current_index].recovery_tokens.saturating_add(
+                reconciled[previous_index]
+                    .context_tokens
+                    .saturating_add(reconciled[previous_index].recovery_tokens),
+            );
+            reconciled[current_index].recovery_tokens = recovery_tokens;
+            reconciled[current_index].followup_count =
+                reconciled[previous_index].followup_count.saturating_add(1);
+            reconciled[current_index].followup_of_event_id =
+                Some(reconciled[previous_index].event_id.clone());
+            reconciled[current_index].effective_saved_tokens = reconciled[current_index]
+                .naive_tokens as i64
+                - (reconciled[current_index].context_tokens as i64 + recovery_tokens as i64);
+            reconciled[current_index].effective_savings_percent = super::percent_from_signed(
+                reconciled[current_index].effective_saved_tokens,
+                reconciled[current_index].naive_tokens,
+            );
+            reconciled[previous_index].resolved_by_event_id =
+                Some(reconciled[current_index].event_id.clone());
+            break;
+        }
+    }
+    reconciled
+}
+
+fn followup_semantics_projection_for_test(
+    events: &[TokenBudgetEvent],
+) -> Vec<(String, Option<String>, Option<String>, u64, u64, i64, u64)> {
+    events
+        .iter()
+        .map(|event| {
+            (
+                event.event_id.clone(),
+                event.followup_of_event_id.clone(),
+                event.resolved_by_event_id.clone(),
+                event.recovery_tokens,
+                event.followup_count,
+                event.effective_saved_tokens,
+                event.effective_savings_percent.to_bits(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn followup_candidate_index_matches_legacy_full_scan_oracle() {
+    const SESSION_GAP_MS: i64 = 90 * 60_000;
+    for row_count in [0_usize, 1, 2, 7, 47, 100, 257, 1024, 2048] {
+        let mut events = (0..row_count)
+            .map(|index| {
+                let is_live = index % 13 != 6;
+                let cohort = index / 47;
+                token_event! {
+                    snapshot_id: Some(Uuid::from_u128(index as u128 + 100_000)),
+                    event_id: format!("followup-event-{index:08}"),
+                    correlation_id: format!("followup-correlation-{index:08}"),
+                    created_at_epoch_ms: (index / 2) as i64 * 60_000,
+                    occurred_at_epoch_ms: (index / 2) as i64 * 60_000,
+                    ingested_at_epoch_ms: (index / 2) as i64 * 60_000 + 5,
+                    project: format!("project-{}", index / 250),
+                    namespace: if index % 19 == 0 { "other".to_string() } else { "continuity".to_string() },
+                    traffic_class: if is_live { "live".to_string() } else { "proof".to_string() },
+                    source_kind: if is_live { "live_context_pack".to_string() } else { "proof_external_memory_runtime".to_string() },
+                    needed_followup: is_live && index % 47 == 0,
+                    resolved_by_event_id: if index % 141 == 0 && index > 0 {
+                        Some("pre-resolved-fixture".to_string())
+                    } else {
+                        None
+                    },
+                    followup_of_event_id: None,
+                    query: if index % 47 <= 1 {
+                        format!("find dashboard token bug {cohort}")
+                    } else {
+                        format!("unrelated query {index}")
+                    },
+                    query_hash: if index % 47 <= 1 {
+                        format!("followup-cohort-{cohort}")
+                    } else {
+                        format!("query-hash-{index}")
+                    },
+                    query_type: "code_lookup".to_string(),
+                    target_kind: "file".to_string(),
+                    naive_tokens: 4000,
+                    context_tokens: (600 + index % 80) as u64,
+                    recovery_tokens: (index % 9) as u64,
+                    saved_tokens: (1000 + index % 220) as u64,
+                    effective_saved_tokens: (900 + index % 220) as i64,
+                    effective_savings_percent: 10.0 + (index % 20) as f64,
+                }
+            })
+            .collect::<Vec<_>>();
+        events.sort_by_key(|event| event.created_at_epoch_ms);
+        let expected = legacy_followup_recovery_scan_for_test(&events, SESSION_GAP_MS);
+        let actual = super::reconcile_followup_recovery_owned(events, SESSION_GAP_MS);
+        assert_eq!(
+            followup_semantics_projection_for_test(&actual),
+            followup_semantics_projection_for_test(&expected),
+            "candidate index diverged from the legacy full scan at row_count={row_count}"
+        );
+        if row_count >= 257 {
+            assert!(
+                actual
+                    .iter()
+                    .any(|event| event.followup_of_event_id.is_some()),
+                "fixture should exercise successful recovery attribution"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual CPU/RSS stress comparing legacy backward scan to the candidate index"]
+fn followup_candidate_index_stress_manual() {
+    let rows = std::env::var("AMAI_FOLLOWUP_STRESS_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (128..=250_000).contains(rows))
+        .unwrap_or(100_000);
+    let mode = std::env::var("AMAI_FOLLOWUP_STRESS_MODE").unwrap_or_else(|_| "indexed".to_string());
+    assert!(mode == "legacy_scan" || mode == "indexed");
+    const SESSION_GAP_MS: i64 = 90 * 60_000;
+
+    let mut events = (0..rows)
+        .map(|index| {
+            let is_live = index % 13 != 6;
+            token_event! {
+                event_id: format!("followup-stress-{index:08}"),
+                correlation_id: format!("followup-stress-correlation-{index:08}"),
+                created_at_epoch_ms: index as i64 * 60_000,
+                occurred_at_epoch_ms: index as i64 * 60_000,
+                ingested_at_epoch_ms: index as i64 * 60_000 + 1,
+                project: format!("project-{}", index / 10_000),
+                namespace: "continuity".to_string(),
+                traffic_class: if is_live { "live".to_string() } else { "proof".to_string() },
+                source_kind: if is_live { "live_context_pack".to_string() } else { "proof_external_memory_runtime".to_string() },
+                needed_followup: is_live && index % 47 == 0,
+                query: if index % 47 <= 1 { "find dashboard token bug".to_string() } else { format!("unrelated {index}") },
+                query_hash: if index % 47 <= 1 { format!("followup-{}", index / 47) } else { format!("hash-{index}") },
+                query_type: "code_lookup".to_string(),
+                target_kind: "file".to_string(),
+                naive_tokens: 4000,
+                context_tokens: 700,
+                recovery_tokens: 0,
+                saved_tokens: 1000,
+                effective_saved_tokens: 900,
+                effective_savings_percent: 22.5,
+            }
+        })
+        .collect::<Vec<_>>();
+    events.sort_by_key(|event| event.created_at_epoch_ms);
+    let started = std::time::Instant::now();
+    let result = if mode == "legacy_scan" {
+        legacy_followup_recovery_scan_owned_for_test(events, SESSION_GAP_MS)
+    } else {
+        super::reconcile_followup_recovery_owned(events, SESSION_GAP_MS)
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    let projection = followup_semantics_projection_for_test(&result);
+    let hash =
+        hex_sha256(&serde_json::to_vec(&projection).expect("serialize follow-up projection"));
+    println!(
+        "[amai-followup-index-stress] mode={mode} input_rows={rows} output_rows={} hash={hash} elapsed_ms={elapsed_ms}",
+        result.len()
+    );
 }
 
 #[test]
@@ -10579,36 +12407,42 @@ fn dashboard_report_signature_changes_when_client_live_meter_binding_hint_change
         observation_source: "codex_rollout_client_meter_v2".to_string(),
     };
     let left = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        Some(&meter),
-        Some("thread-live"),
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: Some(&meter),
+            client_live_meter_binding_hint: Some("thread-live"),
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
     let right = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        Some(&meter),
-        None,
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: Some(&meter),
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
     assert_ne!(left, right);
 }
@@ -10664,36 +12498,42 @@ fn dashboard_report_signature_changes_when_client_budget_target_changes() {
     }];
     let scope = AssistantGenerationScopeObservation::default();
     let left = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        },
     ));
     let right = dashboard_report_signature(&dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        50,
+        DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 50,
+        },
     ));
     assert_ne!(left, right);
 }
@@ -10748,22 +12588,24 @@ fn dashboard_report_signature_components_pin_public_headline_contract_versions()
         deduped_token_count: 10,
     }];
     let scope = AssistantGenerationScopeObservation::default();
-    let components = dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
-    );
+    let components =
+        dashboard_report_signature_components(DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        });
 
     assert_eq!(
         components.public_savings_projection_contract_version,
@@ -10829,22 +12671,24 @@ fn dashboard_report_signature_changes_when_operator_context_contract_version_cha
         deduped_token_count: 10,
     }];
     let scope = AssistantGenerationScopeObservation::default();
-    let mut components = dashboard_report_signature_components(
-        &events,
-        &events,
-        &events,
-        None,
-        &events,
-        &public_savings_window_fixture(),
-        &scope,
-        Some(&scope),
-        &scope,
-        None,
-        None,
-        None,
-        &json!({}),
-        90,
-    );
+    let mut components =
+        dashboard_report_signature_components(DashboardReportSignatureComponentsInput {
+            current_session_events: &events,
+            rolling_window_events: &events,
+            lifetime_events: &events,
+            personal_agent_scope: None,
+            public_savings_window_events: &events,
+            public_savings_window_event_indices: None,
+            public_savings_window: &public_savings_window_fixture(),
+            current_session_assistant_scope: &scope,
+            rolling_window_assistant_scope: Some(&scope),
+            lifetime_assistant_scope: &scope,
+            client_live_meter_observation: None,
+            client_live_meter_binding_hint: None,
+            exact_client_limits_observation: None,
+            live_response_latency: &json!({}),
+            client_budget_target_percent: 90,
+        });
     let left = dashboard_report_signature(&components);
     components.operator_client_budget_context_contract_version =
         "operator-client-budget-context-v999".to_string();
@@ -11274,13 +13118,14 @@ fn shared_dashboard_current_session_events_cache_roundtrips() {
         repo_root: temp_root.clone(),
         signature: "sig-a".to_string(),
         session_gap_ms: 60_000,
-        events: vec![token_event! {
+        events: Some(std::sync::Arc::new(vec![token_event! {
             event_id: "event-a".to_string(),
             session_id: "session-a".to_string(),
             created_at_epoch_ms: 100,
             occurred_at_epoch_ms: 100,
             ingested_at_epoch_ms: 100,
-        }],
+        }])),
+        events_weak: None,
     };
     super::write_shared_dashboard_current_session_events(&entry)
         .expect("write current-session cache");
@@ -11301,13 +13146,14 @@ fn shared_dashboard_current_session_events_cache_rejects_gap_mismatch() {
         repo_root: temp_root.clone(),
         signature: "sig-a".to_string(),
         session_gap_ms: 60_000,
-        events: vec![token_event! {
+        events: Some(std::sync::Arc::new(vec![token_event! {
             event_id: "event-a".to_string(),
             session_id: "session-a".to_string(),
             created_at_epoch_ms: 100,
             occurred_at_epoch_ms: 100,
             ingested_at_epoch_ms: 100,
-        }],
+        }])),
+        events_weak: None,
     };
     super::write_shared_dashboard_current_session_events(&entry)
         .expect("write current-session cache");

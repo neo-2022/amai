@@ -2,7 +2,7 @@ use crate::cli::{ContextPackArgs, IndexProjectArgs};
 use crate::config::AppConfig;
 use crate::external_benchmark_conversion::{VectorDbBenchBundle, ensure_vectordbbench_bundle};
 use crate::{indexer, postgres, retrieval, retrieval_science};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::{Array, LargeListArray, ListArray};
 use hdf5::File as Hdf5File;
 use parquet::file::reader::FileReader;
@@ -1793,6 +1793,32 @@ pub async fn run_external_memory_local_retrieval_judge(
     Ok(())
 }
 
+/// Refuses to materialize an external benchmark corpus in the production Amai database.
+pub fn ensure_external_memory_benchmark_target_isolated(
+    postgres_dsn: &str,
+    project_code: &str,
+) -> Result<()> {
+    let dsn_without_query = postgres_dsn.split('?').next().unwrap_or(postgres_dsn);
+    let database_name = dsn_without_query
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow!("cannot determine database name for external-memory benchmark"))?;
+
+    if database_name.eq_ignore_ascii_case("amai") {
+        bail!(
+            "external-memory benchmark writes are forbidden in production database 'amai'; use the dedicated amai_bench database or amai_test for isolated tests"
+        );
+    }
+    if project_code == "amai" && !database_name.eq_ignore_ascii_case("amai_test") {
+        bail!(
+            "external-memory benchmark project 'amai' is accepted only in the isolated amai_test database; production benchmarks must use a dedicated runtime project"
+        );
+    }
+    Ok(())
+}
+
 pub async fn run_external_memory_benchmark_amai(
     cfg: &AppConfig,
     _db: &tokio_postgres::Client,
@@ -1899,6 +1925,7 @@ pub async fn run_external_memory_benchmark_amai(
                 paths_file: Some(runtime_root.join("paths.txt")),
                 skip_embeddings: true,
                 preserve_namespace_documents: true,
+                incremental: false,
             };
             let index_started_at = Instant::now();
             indexer::index_project(cfg, &mut runtime_db, &index_args).await?;
@@ -1927,7 +1954,7 @@ pub async fn run_external_memory_benchmark_amai(
             &retrieval_pack.payload,
             &chunk_hits,
             &document_hits,
-            &request,
+            request,
             &runtime_root,
         );
         let predicted_answer = extracted.predicted_answer;
@@ -3936,13 +3963,13 @@ fn extract_amai_memory_answer_from_hits(
     }
     for hit in document_hits {
         let candidate_path = runtime_root.join(&hit.relative_path);
-        if candidate_path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-            if let Ok(raw) = fs::read_to_string(&candidate_path) {
-                let cleaned = extract_details_body(&raw);
-                if !cleaned.is_empty() {
-                    extend_benchmark_candidate_snippets(&mut snippets, &cleaned);
-                    continue;
-                }
+        if candidate_path.extension().and_then(|ext| ext.to_str()) == Some("md")
+            && let Ok(raw) = fs::read_to_string(&candidate_path)
+        {
+            let cleaned = extract_details_body(&raw);
+            if !cleaned.is_empty() {
+                extend_benchmark_candidate_snippets(&mut snippets, &cleaned);
+                continue;
             }
         }
         let cleaned = extract_details_body(&hit.snippet);
@@ -4013,74 +4040,30 @@ fn extract_amai_memory_answer_from_hits(
         .join("\n");
     let low_confidence = answer.trim().is_empty() || top_ranked_score < 2;
     let fallback_scan_started_at = Instant::now();
-    if low_confidence {
-        if let Some((scan_score, scan_text)) =
+    if low_confidence
+        && let Some((scan_score, scan_text)) =
             scan_runtime_files_for_benchmark_answer_scored(runtime_root, &request.question)
-        {
-            let fallback_scan_ms = fallback_scan_started_at.elapsed().as_millis();
-            eprintln!(
-                "external-memory-run scores case={} top_ranked={} scan_score={} scan_preview={:?}",
-                request.case_id,
-                top_ranked_score,
-                scan_score,
-                scan_text.lines().next().unwrap_or_default()
-            );
-            if scan_score >= 2 || scan_score > top_ranked_score {
-                let final_started_at = Instant::now();
-                let predicted_answer = compact_benchmark_answer_with_trace(
-                    &request.question,
-                    &scan_text,
-                    request.effective_context(),
-                );
-                return ExtractedMemoryAnswer {
-                    predicted_answer: predicted_answer.answer,
-                    fallback_scan_ms,
-                    final_answer_generation_ms: final_started_at.elapsed().as_millis(),
-                    used_fallback_scan: true,
-                    retrieval_snippet_count,
-                    retrieval_relevant_snippets,
-                    retrieval_top_ranked_score: top_ranked_score,
-                    gold_answer_available,
-                    retrieval_gold_answer_supported_snippets,
-                    retrieval_gold_answer_top_supported,
-                    retrieval_payload_top_ranked_relative_path: payload_top_ranked
-                        .as_ref()
-                        .and_then(|item| item.relative_path.clone()),
-                    retrieval_payload_top_ranked_preview: payload_top_ranked
-                        .as_ref()
-                        .map(|item| item.preview.clone()),
-                    retrieval_payload_top_ranked_gold_answer_supported: payload_top_ranked
-                        .as_ref()
-                        .map(|item| item.supports_gold_answer),
-                    retrieval_payload_top_ranked_preview_supports_gold_answer: payload_top_ranked
-                        .as_ref()
-                        .map(|item| item.preview_supports_gold_answer),
-                    retrieval_top_ranked_structural_fact_supported: payload_top_ranked
-                        .as_ref()
-                        .map(|item| item.structural_fact_supported),
-                    retrieval_payload_ranked_previews: payload_ranked_previews.clone(),
-                    benchmark_specific_answer_extraction_used: predicted_answer.benchmark_specific,
-                };
-            }
+    {
+        let fallback_scan_ms = fallback_scan_started_at.elapsed().as_millis();
+        eprintln!(
+            "external-memory-run scores case={} top_ranked={} scan_score={} scan_preview={:?}",
+            request.case_id,
+            top_ranked_score,
+            scan_score,
+            scan_text.lines().next().unwrap_or_default()
+        );
+        if scan_score >= 2 || scan_score > top_ranked_score {
             let final_started_at = Instant::now();
-            let predicted_answer = if answer.trim().is_empty() {
-                compact_benchmark_answer_with_trace(
-                    &request.question,
-                    &scan_text,
-                    request.effective_context(),
-                )
-            } else {
-                compact_benchmark_answer_with_trace(
-                    &request.question,
-                    &answer,
-                    request.effective_context(),
-                )
-            };
+            let predicted_answer = compact_benchmark_answer_with_trace(
+                &request.question,
+                &scan_text,
+                request.effective_context(),
+            );
             return ExtractedMemoryAnswer {
                 predicted_answer: predicted_answer.answer,
                 fallback_scan_ms,
                 final_answer_generation_ms: final_started_at.elapsed().as_millis(),
-                used_fallback_scan: false,
+                used_fallback_scan: true,
                 retrieval_snippet_count,
                 retrieval_relevant_snippets,
                 retrieval_top_ranked_score: top_ranked_score,
@@ -4106,6 +4089,49 @@ fn extract_amai_memory_answer_from_hits(
                 benchmark_specific_answer_extraction_used: predicted_answer.benchmark_specific,
             };
         }
+        let final_started_at = Instant::now();
+        let predicted_answer = if answer.trim().is_empty() {
+            compact_benchmark_answer_with_trace(
+                &request.question,
+                &scan_text,
+                request.effective_context(),
+            )
+        } else {
+            compact_benchmark_answer_with_trace(
+                &request.question,
+                &answer,
+                request.effective_context(),
+            )
+        };
+        return ExtractedMemoryAnswer {
+            predicted_answer: predicted_answer.answer,
+            fallback_scan_ms,
+            final_answer_generation_ms: final_started_at.elapsed().as_millis(),
+            used_fallback_scan: false,
+            retrieval_snippet_count,
+            retrieval_relevant_snippets,
+            retrieval_top_ranked_score: top_ranked_score,
+            gold_answer_available,
+            retrieval_gold_answer_supported_snippets,
+            retrieval_gold_answer_top_supported,
+            retrieval_payload_top_ranked_relative_path: payload_top_ranked
+                .as_ref()
+                .and_then(|item| item.relative_path.clone()),
+            retrieval_payload_top_ranked_preview: payload_top_ranked
+                .as_ref()
+                .map(|item| item.preview.clone()),
+            retrieval_payload_top_ranked_gold_answer_supported: payload_top_ranked
+                .as_ref()
+                .map(|item| item.supports_gold_answer),
+            retrieval_payload_top_ranked_preview_supports_gold_answer: payload_top_ranked
+                .as_ref()
+                .map(|item| item.preview_supports_gold_answer),
+            retrieval_top_ranked_structural_fact_supported: payload_top_ranked
+                .as_ref()
+                .map(|item| item.structural_fact_supported),
+            retrieval_payload_ranked_previews: payload_ranked_previews.clone(),
+            benchmark_specific_answer_extraction_used: predicted_answer.benchmark_specific,
+        };
     }
     let fallback_scan_ms = fallback_scan_started_at.elapsed().as_millis();
     let final_started_at = Instant::now();
@@ -4189,15 +4215,13 @@ fn extend_runtime_payload_item_snippets(
     }
     if prefer_full_document
         && let Some(relative_path) = item.get("relative_path").and_then(Value::as_str)
+        && let Some(candidate_path) = resolve_safe_repo_file_path(runtime_root, relative_path)
+        && let Ok(raw) = fs::read_to_string(&candidate_path)
     {
-        if let Some(candidate_path) = resolve_safe_repo_file_path(runtime_root, relative_path) {
-            if let Ok(raw) = fs::read_to_string(&candidate_path) {
-                let cleaned = extract_details_body(&raw);
-                if !cleaned.is_empty() {
-                    extend_benchmark_candidate_snippets(snippets, &cleaned);
-                    return;
-                }
-            }
+        let cleaned = extract_details_body(&raw);
+        if !cleaned.is_empty() {
+            extend_benchmark_candidate_snippets(snippets, &cleaned);
+            return;
         }
     }
     for key in ["snippet", "content", "text", "details", "body"] {
@@ -4625,6 +4649,7 @@ fn retrieval_payload_ranked_previews(
         .collect()
 }
 
+#[cfg(test)]
 fn retrieval_payload_top_ranked_item(
     payload: &Value,
     question: &str,
@@ -4676,10 +4701,7 @@ fn render_payload_top_ranked_preview(
         start_char = end_char.saturating_sub(max_chars);
     }
     let start_byte = char_starts.get(start_char).copied().unwrap_or(0);
-    let end_byte = char_starts
-        .get(end_char)
-        .copied()
-        .unwrap_or_else(|| snippet.len());
+    let end_byte = char_starts.get(end_char).copied().unwrap_or(snippet.len());
     let mut preview = String::new();
     if start_char > 0 {
         preview.push_str("...");
@@ -4858,13 +4880,12 @@ fn compact_benchmark_answer_with_trace(
     text: &str,
     context: Option<&str>,
 ) -> BenchmarkAnswerExtraction {
-    if benchmark_question_prefers_context_first(question) {
-        if let Some(value) = context
+    if benchmark_question_prefers_context_first(question)
+        && let Some(value) = context
             .and_then(|ctx| extract_answer_from_context(question, ctx))
             .filter(|value| !value.answer.is_empty())
-        {
-            return value;
-        }
+    {
+        return value;
     }
     let best_line = text
         .lines()
@@ -5940,11 +5961,11 @@ fn tracked_benchmark_run_status(output_dir: &Path) -> Option<Value> {
     } else {
         None
     };
-    let external_results = collect_external_result_summaries(&output_dir).ok()?;
+    let external_results = collect_external_result_summaries(output_dir).ok()?;
     let run_status = reconcile_run_status_with_runtime(
         original_run_status.clone(),
         &external_results,
-        Some(&output_dir),
+        Some(output_dir),
         summary_json["benchmark_qdrant_http_url"].as_str(),
     );
     persist_reconciled_run_status(
@@ -6915,17 +6936,17 @@ fn prepare_memory_cases_from_json(
         .with_context(|| format!("failed to create {}", output_path.display()))?;
     let mut written = 0usize;
     for record in records {
-        if let Some(max) = limit {
-            if written >= max {
-                break;
-            }
+        if let Some(max) = limit
+            && written >= max
+        {
+            break;
         }
         let cases = normalize_json_record(benchmark_code, dataset_code, &record, stats);
         for case in cases {
-            if let Some(max) = limit {
-                if written >= max {
-                    break;
-                }
+            if let Some(max) = limit
+                && written >= max
+            {
+                break;
             }
             let line = serde_json::to_string(&case)?;
             writeln!(writer, "{}", line)?;
@@ -6953,7 +6974,7 @@ fn normalize_json_record(
             for (idx, question) in questions.iter().enumerate() {
                 let question_text =
                     extract_string_value(question, &["question", "query", "prompt"])
-                        .unwrap_or_else(|| "".to_string());
+                        .unwrap_or_default();
                 let answer_text = extract_string_value(
                     question,
                     &["answer", "gold", "output", "adversarial_answer"],
@@ -7120,15 +7141,14 @@ fn render_session_collection(
         if let Some(values) = session_id_values
             .as_ref()
             .and_then(|values| values.get(idx))
+            && !values.trim().is_empty()
         {
-            if !values.trim().is_empty() {
-                header_bits.push(format!("id={values}"));
-            }
+            header_bits.push(format!("id={values}"));
         }
-        if let Some(values) = date_values.as_ref().and_then(|values| values.get(idx)) {
-            if !values.trim().is_empty() {
-                header_bits.push(format!("date={values}"));
-            }
+        if let Some(values) = date_values.as_ref().and_then(|values| values.get(idx))
+            && !values.trim().is_empty()
+        {
+            header_bits.push(format!("date={values}"));
         }
         let header = if header_bits.is_empty() {
             format!("Session {}", idx + 1)
@@ -7317,30 +7337,30 @@ fn prepare_memory_cases_from_parquet(
 ) -> Result<()> {
     let file = fs::File::open(dataset_path)
         .with_context(|| format!("failed to open {}", dataset_path.display()))?;
-    let mut batch_reader =
+    let batch_reader =
         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
             .with_batch_size(1024)
             .build()?;
     let mut writer = fs::File::create(output_path)
         .with_context(|| format!("failed to create {}", output_path.display()))?;
     let mut written = 0usize;
-    while let Some(batch) = batch_reader.next() {
+    for batch in batch_reader {
         let batch: arrow_array::RecordBatch = batch?;
         for row in 0..batch.num_rows() {
-            if let Some(max) = limit {
-                if written >= max {
-                    *stats = recompute_written_memory_case_stats(output_path)?;
-                    return Ok(());
-                }
+            if let Some(max) = limit
+                && written >= max
+            {
+                *stats = recompute_written_memory_case_stats(output_path)?;
+                return Ok(());
             }
             let cases =
                 build_cases_from_parquet_row(benchmark_code, dataset_code, &batch, row, stats);
             for case in cases {
-                if let Some(max) = limit {
-                    if written >= max {
-                        *stats = recompute_written_memory_case_stats(output_path)?;
-                        return Ok(());
-                    }
+                if let Some(max) = limit
+                    && written >= max
+                {
+                    *stats = recompute_written_memory_case_stats(output_path)?;
+                    return Ok(());
                 }
                 let line = serde_json::to_string(&case)?;
                 writeln!(writer, "{}", line)?;
@@ -10062,7 +10082,7 @@ fn latest_log_activity_epoch_s(output_dir: Option<&Path>) -> Option<u64> {
 
 fn latest_log_activity_epoch_s_for_paths(paths: &[PathBuf]) -> Option<u64> {
     paths
-        .into_iter()
+        .iter()
         .filter_map(|log_path| {
             fs::metadata(log_path)
                 .ok()?
@@ -10090,7 +10110,7 @@ fn latest_ann_live_progress(output_dir: &Path) -> Option<AnnLiveProgress> {
 
 fn latest_ann_live_progress_from_paths(paths: &[PathBuf]) -> Option<AnnLiveProgress> {
     let text = paths
-        .into_iter()
+        .iter()
         .find_map(|path| fs::read_to_string(path).ok())?;
     let mut definition_label = None;
     let mut latest_group = None;
@@ -10623,6 +10643,38 @@ mod tests {
     use tokio::task::JoinHandle;
 
     static TEST_TEMP_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn external_memory_benchmark_rejects_production_database_and_project() {
+        assert!(
+            super::ensure_external_memory_benchmark_target_isolated(
+                "postgresql://benchmark:password@localhost:5432/amai?sslmode=disable",
+                "benchrt_case",
+            )
+            .is_err()
+        );
+        assert!(
+            super::ensure_external_memory_benchmark_target_isolated(
+                "postgresql://benchmark:password@localhost:5432/amai_bench",
+                "amai",
+            )
+            .is_err()
+        );
+        assert!(
+            super::ensure_external_memory_benchmark_target_isolated(
+                "postgresql://benchmark:password@localhost:5432/amai_test?sslmode=disable",
+                "amai",
+            )
+            .is_ok()
+        );
+        assert!(
+            super::ensure_external_memory_benchmark_target_isolated(
+                "postgresql://benchmark:password@localhost:5432/amai_bench",
+                "benchrt_case",
+            )
+            .is_ok()
+        );
+    }
 
     fn unique_temp_root(prefix: &str) -> PathBuf {
         let unique_id = TEST_TEMP_ROOT_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -14166,7 +14218,7 @@ query = "Norse OR Denmark OR Iceland OR Norway"
 
     #[test]
     fn compare_payload_top_ranked_retrievals_prefers_support_flags_on_equal_score() {
-        let mut ranked = vec![
+        let mut ranked = [
             PayloadTopRankedRetrieval {
                 score: 7,
                 snippet_len: 96,
@@ -14195,7 +14247,7 @@ query = "Norse OR Denmark OR Iceland OR Norway"
 
     #[test]
     fn compare_payload_top_ranked_retrievals_falls_back_to_length_then_preview() {
-        let mut ranked = vec![
+        let mut ranked = [
             PayloadTopRankedRetrieval {
                 score: 7,
                 snippet_len: 96,

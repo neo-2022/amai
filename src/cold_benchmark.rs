@@ -290,22 +290,22 @@ pub async fn run(cfg: &AppConfig, db: &mut Client, args: &VerifyColdPathArgs) ->
             Ok((repo.manifest.code.clone(), count))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    progress_guard.write(&build_live_progress_payload(
-        &output_dir,
-        &manifest,
+    progress_guard.write(&build_live_progress_payload(LiveProgressPayloadInput {
+        output_dir: &output_dir,
+        manifest: &manifest,
         args,
-        &repo_map,
-        &repo_target_file_counts,
+        repo_map: &repo_map,
+        repo_target_file_counts: &repo_target_file_counts,
         run_started_epoch_ms,
-        &cold_samples,
-        &hot_samples,
-        &cycle_summaries,
-        &indexed_repos,
-        "initializing",
-        None,
-        None,
-        None,
-    )?)?;
+        cold_samples: &cold_samples,
+        hot_samples: &hot_samples,
+        cycle_summaries: &cycle_summaries,
+        indexed_repos: &indexed_repos,
+        phase: "initializing",
+        current_cycle: None,
+        current_repo_code: None,
+        current_query_slice: None,
+    })?)?;
 
     for repo in &repos {
         ensure_repo_registered(cfg, db, repo).await?;
@@ -326,44 +326,44 @@ pub async fn run(cfg: &AppConfig, db: &mut Client, args: &VerifyColdPathArgs) ->
                 &indexed_repo_codes,
                 &cycle_indexed_repo_codes,
             ) {
-                progress_guard.write(&build_live_progress_payload(
-                    &output_dir,
-                    &manifest,
+                progress_guard.write(&build_live_progress_payload(LiveProgressPayloadInput {
+                    output_dir: &output_dir,
+                    manifest: &manifest,
                     args,
-                    &repo_map,
-                    &repo_target_file_counts,
+                    repo_map: &repo_map,
+                    repo_target_file_counts: &repo_target_file_counts,
                     run_started_epoch_ms,
-                    &cold_samples,
-                    &hot_samples,
-                    &cycle_summaries,
-                    &indexed_repos,
-                    "indexing",
-                    Some(cycle),
-                    Some(&repo.manifest.code),
-                    Some(&case.query_slice),
-                )?)?;
+                    cold_samples: &cold_samples,
+                    hot_samples: &hot_samples,
+                    cycle_summaries: &cycle_summaries,
+                    indexed_repos: &indexed_repos,
+                    phase: "indexing",
+                    current_cycle: Some(cycle),
+                    current_repo_code: Some(&repo.manifest.code),
+                    current_query_slice: Some(&case.query_slice),
+                })?)?;
                 if let Some(summary) = index_repo(cfg, db, repo, true).await? {
                     indexed_repos.push(summary);
                     indexed_repo_codes.insert(repo.manifest.code.clone());
                     cycle_indexed_repo_codes.insert(repo.manifest.code.clone());
                 }
             }
-            progress_guard.write(&build_live_progress_payload(
-                &output_dir,
-                &manifest,
+            progress_guard.write(&build_live_progress_payload(LiveProgressPayloadInput {
+                output_dir: &output_dir,
+                manifest: &manifest,
                 args,
-                &repo_map,
-                &repo_target_file_counts,
+                repo_map: &repo_map,
+                repo_target_file_counts: &repo_target_file_counts,
                 run_started_epoch_ms,
-                &cold_samples,
-                &hot_samples,
-                &cycle_summaries,
-                &indexed_repos,
-                "running",
-                Some(cycle),
-                Some(&repo.manifest.code),
-                Some(&case.query_slice),
-            )?)?;
+                cold_samples: &cold_samples,
+                hot_samples: &hot_samples,
+                cycle_summaries: &cycle_summaries,
+                indexed_repos: &indexed_repos,
+                phase: "running",
+                current_cycle: Some(cycle),
+                current_repo_code: Some(&repo.manifest.code),
+                current_query_slice: Some(&case.query_slice),
+            })?)?;
 
             match enforce_safety_guards(
                 repo_root,
@@ -395,22 +395,22 @@ pub async fn run(cfg: &AppConfig, db: &mut Client, args: &VerifyColdPathArgs) ->
                     .expect("cold sample exists after push");
                 record.fallback_triggered = true;
             }
-            progress_guard.write(&build_live_progress_payload(
-                &output_dir,
-                &manifest,
+            progress_guard.write(&build_live_progress_payload(LiveProgressPayloadInput {
+                output_dir: &output_dir,
+                manifest: &manifest,
                 args,
-                &repo_map,
-                &repo_target_file_counts,
+                repo_map: &repo_map,
+                repo_target_file_counts: &repo_target_file_counts,
                 run_started_epoch_ms,
-                &cold_samples,
-                &hot_samples,
-                &cycle_summaries,
-                &indexed_repos,
-                "running",
-                Some(cycle),
-                Some(&repo.manifest.code),
-                Some(&case.query_slice),
-            )?)?;
+                cold_samples: &cold_samples,
+                hot_samples: &hot_samples,
+                cycle_summaries: &cycle_summaries,
+                indexed_repos: &indexed_repos,
+                phase: "running",
+                current_cycle: Some(cycle),
+                current_repo_code: Some(&repo.manifest.code),
+                current_query_slice: Some(&case.query_slice),
+            })?)?;
         }
 
         if cold_samples.len() > cold_start || hot_samples.len() > hot_start {
@@ -419,22 +419,22 @@ pub async fn run(cfg: &AppConfig, db: &mut Client, args: &VerifyColdPathArgs) ->
                 cold: distribution_from_samples(&cold_samples[cold_start..]),
                 hot: distribution_from_samples(&hot_samples[hot_start..]),
             });
-            progress_guard.write(&build_live_progress_payload(
-                &output_dir,
-                &manifest,
+            progress_guard.write(&build_live_progress_payload(LiveProgressPayloadInput {
+                output_dir: &output_dir,
+                manifest: &manifest,
                 args,
-                &repo_map,
-                &repo_target_file_counts,
+                repo_map: &repo_map,
+                repo_target_file_counts: &repo_target_file_counts,
                 run_started_epoch_ms,
-                &cold_samples,
-                &hot_samples,
-                &cycle_summaries,
-                &indexed_repos,
-                "cycle_complete",
-                Some(cycle),
-                None,
-                None,
-            )?)?;
+                cold_samples: &cold_samples,
+                hot_samples: &hot_samples,
+                cycle_summaries: &cycle_summaries,
+                indexed_repos: &indexed_repos,
+                phase: "cycle_complete",
+                current_cycle: Some(cycle),
+                current_repo_code: None,
+                current_query_slice: None,
+            })?)?;
         }
     }
 
@@ -472,22 +472,22 @@ pub async fn run(cfg: &AppConfig, db: &mut Client, args: &VerifyColdPathArgs) ->
     );
     let target_met = verdict == "TARGET MET";
     let canonical_eval = build_cold_benchmark_canonical_eval(&cold_samples)?;
-    progress_guard.write(&build_live_progress_payload(
-        &output_dir,
-        &manifest,
+    progress_guard.write(&build_live_progress_payload(LiveProgressPayloadInput {
+        output_dir: &output_dir,
+        manifest: &manifest,
         args,
-        &repo_map,
-        &repo_target_file_counts,
+        repo_map: &repo_map,
+        repo_target_file_counts: &repo_target_file_counts,
         run_started_epoch_ms,
-        &cold_samples,
-        &hot_samples,
-        &cycle_summaries,
-        &indexed_repos,
-        "finalizing",
-        Some(args.cycles.saturating_sub(1)),
-        None,
-        None,
-    )?)?;
+        cold_samples: &cold_samples,
+        hot_samples: &hot_samples,
+        cycle_summaries: &cycle_summaries,
+        indexed_repos: &indexed_repos,
+        phase: "finalizing",
+        current_cycle: Some(args.cycles.saturating_sub(1)),
+        current_repo_code: None,
+        current_query_slice: None,
+    })?)?;
 
     let summary = json!({
         "cold_benchmark": {
@@ -768,6 +768,7 @@ async fn index_repo(
             paths_file: None,
             skip_embeddings: repo.manifest.skip_embeddings,
             preserve_namespace_documents: false,
+            incremental: false,
         },
     )
     .await?;
@@ -1673,22 +1674,40 @@ fn cold_profile_to_json(profile: &ColdBenchmarkProfile) -> Value {
     })
 }
 
-fn build_live_progress_payload(
-    output_dir: &Path,
-    manifest: &ColdBenchmarkManifest,
-    args: &VerifyColdPathArgs,
-    repo_map: &BTreeMap<String, RepoRuntime>,
-    repo_target_file_counts: &BTreeMap<String, usize>,
+struct LiveProgressPayloadInput<'a> {
+    output_dir: &'a Path,
+    manifest: &'a ColdBenchmarkManifest,
+    args: &'a VerifyColdPathArgs,
+    repo_map: &'a BTreeMap<String, RepoRuntime>,
+    repo_target_file_counts: &'a BTreeMap<String, usize>,
     run_started_epoch_ms: u64,
-    cold_samples: &[RetrievalSample],
-    hot_samples: &[RetrievalSample],
-    cycle_summaries: &[CycleSummary],
-    indexed_repos: &[IndexedRepoSummary],
-    phase: &str,
+    cold_samples: &'a [RetrievalSample],
+    hot_samples: &'a [RetrievalSample],
+    cycle_summaries: &'a [CycleSummary],
+    indexed_repos: &'a [IndexedRepoSummary],
+    phase: &'a str,
     current_cycle: Option<usize>,
-    current_repo_code: Option<&str>,
-    current_query_slice: Option<&str>,
-) -> Result<Value> {
+    current_repo_code: Option<&'a str>,
+    current_query_slice: Option<&'a str>,
+}
+
+fn build_live_progress_payload(input: LiveProgressPayloadInput<'_>) -> Result<Value> {
+    let LiveProgressPayloadInput {
+        output_dir,
+        manifest,
+        args,
+        repo_map,
+        repo_target_file_counts,
+        run_started_epoch_ms,
+        cold_samples,
+        hot_samples,
+        cycle_summaries,
+        indexed_repos,
+        phase,
+        current_cycle,
+        current_repo_code,
+        current_query_slice,
+    } = input;
     let cold_distribution = distribution_from_samples(cold_samples);
     let hot_distribution = distribution_from_samples(hot_samples);
     let cold_quality = summarize_quality(cold_samples);
@@ -2027,7 +2046,7 @@ fn read_max_temperature_celsius() -> Option<f64> {
 mod tests {
     use super::{
         ColdBenchmarkCase, ColdBenchmarkDashboardScope, ColdBenchmarkManifest,
-        ColdBenchmarkProfile, ColdBenchmarkRepo, CycleSummary, IndexedRepoSummary, QualityScore,
+        ColdBenchmarkProfile, ColdBenchmarkRepo, LiveProgressPayloadInput, QualityScore,
         RepoRuntime, build_cold_benchmark_canonical_eval, build_live_progress_payload,
         classify_cold_benchmark_dashboard_scope, cold_sample_eval_verdict, determine_verdict,
         distribution_from_f64, evaluate_case, should_index_repo_for_case,
@@ -2464,22 +2483,22 @@ mod tests {
         );
         let mut repo_target_file_counts = BTreeMap::new();
         repo_target_file_counts.insert("art".to_string(), 10usize);
-        let payload = build_live_progress_payload(
-            PathBuf::from("state/cold-benchmark/latest").as_path(),
-            &manifest,
-            &args,
-            &repo_map,
-            &repo_target_file_counts,
-            super::now_epoch_ms().saturating_sub(30_000),
-            &[],
-            &[],
-            &Vec::<CycleSummary>::new(),
-            &Vec::<IndexedRepoSummary>::new(),
-            "indexing",
-            Some(0),
-            Some("art"),
-            None,
-        )
+        let payload = build_live_progress_payload(LiveProgressPayloadInput {
+            output_dir: PathBuf::from("state/cold-benchmark/latest").as_path(),
+            manifest: &manifest,
+            args: &args,
+            repo_map: &repo_map,
+            repo_target_file_counts: &repo_target_file_counts,
+            run_started_epoch_ms: super::now_epoch_ms().saturating_sub(30_000),
+            cold_samples: &[],
+            hot_samples: &[],
+            cycle_summaries: &[],
+            indexed_repos: &[],
+            phase: "indexing",
+            current_cycle: Some(0),
+            current_repo_code: Some("art"),
+            current_query_slice: None,
+        })
         .expect("payload");
         assert_eq!(
             payload["cold_benchmark_progress"]["machine_readable_summary"]["duration"].as_f64(),

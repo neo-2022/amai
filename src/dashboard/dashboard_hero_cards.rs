@@ -489,7 +489,7 @@ pub(crate) fn compact_token_hero_card(mut card: Value) -> Value {
         rows.retain(|row| {
             row["label"]
                 .as_str()
-                .is_some_and(|label| allowed.iter().any(|allowed_label| label == *allowed_label))
+                .is_some_and(|label| allowed.contains(&label))
         });
         for row in rows {
             strip_public_row_operator_controls(row);
@@ -1159,11 +1159,9 @@ fn build_current_session_hero_card(snapshot: &Value) -> Value {
         guard.severity
     } else if session_boundary_pressure.is_some_and(|(boundary_tokens, strict_tokens)| {
         continuity_boundary_pressure_is_alert(session_saved, boundary_tokens, strict_tokens)
-    }) {
-        "alert"
-    } else if client_budget_target_active
+    }) || (client_budget_target_active
         && session_full_turn_savings_pct
-            .is_some_and(|value| value < client_budget_target_percent_f64)
+            .is_some_and(|value| value < client_budget_target_percent_f64))
     {
         "alert"
     } else {
@@ -1244,14 +1242,13 @@ fn build_current_session_hero_card(snapshot: &Value) -> Value {
             ),
         );
     }
-    if session_card["status"].as_str() == Some("pass") {
-        if let Some((status, label, tooltip)) =
+    if session_card["status"].as_str() == Some("pass")
+        && let Some((status, label, tooltip)) =
             exact_pair_card_status_override(current_session_alignment)
-        {
-            session_card = with_status(session_card, status);
-            session_card = with_status_label(session_card, label);
-            session_card = with_status_tooltip(session_card, &tooltip);
-        }
+    {
+        session_card = with_status(session_card, status);
+        session_card = with_status_label(session_card, label);
+        session_card = with_status_tooltip(session_card, &tooltip);
     }
     session_card
 }
@@ -1463,14 +1460,13 @@ pub(super) fn build_hero_cards(snapshot: &Value) -> Vec<Value> {
             ),
         );
     }
-    if rolling_card["status"].as_str() == Some("pass") {
-        if let Some((status, label, tooltip)) =
+    if rolling_card["status"].as_str() == Some("pass")
+        && let Some((status, label, tooltip)) =
             exact_pair_card_status_override(rolling_window_alignment)
-        {
-            rolling_card = with_status(rolling_card, status);
-            rolling_card = with_status_label(rolling_card, label);
-            rolling_card = with_status_tooltip(rolling_card, &tooltip);
-        }
+    {
+        rolling_card = with_status(rolling_card, status);
+        rolling_card = with_status_label(rolling_card, label);
+        rolling_card = with_status_tooltip(rolling_card, &tooltip);
     }
 
     let mut lifetime_note = if lifetime_events > 0 {
@@ -1511,7 +1507,7 @@ pub(super) fn build_hero_cards(snapshot: &Value) -> Vec<Value> {
     }
     if let Some(sentence) = reviewed_frozen_debt_export_note_sentence(lifetime_statement_export) {
         lifetime_note.push(' ');
-        lifetime_note.push_str(&sentence);
+        lifetime_note.push_str(sentence);
     }
     if let Some(sentence) = historical_frozen_debt_note_sentence(
         current_session_alignment,
@@ -1519,7 +1515,7 @@ pub(super) fn build_hero_cards(snapshot: &Value) -> Vec<Value> {
         lifetime_alignment,
     ) {
         lifetime_note.push(' ');
-        lifetime_note.push_str(&sentence);
+        lifetime_note.push_str(sentence);
     }
     let mut lifetime_rows = Vec::new();
     lifetime_rows.push(model_token_savings_metric_row(
@@ -1580,13 +1576,12 @@ pub(super) fn build_hero_cards(snapshot: &Value) -> Vec<Value> {
             ),
         );
     }
-    if lifetime_card["status"].as_str() == Some("pass") {
-        if let Some((status, label, tooltip)) = exact_pair_card_status_override(lifetime_alignment)
-        {
-            lifetime_card = with_status(lifetime_card, status);
-            lifetime_card = with_status_label(lifetime_card, label);
-            lifetime_card = with_status_tooltip(lifetime_card, &tooltip);
-        }
+    if lifetime_card["status"].as_str() == Some("pass")
+        && let Some((status, label, tooltip)) = exact_pair_card_status_override(lifetime_alignment)
+    {
+        lifetime_card = with_status(lifetime_card, status);
+        lifetime_card = with_status_label(lifetime_card, label);
+        lifetime_card = with_status_tooltip(lifetime_card, &tooltip);
     }
 
     if let Some(active_agent_budget_card) = build_active_agent_budget_session_card(snapshot) {

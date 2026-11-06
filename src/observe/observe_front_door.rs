@@ -73,23 +73,21 @@ pub(super) async fn client_budget_live_api_handler(
                 .into_response();
         }
     }
-    if let Some(thread_id) = resolved_thread_id.as_deref() {
-        if let Ok(repo_root) = discover_repo_root(None) {
-            if let Some(snapshot) = load_shared_budget_snapshot_preview(&repo_root, Some(thread_id))
-            {
-                let payload = dashboard::client_budget_live_payload(&snapshot);
-                let mut cache = state.cache.write().await;
-                cache.client_budget_live_payload = Some(payload.clone());
-                cache.client_budget_live_thread_id = Some(thread_id.to_string());
-                cache.client_budget_live_completed_epoch_ms = Some(now_epoch_ms());
-                return (
-                    StatusCode::OK,
-                    no_store_headers("application/json; charset=utf-8"),
-                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                )
-                    .into_response();
-            }
-        }
+    if let Some(thread_id) = resolved_thread_id.as_deref()
+        && let Ok(repo_root) = discover_repo_root(None)
+        && let Some(snapshot) = load_shared_budget_snapshot_preview(&repo_root, Some(thread_id))
+    {
+        let payload = dashboard::client_budget_live_payload(&snapshot);
+        let mut cache = state.cache.write().await;
+        cache.client_budget_live_payload = Some(payload.clone());
+        cache.client_budget_live_thread_id = Some(thread_id.to_string());
+        cache.client_budget_live_completed_epoch_ms = Some(now_epoch_ms());
+        return (
+            StatusCode::OK,
+            no_store_headers("application/json; charset=utf-8"),
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        )
+            .into_response();
     }
     spawn_client_live_meter_refresh(&state).await;
     let response =

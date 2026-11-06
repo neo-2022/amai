@@ -314,9 +314,7 @@ pub(super) fn build_metering_freshness_summary(
         .metering_ingest_warning_seconds
         .saturating_mul(1000) as f64;
     let slo_lag_ms = measurement.metering_ingest_slo_seconds.saturating_mul(1000) as f64;
-    let metering_ingest_state = if max_ingest_lag_ms == 0.0 {
-        "within_slo"
-    } else if max_ingest_lag_ms <= warning_lag_ms {
+    let metering_ingest_state = if max_ingest_lag_ms <= warning_lag_ms {
         "within_slo"
     } else if max_ingest_lag_ms <= slo_lag_ms {
         "soft_lag"
@@ -584,17 +582,31 @@ pub(super) fn build_settlement_contract_json(contract: &TokenBudgetContractConfi
     })
 }
 
-pub(super) fn build_statement_period_json(
-    scope_code: &str,
-    scope_label: &str,
-    now_epoch_ms: i64,
-    events: &[TokenBudgetEvent],
-    profile: &ResolvedProfile,
-    contract: &TokenBudgetContractConfig,
-    metering_freshness: &Value,
-    provisional_close_candidate: bool,
-    provisional_close_barriers: &[String],
-) -> Value {
+pub(super) struct StatementPeriodJsonInput<'a> {
+    pub(super) scope_code: &'a str,
+    pub(super) scope_label: &'a str,
+    pub(super) now_epoch_ms: i64,
+    pub(super) events: &'a [TokenBudgetEvent],
+    pub(super) profile: &'a ResolvedProfile,
+    pub(super) contract: &'a TokenBudgetContractConfig,
+    pub(super) metering_freshness: &'a Value,
+    pub(super) provisional_close_candidate: bool,
+    pub(super) provisional_close_barriers: &'a [String],
+}
+
+pub(super) fn build_statement_period_json(input: StatementPeriodJsonInput<'_>) -> Value {
+    let StatementPeriodJsonInput {
+        scope_code,
+        scope_label,
+        now_epoch_ms,
+        events,
+        profile,
+        contract,
+        metering_freshness,
+        provisional_close_candidate,
+        provisional_close_barriers,
+    } = input;
+
     let start_epoch_ms = match scope_code {
         "current_session" | "lifetime" => {
             events.iter().map(|event| event.occurred_at_epoch_ms).min()
@@ -1540,16 +1552,29 @@ pub(super) fn build_reconciliation_contract_json(
     })
 }
 
-pub(super) fn build_reconciliation_preview(
-    scope_code: &str,
-    scope_label: &str,
-    statement_preview: &Value,
-    contract: &TokenBudgetContractConfig,
-    external_sources: &Value,
-    provider_usage_binding: &Value,
-    provider_invoice_binding: &Value,
-    rate_card: &Value,
-) -> Value {
+pub(super) struct ReconciliationPreviewInput<'a> {
+    pub(super) scope_code: &'a str,
+    pub(super) scope_label: &'a str,
+    pub(super) statement_preview: &'a Value,
+    pub(super) contract: &'a TokenBudgetContractConfig,
+    pub(super) external_sources: &'a Value,
+    pub(super) provider_usage_binding: &'a Value,
+    pub(super) provider_invoice_binding: &'a Value,
+    pub(super) rate_card: &'a Value,
+}
+
+pub(super) fn build_reconciliation_preview(input: ReconciliationPreviewInput<'_>) -> Value {
+    let ReconciliationPreviewInput {
+        scope_code,
+        scope_label,
+        statement_preview,
+        contract,
+        external_sources,
+        provider_usage_binding,
+        provider_invoice_binding,
+        rate_card,
+    } = input;
+
     let provider_usage_status = provider_usage_binding["status"]
         .as_str()
         .unwrap_or("not_configured");
@@ -2492,7 +2517,7 @@ pub(super) fn build_transactional_statuses(
     } else {
         merge_string_slices(&[
             billing_close_barriers,
-            &vec!["billable_not_materialized".to_string()],
+            &["billable_not_materialized".to_string()],
         ])
     };
     let disputed = if adjustment_preview["disputed_entries_count"]
@@ -3668,21 +3693,39 @@ pub(super) fn build_contractual_statement_summary(
     Value::Object(summary)
 }
 
-pub(super) fn build_statement_preview(
-    scope_code: &str,
-    scope_label: &str,
-    now_epoch_ms: i64,
-    events: &[TokenBudgetEvent],
-    profile: &ResolvedProfile,
-    summary: &Value,
-    contract: &TokenBudgetContractConfig,
-    adjustment_registry: &Value,
-    rate_card: &Value,
-    reconciliation_contract: &Value,
-    metering_freshness: &Value,
-    rollout_observations: &[codex_threads::RolloutAssistantGenerationObservation],
-    assistant_scope: Option<&AssistantGenerationScopeObservation>,
-) -> Value {
+pub(super) struct StatementPreviewInput<'a> {
+    pub(super) scope_code: &'a str,
+    pub(super) scope_label: &'a str,
+    pub(super) now_epoch_ms: i64,
+    pub(super) events: &'a [TokenBudgetEvent],
+    pub(super) profile: &'a ResolvedProfile,
+    pub(super) summary: &'a Value,
+    pub(super) contract: &'a TokenBudgetContractConfig,
+    pub(super) adjustment_registry: &'a Value,
+    pub(super) rate_card: &'a Value,
+    pub(super) reconciliation_contract: &'a Value,
+    pub(super) metering_freshness: &'a Value,
+    pub(super) rollout_observations: &'a [codex_threads::RolloutAssistantGenerationObservation],
+    pub(super) assistant_scope: Option<&'a AssistantGenerationScopeObservation>,
+}
+
+pub(super) fn build_statement_preview(input: StatementPreviewInput<'_>) -> Value {
+    let StatementPreviewInput {
+        scope_code,
+        scope_label,
+        now_epoch_ms,
+        events,
+        profile,
+        summary,
+        contract,
+        adjustment_registry,
+        rate_card,
+        reconciliation_contract,
+        metering_freshness,
+        rollout_observations,
+        assistant_scope,
+    } = input;
+
     let adjustment_preview =
         build_adjustment_preview_json(scope_code, contract, adjustment_registry);
     let provisional_close_barriers =
@@ -3800,17 +3843,17 @@ pub(super) fn build_statement_preview(
         } else {
             Value::String("not_open_report_only".to_string())
         },
-        "period": build_statement_period_json(
-            scope_code,
-            scope_label,
-            now_epoch_ms,
-            events,
-            profile,
-            contract,
-            metering_freshness,
-            provisional_close_candidate,
-            &provisional_close_barriers
-        ),
+        "period": build_statement_period_json(StatementPeriodJsonInput {
+        scope_code,
+        scope_label,
+        now_epoch_ms,
+        events,
+        profile,
+        contract,
+        metering_freshness,
+        provisional_close_candidate,
+        provisional_close_barriers: &provisional_close_barriers,
+    }),
         "adjustment_preview": adjustment_preview.clone(),
         "coverage": summary["coverage"],
         "client_limit_meter_alignment": build_client_limit_meter_alignment(
@@ -4436,16 +4479,31 @@ pub(super) fn build_statement_export_preview(
     Ok(preview)
 }
 
+pub(super) struct ContractualEvidencePackInput<'a> {
+    pub(super) report: &'a Value,
+    pub(super) scope_code: &'a str,
+    pub(super) scope_label: &'a str,
+    pub(super) scope_events: &'a [TokenBudgetEvent],
+    pub(super) contract: &'a TokenBudgetContractConfig,
+    pub(super) profile: &'a ResolvedProfile,
+    pub(super) include_verify_events: bool,
+    pub(super) generated_at_epoch_ms: i64,
+}
+
 pub(super) fn build_contractual_evidence_pack(
-    report: &Value,
-    scope_code: &str,
-    scope_label: &str,
-    scope_events: &[TokenBudgetEvent],
-    contract: &TokenBudgetContractConfig,
-    profile: &ResolvedProfile,
-    include_verify_events: bool,
-    generated_at_epoch_ms: i64,
+    input: ContractualEvidencePackInput<'_>,
 ) -> Result<Value> {
+    let ContractualEvidencePackInput {
+        report,
+        scope_code,
+        scope_label,
+        scope_events,
+        contract,
+        profile,
+        include_verify_events,
+        generated_at_epoch_ms,
+    } = input;
+
     let (included_items, excluded_items) = build_contractual_line_item_sets(scope_events);
 
     let statement_preview = report["token_budget_report"]["statement_previews"][scope_code].clone();

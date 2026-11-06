@@ -14,6 +14,13 @@ static DASHBOARD_ASSISTANT_SCOPE_SOURCE_CACHE: OnceLock<
 static DASHBOARD_ASSISTANT_SCOPE_CACHE: OnceLock<Mutex<Option<DashboardAssistantScopeCache>>> =
     OnceLock::new();
 
+type CachedDashboardAssistantScopeSources = Option<(
+    Vec<AssistantGenerationTurnObservedSnapshot>,
+    BTreeMap<String, WorkingStateContextPackMeta>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, Vec<codex_threads::RolloutAssistantGenerationTurnObservation>>,
+)>;
+
 #[derive(Debug, Clone)]
 struct DashboardAssistantScopeCache {
     repo_root: PathBuf,
@@ -665,14 +672,7 @@ fn cached_dashboard_assistant_scope_sources(
     working_state_summary: &DashboardAssistantScopeTargetedSummary,
     direct_turn_summary: &DashboardAssistantScopeTargetedSummary,
     token_budget_summary: &DashboardAssistantScopeTargetedSummary,
-) -> Result<
-    Option<(
-        Vec<AssistantGenerationTurnObservedSnapshot>,
-        BTreeMap<String, WorkingStateContextPackMeta>,
-        BTreeMap<String, BTreeSet<String>>,
-        BTreeMap<String, Vec<codex_threads::RolloutAssistantGenerationTurnObservation>>,
-    )>,
-> {
+) -> Result<CachedDashboardAssistantScopeSources> {
     let cache = DASHBOARD_ASSISTANT_SCOPE_SOURCE_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache
         .lock()

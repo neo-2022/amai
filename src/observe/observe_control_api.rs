@@ -603,13 +603,13 @@ async fn execute_host_current_thread_control_launch(surface: &Value) -> Result<V
             };
             return Err(anyhow!(detail));
         }
-        return Ok(json!({
+        Ok(json!({
             "launched": true,
             "launch_method": "xdg_open",
             "uri": uri,
             "exit_status": output.status.code(),
             "verification_state": "launch_command_executed_exit_zero",
-        }));
+        }))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -631,17 +631,19 @@ pub(super) async fn continuity_handoff_api_handler(
             .ok_or_else(|| anyhow!("project is required for continuity handoff API"))?;
         let mut db = postgres::connect_admin(&state.cfg).await?;
         let payload = continuity::handoff_payload_from_parts_with_db(
-            &mut db,
-            &state.cfg,
-            &project_code,
-            &request.namespace,
-            &request.headline,
-            &request.next_step,
-            request.details.as_deref().unwrap_or_default(),
-            request.resolve_current_goal,
-            &request.resolved_headlines,
-            &request.resolved_task_ids,
-            request.promote_active_workline,
+            continuity::HandoffPayloadPartsWithDbInput {
+                db: &mut db,
+                cfg: &state.cfg,
+                project_code: &project_code,
+                namespace_code: &request.namespace,
+                headline: &request.headline,
+                next_step: &request.next_step,
+                details: request.details.as_deref().unwrap_or_default(),
+                resolve_current_goal: request.resolve_current_goal,
+                resolved_headlines: &request.resolved_headlines,
+                resolved_task_ids: &request.resolved_task_ids,
+                promote_active_workline: request.promote_active_workline,
+            },
         )
         .await?;
         Ok(json!({
@@ -1313,8 +1315,8 @@ mod tests {
         fs::write(
             &script_path,
             format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s' \"$1\" > {}\n",
-                format!("'{}'", marker_display)
+                "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s' \"$1\" > '{}'\n",
+                marker_display
             ),
         )
         .expect("write fake xdg-open");

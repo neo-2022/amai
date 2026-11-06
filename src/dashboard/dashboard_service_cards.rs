@@ -1028,9 +1028,7 @@ fn benchmark_qdrant_status_tooltip(snapshot: &Value) -> Option<String> {
     let available = benchmark["available"].as_bool().unwrap_or(false);
     let active = benchmark["active"].as_bool().unwrap_or(false);
     let from_last_success = benchmark["from_last_success"].as_bool().unwrap_or(false);
-    let status = if !configured {
-        "unknown"
-    } else if !active {
+    let status = if !configured || !active {
         "unknown"
     } else if !available {
         "alert"

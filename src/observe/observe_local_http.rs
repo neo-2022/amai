@@ -19,13 +19,12 @@ pub(super) async fn try_fetch_local_observe_gate_payload_via_http(
     let now_epoch_ms = super::current_epoch_ms_u64();
     if let Some(cached) =
         load_shared_compact_client_budget_gate(&repo_root, now_epoch_ms, thread_id.as_deref())
-    {
-        if compact_thread_bound_client_budget_gate_payload_is_consistent(
+        && compact_thread_bound_client_budget_gate_payload_is_consistent(
             thread_id.as_deref(),
             &cached.gate,
-        ) {
-            return Some(cached.gate);
-        }
+        )
+    {
+        return Some(cached.gate);
     }
     let client = reqwest::Client::builder()
         .timeout(client_budget_local_observe_http_timeout(
@@ -83,13 +82,12 @@ pub(super) async fn try_fetch_local_observe_root_cause_payload_via_http(
     let now_epoch_ms = super::current_epoch_ms_u64();
     if let Some(cached) =
         load_shared_compact_client_budget_surfaces(&repo_root, now_epoch_ms, thread_id.as_deref())
-    {
-        if compact_thread_bound_client_budget_root_cause_payload_is_consistent(
+        && compact_thread_bound_client_budget_root_cause_payload_is_consistent(
             thread_id.as_deref(),
             &cached.root_cause,
-        ) {
-            return Some(cached.root_cause);
-        }
+        )
+    {
+        return Some(cached.root_cause);
     }
     let client = reqwest::Client::builder()
         .timeout(client_budget_local_observe_http_timeout(

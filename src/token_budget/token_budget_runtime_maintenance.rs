@@ -150,22 +150,23 @@ pub(crate) async fn print_evidence_pack(
     .await?;
     let mut events = load_events(db, include_verify, None).await?;
     events.sort_by_key(|event| event.created_at_epoch_ms);
-    let events = reconcile_followup_recovery(&events, profile.session_gap_minutes as i64 * 60_000);
+    let events =
+        reconcile_followup_recovery_owned(events, profile.session_gap_minutes as i64 * 60_000);
     let now_epoch_ms = current_epoch_ms()?;
     let scope_code = args.scope.as_str();
     let (scope_label, scoped_events) =
         select_scope_events(&events, &profile, scope_code, now_epoch_ms)?;
 
-    let pack = build_contractual_evidence_pack(
-        &report,
+    let pack = build_contractual_evidence_pack(ContractualEvidencePackInput {
+        report: &report,
         scope_code,
-        &scope_label,
-        &scoped_events,
-        &config.contract,
-        &profile,
-        include_verify,
-        now_epoch_ms,
-    )?;
+        scope_label: &scope_label,
+        scope_events: &scoped_events,
+        contract: &config.contract,
+        profile: &profile,
+        include_verify_events: include_verify,
+        generated_at_epoch_ms: now_epoch_ms,
+    })?;
     let rendered = serde_json::to_string_pretty(&pack)?;
     if let Some(path) = &args.output {
         if let Some(parent) = path.parent() {
@@ -239,21 +240,22 @@ pub(crate) async fn print_statement_export_bundle(
     .await?;
     let mut events = load_events(db, include_verify, None).await?;
     events.sort_by_key(|event| event.created_at_epoch_ms);
-    let events = reconcile_followup_recovery(&events, profile.session_gap_minutes as i64 * 60_000);
+    let events =
+        reconcile_followup_recovery_owned(events, profile.session_gap_minutes as i64 * 60_000);
     let now_epoch_ms = current_epoch_ms()?;
     let scope_code = args.scope.as_str();
     let (scope_label, scoped_events) =
         select_scope_events(&events, &profile, scope_code, now_epoch_ms)?;
-    let evidence_pack = build_contractual_evidence_pack(
-        &report,
+    let evidence_pack = build_contractual_evidence_pack(ContractualEvidencePackInput {
+        report: &report,
         scope_code,
-        &scope_label,
-        &scoped_events,
-        &config.contract,
-        &profile,
-        include_verify,
-        now_epoch_ms,
-    )?;
+        scope_label: &scope_label,
+        scope_events: &scoped_events,
+        contract: &config.contract,
+        profile: &profile,
+        include_verify_events: include_verify,
+        generated_at_epoch_ms: now_epoch_ms,
+    })?;
     let contractual_sources =
         build_contractual_sources_value(&report, &repo_root, scope_code, &scope_label);
     let statement_export_preview =

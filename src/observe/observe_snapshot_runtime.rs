@@ -27,10 +27,10 @@ pub(crate) async fn collect_snapshot_preview(cfg: &AppConfig) -> Result<Value> {
 pub(super) async fn collect_budget_snapshot_preview(cfg: &AppConfig) -> Result<Value> {
     let repo_root = discover_repo_root(None)?;
     let thread_id = codex_threads::current_thread_id_result()?;
-    if let Some(thread_id) = thread_id.as_deref() {
-        if let Some(snapshot) = load_shared_budget_snapshot_preview(&repo_root, Some(&thread_id)) {
-            return Ok(snapshot);
-        }
+    if let Some(thread_id) = thread_id.as_deref()
+        && let Some(snapshot) = load_shared_budget_snapshot_preview(&repo_root, Some(thread_id))
+    {
+        return Ok(snapshot);
     }
     collect_client_budget_snapshot_with_thread_hint(
         cfg,
@@ -176,10 +176,44 @@ async fn reconcile_visible_recent_thread_execctl_activity(
 }
 
 pub(super) async fn build_snapshot(cfg: &AppConfig, persist_snapshot: bool) -> Result<Value> {
+    super::observe_runtime_support::observe_refresh_profile_event("load_profile", "started");
     let profile = load_profile()?;
+    super::observe_runtime_support::observe_refresh_profile_event("load_profile", "completed");
+    super::observe_runtime_support::observe_refresh_profile_event("discover_repo_root", "started");
     let repo_root = discover_repo_root(None)?;
+    super::observe_runtime_support::observe_refresh_profile_event(
+        "discover_repo_root",
+        "completed",
+    );
+    super::observe_runtime_support::observe_refresh_profile_event("connect_admin", "started");
     let db = postgres::connect_admin(cfg).await?;
-    postgres::bootstrap_schema(&db, cfg).await?;
+    super::observe_runtime_support::observe_refresh_profile_event("connect_admin", "completed");
+    if !persist_snapshot && super::observe_runtime_support::observe_refresh_read_only_mode_enabled()
+    {
+        super::observe_runtime_support::observe_refresh_profile_event(
+            "read_only_schema_contract_check",
+            "started",
+        );
+        if !postgres::read_only_schema_contract_is_current(&db, cfg).await? {
+            anyhow::bail!(
+                "read-only observe profile refused to continue because the production schema contract is not current"
+            );
+        }
+        super::observe_runtime_support::observe_refresh_profile_event(
+            "read_only_schema_contract_check",
+            "completed",
+        );
+    } else {
+        super::observe_runtime_support::observe_refresh_profile_event(
+            "bootstrap_schema",
+            "started",
+        );
+        postgres::bootstrap_schema(&db, cfg).await?;
+        super::observe_runtime_support::observe_refresh_profile_event(
+            "bootstrap_schema",
+            "completed",
+        );
+    }
     if persist_snapshot {
         return with_postgres_advisory_lock(
             &db,
@@ -383,25 +417,6 @@ async fn build_snapshot_with_connected_admin_db(
         latest_repo_working_state_restore_payload(db, repo_root),
     )
     .await?;
-    let agent_scope_activity = timed_future(
-        &mut observe_refresh_stage_ms,
-        "agent_scope_activity",
-        token_budget::collect_agent_scope_activity_with_recent_client_threads(
-            db,
-            &recent_thread_records,
-        ),
-    )
-    .await?;
-    let active_agent_budget = timed_future(
-        &mut observe_refresh_stage_ms,
-        "active_agent_budget",
-        token_budget::collect_active_agent_live_budget_surface(
-            db,
-            repo_root,
-            &agent_scope_activity,
-        ),
-    )
-    .await?;
     let latest_degradation_verification = timed_future(
         &mut observe_refresh_stage_ms,
         "latest_degradation_verification",
@@ -414,42 +429,6 @@ async fn build_snapshot_with_connected_admin_db(
         postgres::latest_observability_snapshot(db, "continuity_verification"),
     )
     .await?;
-    let token_budget_report = if !persist_snapshot {
-        if let Some(thread_id) = codex_threads::current_thread_id_result()?
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if let Some(thread_bound_snapshot) = load_shared_thread_bound_budget_snapshot(
-                repo_root,
-                current_epoch_ms_u64(),
-                thread_id,
-            ) {
-                thread_bound_snapshot["token_budget_report"].clone()
-            } else {
-                timed_future(
-                    &mut observe_refresh_stage_ms,
-                    "token_budget_dashboard_report",
-                    token_budget::collect_dashboard_report(db),
-                )
-                .await?
-            }
-        } else {
-            timed_future(
-                &mut observe_refresh_stage_ms,
-                "token_budget_dashboard_report",
-                token_budget::collect_dashboard_report(db),
-            )
-            .await?
-        }
-    } else {
-        timed_future(
-            &mut observe_refresh_stage_ms,
-            "token_budget_dashboard_report",
-            token_budget::collect_dashboard_report(db),
-        )
-        .await?
-    };
     let artifact_cleanup_summary = timed_future(
         &mut observe_refresh_stage_ms,
         "artifact_cleanup_summary",
@@ -464,7 +443,7 @@ async fn build_snapshot_with_connected_admin_db(
         })
     });
 
-    let payload = json!({
+    let mut payload = json!({
         "captured_at_epoch_ms": captured_at_epoch_ms,
         "stack_name": cfg.stack_name,
         "thresholds": profile_thresholds_json(profile),
@@ -494,13 +473,17 @@ async fn build_snapshot_with_connected_admin_db(
         "cold_path_benchmark_progress": cold_path_benchmark_progress,
         "latest_working_state_restore": latest_working_state_restore,
         "latest_repo_working_state_restore": latest_repo_working_state_restore,
-        "agent_scope_activity": agent_scope_activity,
-        "active_agent_budget": active_agent_budget,
         "latest_degradation_verification": latest_degradation_verification,
         "latest_continuity_verification": latest_continuity_verification,
-        "token_budget_report": token_budget_report,
         "artifact_cleanup": artifact_cleanup_summary["artifact_cleanup"].clone(),
     });
+    let accuracy_proof_freshness = super::observe_sla_metrics::accuracy_proof_freshness_json(
+        &payload["latest_retrieval_accuracy"]["accuracy_verification"],
+        profile.accuracy.proof_max_age_hours,
+        current_epoch_ms_u64(),
+    );
+    payload["latest_retrieval_accuracy"]["accuracy_verification"]["proof_freshness"] =
+        accuracy_proof_freshness;
     let governance_surface = timed_future(
         &mut observe_refresh_stage_ms,
         "governance_surface",
@@ -517,53 +500,16 @@ async fn build_snapshot_with_connected_admin_db(
     let continuity_correctness_model = build_continuity_correctness_model(&payload)?;
     let regression_explain = regression_explain::build_regression_explain(&payload)?;
     let sla = evaluate_sla(&payload, profile);
-    let mut snapshot = json!({
-        "captured_at_epoch_ms": captured_at_epoch_ms,
-        "stack_name": cfg.stack_name,
-        "thresholds": payload["thresholds"].clone(),
-        "postgres": payload["postgres"].clone(),
-        "qdrant": payload["qdrant"].clone(),
-        "benchmark_qdrant": payload["benchmark_qdrant"].clone(),
-        "nats": payload["nats"].clone(),
-        "s3": payload["s3"].clone(),
-        "compatibility": payload["compatibility"].clone(),
-        "latest_index_project": payload["latest_index_project"].clone(),
-        "latest_retrieval_hot": payload["latest_retrieval_hot"].clone(),
-        "latest_retrieval_cold": payload["latest_retrieval_cold"].clone(),
-        "latest_retrieval_accuracy": payload["latest_retrieval_accuracy"].clone(),
-        "latest_retrieval_load_hot": payload["latest_retrieval_load_hot"].clone(),
-        "latest_retrieval_load_hot_raw": payload["latest_retrieval_load_hot_raw"].clone(),
-        "latest_retrieval_load_cold": payload["latest_retrieval_load_cold"].clone(),
-        "latest_retrieval_load_cold_raw": payload["latest_retrieval_load_cold_raw"].clone(),
-        "latest_token_benchmark": payload["latest_token_benchmark"].clone(),
-        "latest_procedural_benchmark": payload["latest_procedural_benchmark"].clone(),
-        "procedural_benchmark_history": payload["procedural_benchmark_history"].clone(),
-        "latest_memory_benchmark_score": payload["latest_memory_benchmark_score"].clone(),
-        "latest_memory_retrieval_semantic_evidence": payload["latest_memory_retrieval_semantic_evidence"].clone(),
-        "latest_memory_task_matrix": payload["latest_memory_task_matrix"].clone(),
-        "latest_mcp_task_matrix": payload["latest_mcp_task_matrix"].clone(),
-        "latest_mcp_task_matrix_raw_latest": payload["latest_mcp_task_matrix_raw_latest"].clone(),
-        "latest_cold_path_benchmark": payload["latest_cold_path_benchmark"].clone(),
-        "cold_path_benchmark_progress": payload["cold_path_benchmark_progress"].clone(),
-        "latest_working_state_restore": payload["latest_working_state_restore"].clone(),
-        "latest_repo_working_state_restore": payload["latest_repo_working_state_restore"].clone(),
-        "agent_scope_activity": payload["agent_scope_activity"].clone(),
-        "active_agent_budget": payload["active_agent_budget"].clone(),
-        "latest_degradation_verification": payload["latest_degradation_verification"].clone(),
-        "latest_continuity_verification": payload["latest_continuity_verification"].clone(),
-        "token_budget_report": payload["token_budget_report"].clone(),
-        "client_budget_guard": dashboard::current_session_budget_guard(&payload),
-        "artifact_cleanup": payload["artifact_cleanup"].clone(),
-        "observe_refresh": {
-            "total_ms": snapshot_started.elapsed().as_millis() as u64,
-            "stage_ms": observe_refresh_stage_ms,
-        },
-        "degradation_model": degradation_model,
-        "continuity_correctness_model": continuity_correctness_model,
-        "regression_explain": regression_explain,
-        "governance_surface": governance_surface,
-        "sla": sla,
+    let mut snapshot = payload;
+    snapshot["observe_refresh"] = json!({
+        "total_ms": snapshot_started.elapsed().as_millis() as u64,
+        "stage_ms": observe_refresh_stage_ms,
     });
+    snapshot["degradation_model"] = degradation_model;
+    snapshot["continuity_correctness_model"] = continuity_correctness_model;
+    snapshot["regression_explain"] = regression_explain;
+    snapshot["governance_surface"] = governance_surface;
+    snapshot["sla"] = sla;
     if let Some((project_code, namespace_code)) = observe_scope {
         snapshot["_observability"] = json!({
             "scope_project_code": project_code,

@@ -75,13 +75,13 @@ pub(super) async fn thread_bound_dashboard_payload(
         &state.bind,
         state.dashboard_refresh_ms,
     )?;
-    if payload.get("client_budget_live").is_none() {
-        if let Some(root) = payload.as_object_mut() {
-            root.insert(
-                "client_budget_live".to_string(),
-                dashboard::client_budget_live_payload(&snapshot),
-            );
-        }
+    if payload.get("client_budget_live").is_none()
+        && let Some(root) = payload.as_object_mut()
+    {
+        root.insert(
+            "client_budget_live".to_string(),
+            dashboard::client_budget_live_payload(&snapshot),
+        );
     }
     let cache = state.cache.read().await;
     Ok(attach_observe_cache_to_dashboard_payload(
@@ -164,8 +164,7 @@ pub(super) fn merge_thread_bound_client_budget_snapshot_into_base_snapshot(
                         base_outer["token_budget_report"]["statement_previews"].clone();
                     if let Some(statement_previews_object) =
                         merged_statement_previews.as_object_mut()
-                    {
-                        if token_budget_report["token_budget_report"]["statement_previews"]
+                        && token_budget_report["token_budget_report"]["statement_previews"]
                             ["current_session"]
                             .is_object()
                         {
@@ -176,7 +175,6 @@ pub(super) fn merge_thread_bound_client_budget_snapshot_into_base_snapshot(
                                     .clone(),
                             );
                         }
-                    }
                     merged_inner_object
                         .insert("statement_previews".to_string(), merged_statement_previews);
                 }

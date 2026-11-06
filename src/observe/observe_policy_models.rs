@@ -189,6 +189,74 @@ fn evaluate_accuracy_degradation_class(
         );
     }
     let captured_at = accuracy["captured_at_epoch_ms"].as_u64();
+    if accuracy["proof_freshness"].is_object()
+        && accuracy["proof_freshness"]["status"].as_str() != Some("fresh")
+    {
+        let freshness = &accuracy["proof_freshness"];
+        let last_known_state = match accuracy["verification_passed"].as_bool() {
+            Some(false) => "last_known_failed",
+            Some(true) => "last_known_passed",
+            None => "last_known_result_incomplete",
+        };
+        let leakage = accuracy[leakage_key]
+            .as_f64()
+            .or_else(|| accuracy[leakage_key].as_u64().map(|value| value as f64))
+            .unwrap_or(0.0);
+        let failed_invariants = invariant_names
+            .iter()
+            .filter(|name| {
+                accuracy["formal_invariants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| {
+                        item["name"].as_str() == Some(**name)
+                            && item["pass"].as_bool() == Some(false)
+                    })
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        let age_description = freshness["age_ms"]
+            .as_u64()
+            .map(|age_ms| format!("{} hours old", age_ms / (60 * 60 * 1000)))
+            .unwrap_or_else(|| "without a valid timestamp".to_string());
+        let known_violation = leakage > 0.0 || !failed_invariants.is_empty();
+        let current_status = if known_violation {
+            "critical"
+        } else {
+            "unknown"
+        };
+        let reason = if known_violation {
+            format!(
+                "Accuracy/isolation proof is stale ({age_description}), but the last known proof contained an unresolved isolation violation: leakage={leakage}, failed invariants={}. Keep the risk critical until a fresh proof confirms clearance.",
+                failed_invariants.join(", ")
+            )
+        } else {
+            format!(
+                "Accuracy/isolation proof is not fresh ({age_description}); {last_known_state}. Last known semantic_precision={}.",
+                accuracy["semantic_precision"]
+                    .as_f64()
+                    .map(|value| format!("{value:.3}"))
+                    .unwrap_or_else(|| "not available".to_string())
+            )
+        };
+        let mut result = degradation_class_value(
+            class_key,
+            entry,
+            current_status,
+            &reason,
+            Some("retrieval_accuracy"),
+            captured_at,
+            true,
+        );
+        result["last_known_state"] = json!(last_known_state);
+        result["last_known_verification_passed"] = accuracy["verification_passed"].clone();
+        result["last_known_semantic_precision"] = accuracy["semantic_precision"].clone();
+        result["last_known_leakage"] = json!(leakage);
+        result["last_known_failed_invariants"] = json!(failed_invariants);
+        result["proof_freshness"] = freshness.clone();
+        return result;
+    }
     let leakage = accuracy[leakage_key]
         .as_f64()
         .or_else(|| accuracy[leakage_key].as_u64().map(|value| value as f64))

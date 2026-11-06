@@ -153,7 +153,11 @@ use self::observe_retention::{
     run_retention_cleanup,
 };
 use self::observe_runtime_support::{timed_future, with_postgres_advisory_lock};
-pub(crate) use self::observe_server_runtime::serve_metrics;
+pub(crate) use self::observe_server_runtime::{
+    persist_periodic_auto_memory_extract, persist_periodic_client_limit_trend_analysis,
+    persist_periodic_import_packet_quarantine_resolution, persist_periodic_memory_consolidation,
+    run_periodic_artifact_cleanup, run_periodic_snapshot_retention_cleanup, serve_metrics,
+};
 #[cfg(test)]
 use self::observe_sla_metrics::benchmark_contamination_value;
 use self::observe_sla_metrics::{
