@@ -43,6 +43,10 @@ output/
 .codex
 .hermes/
 .playwright-cli/
+.opencode/
+opencode.json
+.chat2agent/
+graphify-out/
 
 # Vendor must stay self-contained in git even if nested files match generic ignore
 # patterns such as target/, output/ or .vscode/.
