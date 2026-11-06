@@ -193,15 +193,17 @@ fn tool_overhead_observed_stats(
                 .unwrap_or(0),
         );
     };
-    let target_events = tool_overhead_target_events(events, assistant_scope);
-    let observed_live_events = target_events
-        .iter()
-        .filter(|event| event.tool_overhead_tokens.is_some())
-        .count() as u64;
-    let observed_tokens = target_events
-        .iter()
-        .filter_map(|event| event.tool_overhead_tokens)
-        .sum::<u64>();
+    let mut observed_live_events = 0_u64;
+    let mut observed_tokens = 0_u64;
+    for event in events {
+        if !is_tool_overhead_target_event(event, assistant_scope) {
+            continue;
+        }
+        if let Some(tokens) = event.tool_overhead_tokens {
+            observed_live_events = observed_live_events.saturating_add(1);
+            observed_tokens = observed_tokens.saturating_add(tokens);
+        }
+    }
     (observed_live_events, observed_tokens)
 }
 
@@ -334,31 +336,35 @@ pub(crate) fn client_limit_component_target_live_events(
         .unwrap_or(live_events_count)
 }
 
-fn tool_overhead_target_events<'a>(
-    events: &'a [TokenBudgetEvent],
+fn is_tool_overhead_target_event(
+    event: &TokenBudgetEvent,
     assistant_scope: Option<&AssistantGenerationScopeObservation>,
-) -> Vec<&'a TokenBudgetEvent> {
-    events
-        .iter()
-        .filter(|event| {
-            if !is_client_limit_component_target_event("tool_overhead_outside_retrieval", event) {
-                return false;
-            }
-            if is_legacy_continuity_bootstrap_context_pack(event) {
-                return false;
-            }
-            let Some(scope) = assistant_scope else {
-                return true;
-            };
-            let Some(context_pack_id) = event_context_pack_id(event) else {
-                return true;
-            };
-            !(scope
-                .helper_only_non_model_visible_context_pack_ids
-                .contains(&context_pack_id)
-                && !event_has_model_visible_with_amai_tokens(event))
-        })
-        .collect()
+) -> bool {
+    if !is_client_limit_component_target_event("tool_overhead_outside_retrieval", event) {
+        return false;
+    }
+    if is_legacy_continuity_bootstrap_context_pack(event) {
+        return false;
+    }
+    let Some(scope) = assistant_scope else {
+        return true;
+    };
+    let context_pack_id = event
+        .context_pack_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let value = event.correlation_id.trim();
+            (!value.is_empty() && value != event.event_id).then_some(value)
+        });
+    let Some(context_pack_id) = context_pack_id else {
+        return true;
+    };
+    !(scope
+        .helper_only_non_model_visible_context_pack_ids
+        .contains(context_pack_id)
+        && !event_has_model_visible_with_amai_tokens(event))
 }
 
 pub(crate) fn tool_overhead_observation_source_status(
@@ -377,32 +383,50 @@ pub(crate) fn tool_overhead_observation_source_status(
             "note": "Без live events этот слой не может показать, какие retrieval context packs ещё не получили tool_overhead whole-cycle attach."
         });
     };
-    let target_events = tool_overhead_target_events(events, assistant_scope);
-    let observed_live_events = target_events
+    // Do not retain a Vec of every target or missing event merely to count/group them.
+    // The output only requires counters, per-key aggregates, and the first eight IDs.
+    let mut target_events = 0_usize;
+    let mut observed_live_events = 0_u64;
+    let mut missing_events = 0_usize;
+    let mut irrecoverable_missing_live_events = 0_u64;
+    let mut missing_context_pack_id_sample = Vec::with_capacity(8);
+    let mut missing_source_states = BTreeMap::<&str, u64>::new();
+    let mut missing_classes = BTreeMap::<(&str, &str, &str, &str), u64>::new();
+    for event in events
         .iter()
-        .filter(|event| event.tool_overhead_tokens.is_some())
-        .count() as u64;
-    let missing_events = target_events
-        .iter()
-        .filter(|event| event.tool_overhead_tokens.is_none())
-        .copied()
-        .collect::<Vec<_>>();
-    let mut missing_source_states = BTreeMap::<String, u64>::new();
-    let mut missing_classes = BTreeMap::<(String, String, String, String), u64>::new();
-    for event in &missing_events {
+        .filter(|event| is_tool_overhead_target_event(event, assistant_scope))
+    {
+        target_events = target_events.saturating_add(1);
+        if event.tool_overhead_tokens.is_some() {
+            observed_live_events = observed_live_events.saturating_add(1);
+            continue;
+        }
+        missing_events = missing_events.saturating_add(1);
+        if event
+            .tool_overhead_source
+            .as_ref()
+            .and_then(|value| value["state"].as_str())
+            .is_some_and(is_irrecoverable_tool_overhead_source_state)
+        {
+            irrecoverable_missing_live_events = irrecoverable_missing_live_events.saturating_add(1);
+        }
+        if missing_context_pack_id_sample.len() < 8 {
+            if let Some(context_pack_id) = event_context_pack_id(event) {
+                missing_context_pack_id_sample.push(context_pack_id);
+            }
+        }
         let key = (
-            event.source_kind.clone(),
-            event.namespace.clone(),
-            event.query_type.clone(),
-            event.target_kind.clone(),
+            event.source_kind.as_str(),
+            event.namespace.as_str(),
+            event.query_type.as_str(),
+            event.target_kind.as_str(),
         );
         *missing_classes.entry(key).or_default() += 1;
         let state = event
             .tool_overhead_source
             .as_ref()
             .and_then(|value| value["state"].as_str())
-            .unwrap_or("source_state_unknown")
-            .to_string();
+            .unwrap_or("source_state_unknown");
         *missing_source_states.entry(state).or_default() += 1;
     }
     let mut missing_class_sample = missing_classes
@@ -450,30 +474,20 @@ pub(crate) fn tool_overhead_observation_source_status(
             .cmp(&left["count"].as_u64())
             .then_with(|| left["state"].as_str().cmp(&right["state"].as_str()))
     });
-    let irrecoverable_missing_live_events = missing_events
-        .iter()
-        .filter(|event| {
-            event
-                .tool_overhead_source
-                .as_ref()
-                .and_then(|value| value["state"].as_str())
-                .is_some_and(is_irrecoverable_tool_overhead_source_state)
-        })
-        .count() as u64;
     let recoverable_missing_live_events =
-        (missing_events.len() as u64).saturating_sub(irrecoverable_missing_live_events);
-    let recoverability_state = if missing_events.is_empty() {
+        (missing_events as u64).saturating_sub(irrecoverable_missing_live_events);
+    let recoverability_state = if missing_events == 0 {
         "not_applicable"
     } else if irrecoverable_missing_live_events == 0 {
         "missing_scope_recoverability_unknown"
-    } else if irrecoverable_missing_live_events == missing_events.len() as u64 {
+    } else if irrecoverable_missing_live_events == missing_events as u64 {
         "source_loss_irrecoverable"
     } else {
         "mixed_recoverable_and_irrecoverable"
     };
-    let gap_semantics = if target_events.is_empty() {
+    let gap_semantics = if target_events == 0 {
         "not_applicable"
-    } else if missing_events.is_empty() {
+    } else if missing_events == 0 {
         "fully_materialized"
     } else if irrecoverable_missing_live_events == 0 {
         "recoverable_measurement_lag_only"
@@ -485,29 +499,25 @@ pub(crate) fn tool_overhead_observation_source_status(
 
     json!({
         "source_kind": "context_pack_payload_attach_v1",
-        "state": if target_events.is_empty() {
+        "state": if target_events == 0 {
             "no_tool_overhead_target_scope"
-        } else if missing_events.is_empty() {
+        } else if missing_events == 0 {
             "tool_overhead_source_covers_missing_scope"
-        } else if irrecoverable_missing_live_events == missing_events.len() as u64 {
+        } else if irrecoverable_missing_live_events == missing_events as u64 {
             "tool_overhead_irrecoverable_debt_only"
         } else {
             "tool_overhead_source_partial_scope_overlap"
         },
-        "target_live_events": target_events.len(),
+        "target_live_events": target_events,
         "observed_live_events": observed_live_events,
-        "missing_live_events": missing_events.len(),
+        "missing_live_events": missing_events,
         "recoverability_state": recoverability_state,
         "gap_semantics": gap_semantics,
         "irrecoverable_missing_live_events": irrecoverable_missing_live_events,
         "recoverable_missing_live_events": recoverable_missing_live_events,
         "missing_source_state_sample": missing_source_state_sample.into_iter().take(8).collect::<Vec<_>>(),
         "missing_class_sample": missing_class_sample.into_iter().take(8).collect::<Vec<_>>(),
-        "missing_context_pack_id_sample": missing_events
-            .iter()
-            .filter_map(|event| event_context_pack_id(event))
-            .take(8)
-            .collect::<Vec<_>>(),
+        "missing_context_pack_id_sample": missing_context_pack_id_sample,
         "note": "Этот слой показывает, какие retrieval live events ещё не получили whole-cycle tool_overhead attach после payload-based sync, как они сгруппированы по классам, и есть ли среди них irrecoverable source-loss без stored context pack payload."
     })
 }
@@ -811,7 +821,8 @@ fn baseline_component_semantics(
             .into_iter()
             .flatten()
             .find(|event| {
-                event.target_kind == "continuity_restore"
+                event.traffic_class == "live"
+                    && event.target_kind == "continuity_restore"
                     && event
                         .pre_amai_baseline_source
                         .as_ref()
@@ -877,14 +888,12 @@ pub(crate) fn build_client_limit_baseline_equivalence(
                 } else {
                     (None, "whole_cycle_observation_incomplete", None)
                 };
-            if target_live_events_count == 0 {
-                // Non-applicable components must not leak into missing baseline debt.
-            } else if whole_cycle_observed_complete && baseline_measured_tokens.is_some() {
-                measured_baseline_components.push(code.to_string());
-            } else if !whole_cycle_observed_complete {
-                missing_baseline_components.push(code.to_string());
-            } else {
-                missing_baseline_components.push(code.to_string());
+            if target_live_events_count > 0 {
+                if whole_cycle_observed_complete && baseline_measured_tokens.is_some() {
+                    measured_baseline_components.push(code.to_string());
+                } else {
+                    missing_baseline_components.push(code.to_string());
+                }
             }
             if code == "continuity_restore_outside_retrieval"
                 && target_live_events_count > 0
@@ -1044,7 +1053,8 @@ pub(crate) fn build_client_limit_pre_amai_baseline_source_status(
     let requires_truthful_pre_amai_baseline =
         explicit_boundary_surface["state"].as_str() == Some("amai_continuity_boundary");
     let materialized = events.into_iter().flatten().any(|event| {
-        event.target_kind == "continuity_restore"
+        event.traffic_class == "live"
+            && event.target_kind == "continuity_restore"
             && event
                 .pre_amai_baseline_source
                 .as_ref()

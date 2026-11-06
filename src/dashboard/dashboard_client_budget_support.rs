@@ -724,9 +724,7 @@ pub(super) fn decorate_host_current_thread_control_surface(
         None
     } else if let Some(summary) = feedback_summary.filter(|value| !value.trim().is_empty()) {
         Some(summary.to_string())
-    } else if surface_exhausted_after_verified_failure {
-        effect["verdict_summary"].as_str().map(str::to_string)
-    } else if measurement_pending {
+    } else if surface_exhausted_after_verified_failure || measurement_pending {
         effect["verdict_summary"].as_str().map(str::to_string)
     } else {
         Some("Same-thread control уже запрошен для этого giant thread. Сначала дождись измеримого effect.".to_string())
@@ -915,12 +913,14 @@ pub(super) fn client_budget_target_shortfall_sentence(
     )
 }
 
+#[cfg(test)]
 pub(super) fn allowed_client_budget_target_values() -> Vec<u64> {
     (0..=working_state::MAX_CLIENT_BUDGET_TARGET_PERCENT)
         .step_by(working_state::CLIENT_BUDGET_TARGET_STEP_PERCENT as usize)
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn client_budget_target_chat_command(target_percent: u64) -> String {
     format!("экономия_{target_percent}%")
 }
@@ -1225,10 +1225,10 @@ fn observed_client_limit_hourly_burn_classification(
     }
 }
 
-pub(crate) fn client_turn_pressure_display_status_label<'a>(
-    status_label: &'a str,
+pub(crate) fn client_turn_pressure_display_status_label(
+    status_label: &str,
     same_thread_compaction_preferred: bool,
-) -> &'a str {
+) -> &str {
     if same_thread_compaction_preferred {
         match status_label {
             "новый чат нужен сейчас" => "сожми текущий чат сейчас",
@@ -1710,6 +1710,7 @@ pub(super) fn client_live_limit_metric_row(client_live_meter: &Value) -> Option<
     ))
 }
 
+#[cfg(test)]
 pub(super) fn client_limit_hourly_burn_metric_row(
     hourly_burn: &Value,
     client_budget_target_percent: u64,
@@ -1858,9 +1859,10 @@ pub(super) fn client_limit_hourly_burn_metric_row(
                 format!("{} · tempo {}", reply_prefix, format_percent(projected)),
                 Some(tooltip.as_str()),
             );
-            if let Some(root) = row.as_object_mut() {
-                if let Some((value_prefix, value_suffix)) = selector_value_parts {
-                    root.insert(
+            if let Some(root) = row.as_object_mut()
+                && let Some((value_prefix, value_suffix)) = selector_value_parts
+            {
+                root.insert(
                         "target_selector".to_string(),
                         json!({
                             "current_target_percent": client_budget_target_percent,
@@ -1899,7 +1901,6 @@ pub(super) fn client_limit_hourly_burn_metric_row(
                                 host_current_thread_control_ack_intro,
                         }),
                     );
-                }
             }
             Some(row)
         }
@@ -2065,7 +2066,7 @@ mod tests {
             "current_thread_bound": true,
             "client_turn_total_tokens": 133419,
             "latest_model_context_window": 258400,
-            "context_used_percent": 51.633359133126934,
+            "context_used_percent": 51.633_359_133_126_94,
             "ended_at_epoch_ms": 1774625102000u64
         });
         let row = client_live_context_metric_row(&meter).expect("context row");
@@ -3965,7 +3966,7 @@ mod tests {
             json!("critical_regrowth_try_overlay")
         );
         assert_eq!(effect["command_id"], json!("thread-overlay-open-current"));
-        assert_eq!(same_thread_preferred, true);
+        assert!(same_thread_preferred);
     }
 
     #[test]
@@ -4046,7 +4047,7 @@ mod tests {
                 &client_live_meter,
                 &host_context_compaction,
             );
-        assert_eq!(same_thread_preferred, false);
+        assert!(!same_thread_preferred);
         assert_eq!(effect["rotate_fallback_recommended"], json!(true));
         assert_eq!(effect["full_scale_client_burn_worsened"], json!(true));
         assert_eq!(effect["retry_allowed"], json!(false));
@@ -4130,7 +4131,7 @@ mod tests {
                 &client_live_meter,
                 &host_context_compaction,
             );
-        assert_eq!(same_thread_preferred, true);
+        assert!(same_thread_preferred);
         assert_eq!(effect["rotate_fallback_recommended"], json!(true));
         assert_eq!(effect["full_scale_client_burn_worsened"], json!(true));
         assert_eq!(effect["material_compaction_gain_observed"], json!(true));
@@ -4209,7 +4210,7 @@ mod tests {
                 &client_live_meter,
                 &host_context_compaction,
             );
-        assert_eq!(same_thread_preferred, true);
+        assert!(same_thread_preferred);
         assert_eq!(effect["rotate_fallback_recommended"], json!(true));
         assert_eq!(
             effect["verified_host_compaction_observed_after_feedback"],
@@ -4249,7 +4250,7 @@ mod tests {
                 &client_live_meter,
                 &host_context_compaction,
             );
-        assert_eq!(same_thread_preferred, true);
+        assert!(same_thread_preferred);
     }
 
     #[test]

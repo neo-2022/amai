@@ -61,6 +61,7 @@ fn evaluate_startup_execution_gate_consistency(
     gate_contract: &Value,
 ) -> Option<bool> {
     let action_kind = summary["startup_next_action"]["action_kind"].as_str();
+    let gate_action_kind = startup_execution_gate["action_kind"].as_str();
     let lease_owner_state = summary["execctl_active_lease"]["lease_owner_state"].as_str();
     let required_return_task_field_present = Some(
         summary
@@ -86,12 +87,34 @@ fn evaluate_startup_execution_gate_consistency(
         startup_execution_gate["required_task_set_present"].as_bool();
     let gate_must_preserve_required_task_set =
         startup_execution_gate["must_preserve_required_task_set"].as_bool();
-    let blocking = startup_execution_gate["blocking"].as_bool();
-    let required_return_task_headline = summary["required_return_task"]["headline"].as_str();
-    let required_return_task_next_step = summary["required_return_task"]["next_step"].as_str();
     let required_task_set_count = summary["required_task_set"]
         .as_array()
         .map(|items| items.len() as u64);
+    let required_task_refs_count = summary["required_task_refs"]
+        .as_array()
+        .map(|items| items.len() as u64);
+    let gate_required_task_refs_count = startup_execution_gate["required_task_refs_count"].as_u64();
+    let gate_required_task_refs_present = startup_execution_gate["required_task_refs_present"].as_bool();
+    let gate_must_preserve_required_task_refs =
+        startup_execution_gate["must_preserve_required_task_refs"].as_bool();
+    let required_task_refs_integrity_status = summary["required_task_refs_integrity"]["status"]
+        .as_str();
+    let required_task_refs_graph_status = summary["required_task_refs_integrity"]["graph_validation"]["status"]
+        .as_str();
+    let required_task_refs_valid = required_task_refs_count.is_some_and(|count| count > 0)
+        && required_task_refs_integrity_status == Some("resolved")
+        && required_task_refs_graph_status == Some("valid");
+    let required_return_worklist_nonempty = required_task_set_count.is_some_and(|count| count > 0)
+        || required_task_refs_valid;
+    let gate_required_task_refs_integrity_status =
+        startup_execution_gate["required_task_refs_integrity_status"].as_str();
+    let gate_required_task_refs_graph_validation_status =
+        startup_execution_gate["required_task_refs_graph_validation_status"].as_str();
+    let gate_required_return_worklist_nonempty =
+        startup_execution_gate["required_return_worklist_nonempty"].as_bool();
+    let blocking = startup_execution_gate["blocking"].as_bool();
+    let required_return_task_headline = summary["required_return_task"]["headline"].as_str();
+    let required_return_task_next_step = summary["required_return_task"]["next_step"].as_str();
     let gate_enforcement = &gate_contract["startup_execution_gate_enforcement"];
     let resume_enforcement = &gate_contract["resume_enforcement"];
     let previous_session_owner_value = resume_enforcement["previous_session_owner_value"]
@@ -119,6 +142,9 @@ fn evaluate_startup_execution_gate_consistency(
             Some(blocking_value),
         ) => {
             let mut ok = true;
+            if gate_action_kind != Some(startup_action_kind) {
+                ok = false;
+            }
             if gate_enforcement["blocking_true_requires_must_follow"].as_bool() == Some(true)
                 && blocking_value
                 && !must_follow
@@ -171,17 +197,37 @@ fn evaluate_startup_execution_gate_consistency(
             {
                 ok = false;
             }
-            if startup_action_kind == required_action_kind {
-                if required_return_task_field_present != Some(true)
+            if required_task_refs_count.is_none()
+                || gate_required_task_refs_count != required_task_refs_count
+                || gate_required_task_refs_present != required_task_refs_count.map(|count| count > 0)
+                || gate_must_preserve_required_task_refs != required_task_refs_count.map(|count| count > 0)
+                || gate_required_task_refs_integrity_status != required_task_refs_integrity_status
+                || gate_required_task_refs_graph_validation_status != required_task_refs_graph_status
+                || gate_required_return_worklist_nonempty != Some(required_return_worklist_nonempty)
+            {
+                ok = false;
+            }
+            if required_task_refs_integrity_status == Some("blocked")
+                || (required_task_refs_count.is_some_and(|count| count > 0)
+                    && !required_task_refs_valid)
+            {
+                ok = false;
+            }
+            if startup_action_kind == required_action_kind
+                && (required_return_task_field_present != Some(true)
                     || !gate_required_return_present
                     || required_return_task_headline.is_none()
                     || required_return_task_next_step.is_none()
                     || gate_required_return_task_headline != required_return_task_headline
                     || gate_required_return_task_next_step != required_return_task_next_step
-                    || !blocking_value
-                {
-                    ok = false;
-                }
+                    || !blocking_value)
+            {
+                ok = false;
+            }
+            if startup_action_kind == required_action_kind && !required_return_worklist_nonempty {
+                // A consistent count=0/present=false tuple is still an invalid return contract:
+                // the mandatory work list or structured task references must not silently disappear.
+                ok = false;
             }
             if lease_owner_state == Some(previous_session_owner_value)
                 && resume_enforcement["previous_session_owner_must_follow_startup_next_action"]
@@ -235,6 +281,8 @@ pub(crate) fn inspect_startup_runtime_state(repo_root: &Path) -> Result<StartupR
             required_task_set_count_consistent: None,
             required_task_set_presence_consistent: None,
             must_preserve_required_task_set_consistent: None,
+            required_task_set_nonempty_when_resume_required: None,
+            gate_action_kind_matches_summary: None,
             required_action_kind_when_resume_required: None,
             no_silent_drop: None,
             artifact_gate_semantics_consistent_present: None,
@@ -404,6 +452,24 @@ fn inspect_startup_runtime_state_artifact_payload(
         payload["startup_execution_gate"]["required_action_kind_when_resume_required"]
             .as_str()
             .map(ToOwned::to_owned);
+    let required_task_set_nonempty_when_resume_required = match (
+        action_kind.as_deref(),
+        required_action_kind_when_resume_required.as_deref(),
+        required_task_set_count,
+    ) {
+        (Some(action), Some(required_action), Some(count)) if action == required_action => {
+            Some(count > 0)
+        }
+        (Some(_), Some(_), Some(_)) => Some(true),
+        _ => Some(false),
+    };
+    let gate_action_kind_matches_summary = match (
+        action_kind.as_deref(),
+        payload["startup_execution_gate"]["action_kind"].as_str(),
+    ) {
+        (Some(summary_action), Some(gate_action)) => Some(summary_action == gate_action),
+        _ => Some(false),
+    };
     let no_silent_drop = payload["startup_execution_gate"]["no_silent_drop"].as_bool();
     let gate_semantics_consistent = evaluate_startup_execution_gate_consistency(
         summary,
@@ -453,6 +519,8 @@ fn inspect_startup_runtime_state_artifact_payload(
         || required_task_set_count_consistent != Some(true)
         || required_task_set_presence_consistent != Some(true)
         || must_preserve_required_task_set_consistent != Some(true)
+        || required_task_set_nonempty_when_resume_required != Some(true)
+        || gate_action_kind_matches_summary != Some(true)
         || required_action_kind_when_resume_required.is_none()
         || no_silent_drop.is_none()
         || artifact_gate_semantics_consistent_present != Some(true)
@@ -499,6 +567,8 @@ fn inspect_startup_runtime_state_artifact_payload(
         required_task_set_count_consistent,
         required_task_set_presence_consistent,
         must_preserve_required_task_set_consistent,
+        required_task_set_nonempty_when_resume_required,
+        gate_action_kind_matches_summary,
         required_action_kind_when_resume_required,
         no_silent_drop,
         artifact_gate_semantics_consistent_present,
@@ -639,6 +709,14 @@ pub(crate) fn print_startup_runtime_state(args: &ContinuityStartupStateArgs) -> 
         format_optional_bool(audit.must_preserve_required_task_set_consistent)
     );
     println!(
+        "required_task_set_nonempty_when_resume_required: {}",
+        format_optional_bool(audit.required_task_set_nonempty_when_resume_required)
+    );
+    println!(
+        "gate_action_kind_matches_summary: {}",
+        format_optional_bool(audit.gate_action_kind_matches_summary)
+    );
+    println!(
         "required_action_kind_when_resume_required: {}",
         audit
             .required_action_kind_when_resume_required
@@ -712,6 +790,8 @@ pub(super) fn startup_runtime_state_audit_json(
         "required_task_set_count_consistent": audit.required_task_set_count_consistent,
         "required_task_set_presence_consistent": audit.required_task_set_presence_consistent,
         "must_preserve_required_task_set_consistent": audit.must_preserve_required_task_set_consistent,
+        "required_task_set_nonempty_when_resume_required": audit.required_task_set_nonempty_when_resume_required,
+        "gate_action_kind_matches_summary": audit.gate_action_kind_matches_summary,
         "required_action_kind_when_resume_required": audit.required_action_kind_when_resume_required,
         "no_silent_drop": audit.no_silent_drop,
         "artifact_gate_semantics_consistent_present": audit.artifact_gate_semantics_consistent_present,
@@ -803,6 +883,8 @@ pub(super) fn build_startup_runtime_state_cli_json(
         "required_task_set_count_consistent": runtime_state["required_task_set_count_consistent"].clone(),
         "required_task_set_presence_consistent": runtime_state["required_task_set_presence_consistent"].clone(),
         "must_preserve_required_task_set_consistent": runtime_state["must_preserve_required_task_set_consistent"].clone(),
+        "required_task_set_nonempty_when_resume_required": runtime_state["required_task_set_nonempty_when_resume_required"].clone(),
+        "gate_action_kind_matches_summary": runtime_state["gate_action_kind_matches_summary"].clone(),
     });
     json!({
         "startup_runtime_state": runtime_state,
@@ -982,36 +1064,35 @@ pub(super) fn compact_startup_runtime_state_lineage(lineage: &Value) -> Value {
             "lineage_model_version",
         ],
     );
-    if let Some(nodes) = source.get("nodes").and_then(Value::as_array) {
-        if !nodes.is_empty() {
-            compact.insert("nodes_total".to_string(), Value::from(nodes.len() as u64));
-            if let Some(authoritative_headline) = nodes.iter().find_map(|node| {
-                (node["authoritative"].as_bool() == Some(true))
-                    .then(|| node["headline"].as_str())
-                    .flatten()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-            }) {
-                compact.insert(
-                    "authoritative_headline".to_string(),
-                    Value::from(authoritative_headline),
-                );
-            }
-        }
-    }
-    if let Some(edges) = source.get("edges").and_then(Value::as_array) {
-        if !edges.is_empty() {
-            compact.insert("edges_total".to_string(), Value::from(edges.len() as u64));
-        }
-    }
-    if let Some(supporting_event_ids) = source.get("supporting_event_ids").and_then(Value::as_array)
+    if let Some(nodes) = source.get("nodes").and_then(Value::as_array)
+        && !nodes.is_empty()
     {
-        if !supporting_event_ids.is_empty() {
+        compact.insert("nodes_total".to_string(), Value::from(nodes.len() as u64));
+        if let Some(authoritative_headline) = nodes.iter().find_map(|node| {
+            (node["authoritative"].as_bool() == Some(true))
+                .then(|| node["headline"].as_str())
+                .flatten()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        }) {
             compact.insert(
-                "supporting_event_count".to_string(),
-                Value::from(supporting_event_ids.len() as u64),
+                "authoritative_headline".to_string(),
+                Value::from(authoritative_headline),
             );
         }
+    }
+    if let Some(edges) = source.get("edges").and_then(Value::as_array)
+        && !edges.is_empty()
+    {
+        compact.insert("edges_total".to_string(), Value::from(edges.len() as u64));
+    }
+    if let Some(supporting_event_ids) = source.get("supporting_event_ids").and_then(Value::as_array)
+        && !supporting_event_ids.is_empty()
+    {
+        compact.insert(
+            "supporting_event_count".to_string(),
+            Value::from(supporting_event_ids.len() as u64),
+        );
     }
     Value::Object(compact)
 }
@@ -1108,15 +1189,30 @@ fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
     let required_task_set_count = payload["chat_start_restore"]["required_task_set"]
         .as_array()
         .map(|items| items.len());
+    let required_task_refs = payload["chat_start_restore"]["required_task_refs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let required_task_refs_count = required_task_refs.len();
+    let required_task_refs_integrity = &payload["chat_start_restore"]["required_task_refs_integrity"];
+    let required_task_refs_integrity_status = required_task_refs_integrity["status"]
+        .as_str()
+        .unwrap_or("unknown");
+    let required_task_refs_graph_validation_status = required_task_refs_integrity["graph_validation"]["status"]
+        .as_str()
+        .unwrap_or("not_checked");
+    let required_task_refs_are_valid = required_task_refs_count > 0
+        && required_task_refs_integrity_status == "resolved"
+        && required_task_refs_graph_validation_status == "valid";
+    let required_return_worklist_nonempty = required_task_set_count.unwrap_or(0) > 0
+        || required_task_refs_are_valid;
     let must_follow = if lease_owner_state == Some(previous_session_owner_value) {
         Some(true)
-    } else if let Some(blocking_value) = blocking {
-        Some(
-            blocking_value
-                || (must_resume_before_unrelated && action_kind == Some(required_action_kind)),
-        )
     } else {
-        None
+        blocking.map(|blocking_value| {
+            blocking_value
+                || (must_resume_before_unrelated && action_kind == Some(required_action_kind))
+        })
     };
     let unrelated_work_allowed = must_follow.map(|value| !value);
 
@@ -1137,6 +1233,12 @@ fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
         ),
         "required_task_set_present": required_task_set_count.map(|count| count > 0),
         "must_preserve_required_task_set": required_task_set_count.map(|count| count > 0),
+        "required_task_refs_count": required_task_refs_count,
+        "required_task_refs_present": required_task_refs_count > 0,
+        "required_task_refs_integrity_status": required_task_refs_integrity_status,
+        "required_task_refs_graph_validation_status": required_task_refs_graph_validation_status,
+        "must_preserve_required_task_refs": required_task_refs_count > 0,
+        "required_return_worklist_nonempty": required_return_worklist_nonempty,
         "lease_owner_state": lease_owner_state,
         "must_follow_startup_next_action": must_follow,
         "unrelated_work_allowed": unrelated_work_allowed,
@@ -1152,13 +1254,97 @@ fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_optional_bool, format_text_for_human};
+    use super::{
+        evaluate_startup_execution_gate_consistency, format_optional_bool, format_text_for_human,
+    };
+    use serde_json::json;
 
     #[test]
     fn format_optional_bool_preserves_missing_state_for_human_output() {
         assert_eq!(format_optional_bool(Some(true)), "true");
         assert_eq!(format_optional_bool(Some(false)), "false");
         assert_eq!(format_optional_bool(None), "n/a");
+    }
+
+    #[test]
+    fn gate_consistency_rejects_resume_required_with_empty_required_task_set_even_when_flags_match() {
+        let contract = crate::mcp::project_chat_startup_contract();
+        let summary = json!({
+            "startup_next_action": { "action_kind": "resume_required_return_task" },
+            "execctl_active_lease": { "lease_owner_state": "current_session_owner" },
+            "required_return_task": {
+                "headline": "Resume the required parent task",
+                "next_step": "Process child task A, then child task B"
+            },
+            "required_task_set": [],
+            "prompt_text": "Read the authoritative startup prompt first"
+        });
+        let gate = json!({
+            "action_kind": "resume_required_return_task",
+            "must_follow_startup_next_action": true,
+            "unrelated_work_allowed": false,
+            "must_read_prompt_text_before_reply": true,
+            "required_action_kind_when_resume_required": "resume_required_return_task",
+            "no_silent_drop": true,
+            "required_return_task_present": true,
+            "required_return_task_headline": "Resume the required parent task",
+            "required_return_task_next_step": "Process child task A, then child task B",
+            "required_task_set_count": 0,
+            "required_task_set_present": false,
+            "must_preserve_required_task_set": false,
+            "blocking": true
+        });
+
+        assert_eq!(
+            evaluate_startup_execution_gate_consistency(&summary, &gate, Some(true), &contract),
+            Some(false),
+            "a zero-length required task set must fail closed even when the presence/count flags agree"
+        );
+
+        let mut nonempty_summary = summary;
+        nonempty_summary["required_task_set"] = json!(["mandatory child A", "mandatory child B"]);
+        let mut nonempty_gate = gate;
+        nonempty_gate["required_task_set_count"] = json!(2);
+        nonempty_gate["required_task_set_present"] = json!(true);
+        nonempty_gate["must_preserve_required_task_set"] = json!(true);
+        assert_eq!(
+            evaluate_startup_execution_gate_consistency(
+                &nonempty_summary,
+                &nonempty_gate,
+                Some(true),
+                &contract,
+            ),
+            Some(true),
+            "the narrow guard must allow a consistent nonempty mandatory task list"
+        );
+
+        let mut mismatched_gate = nonempty_gate.clone();
+        mismatched_gate["action_kind"] = json!("continue_active_workline");
+        assert_eq!(
+            evaluate_startup_execution_gate_consistency(
+                &nonempty_summary,
+                &mismatched_gate,
+                Some(true),
+                &contract,
+            ),
+            Some(false),
+            "the summary action and gate action must not diverge"
+        );
+
+        for malformed in [json!(null), json!("not-an-array")] {
+            let mut malformed_summary = nonempty_summary.clone();
+            malformed_summary["required_task_set"] = malformed;
+            assert_eq!(
+                evaluate_startup_execution_gate_consistency(
+                    &malformed_summary,
+                    &nonempty_gate,
+                    Some(true),
+                    &contract,
+                ),
+                Some(false),
+                "missing or malformed required_task_set must fail closed"
+            );
+        }
     }
 
     #[test]

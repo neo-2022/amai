@@ -1,15 +1,16 @@
 use crate::cli::{
     ContextPackArgs, ContinuityStartupArgs, McpConfigArgs, VerifyMcpArgs, VerifyMcpScope,
-    VerifyMemoryMatrixArgs, VerifyTokenBenchmarkArgs,
+    VerifyMemoryMatrixArgs,
 };
 use crate::{
     benchmark_matrix, compatibility, config, continuity, memory_task_matrix, observe, postgres,
-    profiles, retrieval, token_budget, verify, working_state,
+    profiles, retrieval, verify, working_state,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -106,35 +107,109 @@ pub async fn serve(cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn config_write_allowed_root<'a>(args: &'a McpConfigArgs, output: &Path) -> Option<&'a Path> {
+    let root = args.project_root.as_deref()?;
+    let absolute_output = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(output)
+    };
+    absolute_output.starts_with(root).then_some(root)
+}
+
+fn atomic_write_config(args: &McpConfigArgs, path: &Path, contents: &[u8]) -> Result<()> {
+    crate::atomic_file::replace(path, contents, 0o600, config_write_allowed_root(args, path))
+}
+
 pub fn write_client_config(args: &McpConfigArgs) -> Result<()> {
+    write_client_config_inner(args, None, false, false).map(|_| ())
+}
+
+pub fn write_client_config_guarded(
+    args: &McpConfigArgs,
+    expected_fingerprint: Option<&str>,
+    expect_server_absent: bool,
+) -> Result<String> {
+    write_client_config_inner(args, expected_fingerprint, expect_server_absent, true)?
+        .ok_or_else(|| anyhow!("guarded MCP config write did not produce a server fingerprint"))
+}
+
+fn write_client_config_inner(
+    args: &McpConfigArgs,
+    expected_fingerprint: Option<&str>,
+    expect_server_absent: bool,
+    enforce_guard: bool,
+) -> Result<Option<String>> {
     let rendered = render_client_config(args)?;
     let shape = config_shape_for_client(&args.client)?;
     if let Some(output) = &args.output {
+        let _config_lock = crate::atomic_file::lock_nonblocking(
+            &crate::atomic_file::lock_path_for_target(output)?,
+        )?;
+        let server_name = normalized_server_name(&args.server_name)?;
+        if enforce_guard {
+            let current_fingerprint = if output.exists() {
+                let existing = fs::read_to_string(output)
+                    .with_context(|| format!("failed to read {}", output.display()))?;
+                server_entry_fingerprint_from_text(shape, &existing, &server_name)?
+            } else {
+                None
+            };
+            if expect_server_absent && current_fingerprint.is_some() {
+                bail!(
+                    "refusing to overwrite an unregistered MCP server entry {server_name} in {}; the target changed after preflight",
+                    output.display()
+                );
+            }
+            if let Some(expected) = expected_fingerprint {
+                if current_fingerprint.as_deref() != Some(expected) {
+                    bail!(
+                        "refusing to overwrite MCP server entry {server_name} in {}; managed-entry fingerprint changed after preflight",
+                        output.display()
+                    );
+                }
+            }
+        }
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         if matches!(shape, ConfigShape::OpenClawJson) && output.is_file() {
-            let server_name = normalized_server_name(&args.server_name)?;
             match openclaw_cli_set_server(output, &server_name, &rendered) {
                 Ok(()) => {}
                 Err(error) if openclaw_cli_command_missing(&error) => {
                     let final_content = merge_existing_config(shape, args, &rendered, output)?;
-                    std::fs::write(output, final_content.as_bytes())
-                        .with_context(|| format!("failed to write {}", output.display()))?;
+                    atomic_write_config(args, output, final_content.as_bytes())?;
                 }
                 Err(error) => return Err(error),
             }
         } else {
             let final_content = merge_existing_config(shape, args, &rendered, output)?;
-            std::fs::write(output, final_content.as_bytes())
-                .with_context(|| format!("failed to write {}", output.display()))?;
+            atomic_write_config(args, output, final_content.as_bytes())?;
         }
         println!("written: {}", output.display());
+        if enforce_guard {
+            let final_text = fs::read_to_string(output)
+                .with_context(|| format!("failed to read written config {}", output.display()))?;
+            let fingerprint = server_entry_fingerprint_from_text(shape, &final_text, &server_name)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "written config {} does not contain MCP server {}",
+                        output.display(),
+                        server_name
+                    )
+                })?;
+            Ok(Some(fingerprint))
+        } else {
+            Ok(None)
+        }
     } else {
+        if enforce_guard {
+            bail!("guarded MCP config write requires an output path");
+        }
         println!("{rendered}");
+        Ok(None)
     }
-    Ok(())
 }
 
 pub fn client_config_contains_server(args: &McpConfigArgs) -> Result<bool> {
@@ -167,6 +242,189 @@ pub fn client_config_contains_server(args: &McpConfigArgs) -> Result<bool> {
     }
 }
 
+pub fn rendered_client_config_server_fingerprint(args: &McpConfigArgs) -> Result<String> {
+    let rendered = render_client_config(args)?;
+    let server_name = normalized_server_name(&args.server_name)?;
+    server_entry_fingerprint_from_text(
+        config_shape_for_client(&args.client)?,
+        &rendered,
+        &server_name,
+    )?
+    .ok_or_else(|| {
+        anyhow!(
+            "rendered config does not contain MCP server {}",
+            server_name
+        )
+    })
+}
+
+pub fn client_config_server_fingerprint(args: &McpConfigArgs) -> Result<Option<String>> {
+    let output = args.output.as_ref().ok_or_else(|| {
+        anyhow!("client config fingerprint requires --output or resolved install path")
+    })?;
+    if !output.exists() {
+        return Ok(None);
+    }
+    let existing = fs::read_to_string(output)
+        .with_context(|| format!("failed to read {}", output.display()))?;
+    let server_name = normalized_server_name(&args.server_name)?;
+    let shape = config_shape_for_client(&args.client)?;
+    server_entry_fingerprint_from_text(shape, &existing, &server_name)
+}
+
+pub fn client_config_server_matches_known_legacy(
+    args: &McpConfigArgs,
+    legacy_helper_root: &Path,
+) -> Result<bool> {
+    let Some(output) = args.output.as_ref() else {
+        return Ok(false);
+    };
+    if !output.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(output)
+        .with_context(|| format!("failed to read {}", output.display()))?;
+    let rendered = render_client_config(args)?;
+    let server_name = normalized_server_name(&args.server_name)?;
+    let shape = config_shape_for_client(&args.client)?;
+    let Some(mut actual) = server_entry_value_from_text(shape, &existing, &server_name)? else {
+        return Ok(false);
+    };
+    let Some(mut expected) = server_entry_value_from_text(shape, &rendered, &server_name)? else {
+        return Ok(false);
+    };
+    let actual_project_root = project_root_from_server_entry(&shape, &actual).map(str::to_string);
+    let helper_root = legacy_helper_root.display().to_string();
+    if actual_project_root
+        .as_deref()
+        .is_some_and(|value| value != helper_root.as_str())
+    {
+        return Ok(false);
+    }
+    if let Some(workspace_root) = args.project_root.as_deref() {
+        let workspace_root = workspace_root.display().to_string();
+        if let (Some(actual_object), Some(expected_object)) =
+            (actual.as_object_mut(), expected.as_object())
+        {
+            let actual_cwd = actual_object.get("cwd").and_then(Value::as_str);
+            let expected_cwd = expected_object.get("cwd").and_then(Value::as_str);
+            if actual_cwd == Some(workspace_root.as_str())
+                && expected_cwd == Some(helper_root.as_str())
+            {
+                actual_object.insert("cwd".to_string(), Value::String(helper_root.clone()));
+            }
+        }
+    }
+    remove_project_root_from_server_entry(&shape, &mut actual);
+    remove_project_root_from_server_entry(&shape, &mut expected);
+    Ok(actual == expected)
+}
+
+fn project_root_from_server_entry<'a>(shape: &ConfigShape, entry: &'a Value) -> Option<&'a str> {
+    match shape {
+        ConfigShape::OpenCodeJson => entry.get("environment")?.get("AMAI_PROJECT_ROOT")?.as_str(),
+        ConfigShape::GenericJson
+        | ConfigShape::VscodeJson
+        | ConfigShape::McpServersJson
+        | ConfigShape::OpenClawJson
+        | ConfigShape::CodexToml => entry.get("env")?.get("AMAI_PROJECT_ROOT")?.as_str(),
+        ConfigShape::HermesYaml => None,
+    }
+}
+
+fn remove_project_root_from_server_entry(shape: &ConfigShape, entry: &mut Value) {
+    let key = if matches!(shape, ConfigShape::OpenCodeJson) {
+        "environment"
+    } else {
+        "env"
+    };
+    if let Some(environment) = entry.get_mut(key).and_then(Value::as_object_mut) {
+        environment.remove("AMAI_PROJECT_ROOT");
+    }
+}
+
+fn server_entry_value_from_text(
+    shape: ConfigShape,
+    existing: &str,
+    server_name: &str,
+) -> Result<Option<Value>> {
+    let entry = match shape {
+        ConfigShape::GenericJson => {
+            let value: Value = serde_json::from_str(existing)
+                .context("failed to parse existing generic MCP JSON config")?;
+            if value.get("name").and_then(Value::as_str) == Some(server_name) {
+                Some(value)
+            } else {
+                None
+            }
+        }
+        ConfigShape::VscodeJson => {
+            let value: Value = serde_json::from_str(existing)
+                .context("failed to parse existing VS Code MCP JSON config")?;
+            value
+                .get("servers")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(server_name))
+                .cloned()
+        }
+        ConfigShape::McpServersJson => {
+            let value: Value = serde_json::from_str(existing)
+                .context("failed to parse existing mcpServers JSON config")?;
+            value
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(server_name))
+                .cloned()
+        }
+        ConfigShape::OpenCodeJson => {
+            let value: Value = serde_json::from_str(existing)
+                .context("failed to parse existing OpenCode JSON config")?;
+            value
+                .get("mcp")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(server_name))
+                .cloned()
+        }
+        ConfigShape::OpenClawJson => {
+            let value: Value = serde_json::from_str(existing)
+                .context("cannot fingerprint OpenClaw JSON5 config with the strict JSON parser")?;
+            value
+                .get("mcp")
+                .and_then(|mcp| mcp.get("servers"))
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(server_name))
+                .cloned()
+        }
+        ConfigShape::CodexToml => {
+            let value: toml::Value =
+                toml::from_str(existing).context("failed to parse existing Codex TOML config")?;
+            value
+                .get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .and_then(|map| map.get(server_name))
+                .map(serde_json::to_value)
+                .transpose()
+                .context("failed to normalize Codex server entry")?
+        }
+        ConfigShape::HermesYaml => find_yaml_server_block(existing, "mcp_servers", server_name)
+            .map(|(start, end)| Value::String(existing[start..end].to_string())),
+    };
+    Ok(entry)
+}
+
+fn server_entry_fingerprint_from_text(
+    shape: ConfigShape,
+    existing: &str,
+    server_name: &str,
+) -> Result<Option<String>> {
+    let Some(entry) = server_entry_value_from_text(shape, existing, server_name)? else {
+        return Ok(None);
+    };
+    let canonical =
+        serde_json::to_vec(&entry).context("failed to serialize MCP server entry fingerprint")?;
+    Ok(Some(hex::encode(Sha256::digest(canonical))))
+}
+
 pub struct RemoveConfigResult {
     pub removed: bool,
     pub purged_file: bool,
@@ -176,9 +434,27 @@ pub fn remove_client_config(
     args: &McpConfigArgs,
     purge_empty_file: bool,
 ) -> Result<RemoveConfigResult> {
+    remove_client_config_inner(args, purge_empty_file, None)
+}
+
+pub fn remove_client_config_if_fingerprint(
+    args: &McpConfigArgs,
+    purge_empty_file: bool,
+    expected_fingerprint: &str,
+) -> Result<RemoveConfigResult> {
+    remove_client_config_inner(args, purge_empty_file, Some(expected_fingerprint))
+}
+
+fn remove_client_config_inner(
+    args: &McpConfigArgs,
+    purge_empty_file: bool,
+    expected_fingerprint: Option<&str>,
+) -> Result<RemoveConfigResult> {
     let output = args.output.as_ref().ok_or_else(|| {
         anyhow!("client config removal requires --output or resolved install path")
     })?;
+    let _config_lock =
+        crate::atomic_file::lock_nonblocking(&crate::atomic_file::lock_path_for_target(output)?)?;
     if !output.exists() {
         return Ok(RemoveConfigResult {
             removed: false,
@@ -189,15 +465,31 @@ pub fn remove_client_config(
     let shape = config_shape_for_client(&args.client)?;
     let existing = fs::read_to_string(output)
         .with_context(|| format!("failed to read {}", output.display()))?;
-
     let server_name = normalized_server_name(&args.server_name)?;
+    if let Some(expected) = expected_fingerprint {
+        let actual = server_entry_fingerprint_from_text(shape, &existing, &server_name)?;
+        if actual.as_deref() != Some(expected) {
+            return Err(anyhow!(
+                "refusing to remove MCP server {} from {}: managed-entry fingerprint changed; preserve the user config and reconcile manually",
+                server_name,
+                output.display()
+            ));
+        }
+    }
+
     let (updated, removed, is_empty) = match shape {
         ConfigShape::GenericJson => remove_generic_json_server(&existing, &server_name)?,
         ConfigShape::VscodeJson => remove_json_server(&existing, "servers", &server_name)?,
         ConfigShape::McpServersJson => remove_json_server(&existing, "mcpServers", &server_name)?,
         ConfigShape::OpenClawJson => match remove_openclaw_server_via_cli(output, &server_name) {
             Ok(result) => result,
-            Err(error) if openclaw_cli_command_missing(&error) => {
+            Err(error)
+                if openclaw_cli_command_missing(&error)
+                    || openclaw_cli_size_drop_rejected(&error) =>
+            {
+                // OpenClaw's CLI can reject a valid targeted `unset` when the
+                // resulting file is much smaller. Remove only Amai's managed
+                // server through the targeted file fallback instead.
                 remove_openclaw_server_from_file(&existing, &server_name)?
             }
             Err(error) => return Err(error),
@@ -215,6 +507,13 @@ pub fn remove_client_config(
     }
 
     if purge_empty_file && is_empty {
+        if output.is_symlink() {
+            atomic_write_config(args, output, updated.as_bytes())?;
+            return Ok(RemoveConfigResult {
+                removed: true,
+                purged_file: false,
+            });
+        }
         fs::remove_file(output)
             .with_context(|| format!("failed to remove {}", output.display()))?;
         return Ok(RemoveConfigResult {
@@ -223,8 +522,7 @@ pub fn remove_client_config(
         });
     }
 
-    fs::write(output, updated.as_bytes())
-        .with_context(|| format!("failed to write {}", output.display()))?;
+    atomic_write_config(args, output, updated.as_bytes())?;
     Ok(RemoveConfigResult {
         removed: true,
         purged_file: false,
@@ -233,12 +531,12 @@ pub fn remove_client_config(
 
 pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()> {
     compatibility::assert_supported(cfg).await?;
-    let proof_context_source_kind = if args.context.token_source_kind.trim().is_empty()
-        || args.context.token_source_kind == "live_context_pack"
+    let proof_delivery_source_kind = if args.context.delivery_source_kind.trim().is_empty()
+        || args.context.delivery_source_kind == "live_context_pack"
     {
         "proof_mcp_context_pack".to_string()
     } else {
-        args.context.token_source_kind.clone()
+        args.context.delivery_source_kind.clone()
     };
 
     for client in [
@@ -261,6 +559,7 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })?;
         match client {
@@ -712,6 +1011,24 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
         ));
     }
     if startup_contract["startup_execution_gate_enforcement"]
+        ["required_task_set_nonempty_when_resume_required"]
+        .as_bool()
+        != Some(true)
+    {
+        return Err(anyhow!(
+            "MCP startup contract lost startup_execution_gate_enforcement.required_task_set_nonempty_when_resume_required"
+        ));
+    }
+    if startup_contract["startup_execution_gate_enforcement"]
+        ["required_task_set_or_valid_refs_nonempty_when_resume_required"]
+        .as_bool()
+        != Some(true)
+    {
+        return Err(anyhow!(
+            "MCP startup contract lost startup_execution_gate_enforcement.required_task_set_or_valid_refs_nonempty_when_resume_required"
+        ));
+    }
+    if startup_contract["startup_execution_gate_enforcement"]
         ["blocking_true_requires_must_follow"]
         .as_bool()
         != Some(true)
@@ -1050,9 +1367,8 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
         || startup_contract["live_client_budget_enforcement"]["blocking_reply_contract_version"]
             .as_str()
             != Some(working_state::CLIENT_BUDGET_BLOCKING_REPLY_CONTRACT_VERSION)
-        || startup_contract["live_client_budget_enforcement"]["blocking_reply_response_kind"]
+        || !startup_contract["live_client_budget_enforcement"]["blocking_reply_response_kind"]
             .is_null()
-            != true
         || startup_contract["live_client_budget_enforcement"]["blocking_reply_max_sentences"]
             .as_u64()
             != Some(0)
@@ -1064,9 +1380,8 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
             ["blocking_reply_must_use_action_bundle_operator_flow"]
             .as_bool()
             != Some(false)
-        || startup_contract["live_client_budget_enforcement"]["blocking_reply_template"]
+        || !startup_contract["live_client_budget_enforcement"]["blocking_reply_template"]
             .is_null()
-            != true
     {
         return Err(anyhow!(
             "MCP startup contract lost live_client_budget_enforcement disabled blocked-reply contract semantics"
@@ -1156,15 +1471,18 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
         "amai_continuity_startup".to_string(),
         "amai_list_projects".to_string(),
         "amai_list_namespaces".to_string(),
-        "amai_observe_whole_cycle".to_string(),
-        "amai_observe_whole_cycle_turn".to_string(),
         "amai_stack_preflight".to_string(),
         "amai_context_pack".to_string(),
-        "amai_token_benchmark".to_string(),
-        "amai_token_report".to_string(),
         "amai_memory_matrix".to_string(),
         "amai_observe_snapshot".to_string(),
         "amai_warm_cache".to_string(),
+        "amai_skill_search".to_string(),
+        "amai_skill_record_trigger".to_string(),
+        "amai_skill_record_outcome".to_string(),
+        "amai_skill_review".to_string(),
+        "amai_memory_remember".to_string(),
+        "amai_memory_recall".to_string(),
+        "amai_memory_forget".to_string(),
     ]);
     if tool_names != expected_tools {
         return Err(anyhow!(
@@ -1406,7 +1724,7 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
                 "limit_symbols": args.context.limit_symbols,
                 "limit_chunks": args.context.limit_chunks,
                 "limit_semantic_chunks": args.context.limit_semantic_chunks,
-                "token_source_kind": proof_context_source_kind,
+                "delivery_source_kind": proof_delivery_source_kind,
                 "persist": true,
             }),
         )
@@ -1418,82 +1736,6 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
             args.context.project
         ));
     }
-    let context_pack_id = context_pack["stats"]["context_pack_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("MCP context pack returned invalid stats.context_pack_id"))?;
-    let proof_turn_id = format!("proof-mcp-turn-attach-{}", Uuid::new_v4().simple());
-    let turn_attach = session
-        .tool_call(
-            "amai_observe_whole_cycle_turn",
-            json!({
-                "thread_id": session.proof_thread_id.clone(),
-                "turn_id": proof_turn_id,
-                "context_pack_ids": [context_pack_id],
-                "assistant_generation_tokens": 41,
-            }),
-        )
-        .await
-        .context("MCP amai_observe_whole_cycle_turn failed")?;
-    if turn_attach["assistant_generation_turn_observed_attach"]["assistant_generation_tokens"]
-        .as_u64()
-        != Some(41)
-    {
-        return Err(anyhow!(
-            "MCP whole-cycle turn observe did not attach assistant_generation_tokens=41"
-        ));
-    }
-    let whole_cycle_attach = session
-        .tool_call(
-            "amai_observe_whole_cycle",
-            json!({
-                "context_pack_id": context_pack_id,
-                "assistant_generation_tokens": 31,
-            }),
-        )
-        .await
-        .context("MCP amai_observe_whole_cycle failed")?;
-    if whole_cycle_attach["whole_cycle_observed_attach"]["whole_cycle_observed"]["assistant_generation_tokens"]
-        .as_u64()
-        != Some(31)
-    {
-        return Err(anyhow!(
-            "MCP whole-cycle observe did not attach assistant_generation_tokens=31"
-        ));
-    }
-
-    let token_benchmark = session
-        .tool_call(
-            "amai_token_benchmark",
-            json!({
-                "project": args.context.project,
-                "namespace": args.context.namespace,
-                "query": args.context.query,
-                "retrieval_mode": args.context.retrieval_mode,
-                "limit_documents": args.context.limit_documents,
-                "limit_symbols": args.context.limit_symbols,
-                "limit_chunks": args.context.limit_chunks,
-                "limit_semantic_chunks": args.context.limit_semantic_chunks,
-                "token_source_kind": proof_context_source_kind,
-                "tokenizer": args.tokenizer,
-                "naive_limit_files": args.naive_limit_files,
-                "naive_max_bytes_per_file": args.naive_max_bytes_per_file,
-            }),
-        )
-        .await
-        .context("MCP amai_token_benchmark failed")?;
-    let savings = &token_benchmark["token_benchmark"]["savings"];
-    let savings_factor = savings["savings_factor"]
-        .as_f64()
-        .ok_or_else(|| anyhow!("MCP token benchmark returned invalid savings_factor"))?;
-    let savings_percent = savings["savings_percent"]
-        .as_f64()
-        .ok_or_else(|| anyhow!("MCP token benchmark returned invalid savings_percent"))?;
-    if savings_factor < args.min_savings_factor || savings_percent < args.min_savings_percent {
-        return Err(anyhow!(
-            "MCP token benchmark below target: factor={savings_factor:.3}, percent={savings_percent:.3}"
-        ));
-    }
-
     let snapshot = session
         .tool_call("amai_observe_snapshot", json!({}))
         .await
@@ -1543,34 +1785,6 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
     {
         return Err(anyhow!(
             "MCP observe snapshot latest MCP matrix summary lost lifecycle state: {latest_mcp_task_matrix_summary}"
-        ));
-    }
-
-    let token_report = session
-        .tool_call(
-            "amai_token_report",
-            json!({
-                "budget_profile": "client_primary_budget",
-                "include_verify_events": true,
-            }),
-        )
-        .await
-        .context("MCP amai_token_report failed")?;
-    let session_events = token_report["token_budget_report"]["current_session"]["events_total"]
-        .as_u64()
-        .ok_or_else(|| anyhow!("MCP token report returned invalid current_session.events_total"))?;
-    if session_events == 0 {
-        return Err(anyhow!(
-            "MCP token report returned zero current session events"
-        ));
-    }
-    let observed_assistant_generation_tokens = token_report["token_budget_report"]["current_session"]
-        ["observed_assistant_generation_tokens"]
-        .as_u64()
-        .unwrap_or_default();
-    if observed_assistant_generation_tokens == 0 {
-        return Err(anyhow!(
-            "MCP token report did not materialize observed assistant generation tokens"
         ));
     }
 
@@ -1626,16 +1840,76 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
         }
     }
 
+    let root_project_code = args.context.project.clone();
+    let db = postgres::connect_admin(cfg).await?;
+    let other_project_code = postgres::list_projects(&db, None, None)
+        .await?
+        .into_iter()
+        .find(|project| project.code != root_project_code)
+        .map(|project| project.code)
+        .ok_or_else(|| anyhow!("MCP project-scope proof requires a second registered project"))?;
+
+    let mut bound_session = spawn_bound_proof_session(cfg, &root_project_code).await?;
+    let listed = bound_session
+        .tool_call("amai_list_projects", json!({}))
+        .await
+        .context("bound MCP list_projects failed")?;
+    let listed_projects = listed["projects"]
+        .as_array()
+        .ok_or_else(|| anyhow!("bound MCP list_projects returned an invalid projects array"))?;
+    if listed_projects.len() != 1
+        || listed_projects[0]["code"].as_str() != Some(root_project_code.as_str())
+    {
+        return Err(anyhow!(
+            "ordinary MCP list_projects exposed projects outside its bound root"
+        ));
+    }
+    let pivot = bound_session
+        .tool_call_raw(
+            "amai_context_pack",
+            json!({
+                "project": other_project_code,
+                "namespace": args.context.namespace.clone(),
+                "query": args.context.query.clone(),
+                "retrieval_mode": "local_strict",
+            }),
+        )
+        .await
+        .context("bound MCP project-pivot probe failed to execute")?;
+    if !pivot["isError"].as_bool().unwrap_or(false) {
+        return Err(anyhow!(
+            "ordinary MCP context_pack accepted a caller-selected foreign project"
+        ));
+    }
+    bound_session.shutdown().await?;
+
+    let mut unbound_session = spawn_proof_session_with_context(cfg, None, false).await?;
+    let unbound = unbound_session
+        .tool_call_raw("amai_list_projects", json!({}))
+        .await
+        .context("unbound MCP project-scope probe failed to execute")?;
+    if !unbound["isError"].as_bool().unwrap_or(false) {
+        return Err(anyhow!(
+            "ordinary MCP request without AMAI_PROJECT_ROOT did not fail closed"
+        ));
+    }
+    unbound_session.shutdown().await?;
+    let project_scope_guard = json!({
+        "bound_project": root_project_code,
+        "foreign_project": other_project_code,
+        "project_listing_root_scoped": true,
+        "foreign_project_pivot_denied": true,
+        "missing_project_root_denied": true,
+    });
+
     let result = json!({
         "mcp_verification": {
             "protocol_version": MCP_PROTOCOL_VERSION,
             "proof_scope": verify_mcp_scope_label(args.proof_scope),
+            "project_scope_guard": project_scope_guard,
             "tools": tool_names,
             "prompts": prompt_names,
             "benchmark_coverage_total": benchmark_coverage["benchmark_coverage_summary"]["total_benchmarks"].clone(),
-            "token_savings_factor": savings_factor,
-            "token_savings_percent": savings_percent,
-            "token_report_session_events": session_events,
             "memory_matrix_tasks_failed": memory_matrix_tasks_failed,
             "latest_memory_task_matrix_summary": latest_memory_task_matrix_summary,
             "latest_mcp_task_matrix_summary": latest_mcp_task_matrix_summary,
@@ -1668,14 +1942,14 @@ fn inject_proof_tool_arguments(name: &str, arguments: Value) -> Value {
         other => return other,
     };
     match name {
-        "amai_context_pack" | "amai_token_benchmark" => {
+        "amai_context_pack" => {
             object
-                .entry("token_source_kind".to_string())
+                .entry("delivery_source_kind".to_string())
                 .or_insert_with(|| Value::String("proof_mcp_context_pack".to_string()));
         }
         "amai_continuity_startup" => {
             object
-                .entry("token_source_kind".to_string())
+                .entry("delivery_source_kind".to_string())
                 .or_insert_with(|| Value::String("proof_mcp_continuity_startup".to_string()));
         }
         _ => {}
@@ -1689,9 +1963,7 @@ fn proof_request_timeout(method: &str, params: &Value) -> Duration {
     }
     match params.get("name").and_then(Value::as_str) {
         Some("amai_memory_matrix") => Duration::from_secs(180),
-        Some("amai_token_benchmark") | Some("amai_context_pack") | Some("amai_warm_cache") => {
-            Duration::from_secs(90)
-        }
+        Some("amai_context_pack") | Some("amai_warm_cache") => Duration::from_secs(90),
         Some(_) => Duration::from_secs(60),
         None => Duration::from_secs(30),
     }
@@ -1780,17 +2052,48 @@ impl McpProofSession {
 }
 
 pub(crate) async fn spawn_proof_session(cfg: &AppConfig) -> Result<McpProofSession> {
+    spawn_proof_session_with_context(cfg, None, true).await
+}
+
+async fn spawn_bound_proof_session(cfg: &AppConfig, project_code: &str) -> Result<McpProofSession> {
+    let db = postgres::connect_admin(cfg).await?;
+    let project = postgres::get_project_by_code(&db, project_code).await?;
+    spawn_proof_session_with_context(cfg, Some(project.repo_root), false).await
+}
+
+async fn spawn_proof_session_with_context(
+    cfg: &AppConfig,
+    root_repo: Option<String>,
+    operator_mode: bool,
+) -> Result<McpProofSession> {
     compatibility::assert_supported(cfg).await?;
 
     let exe = std::env::current_exe().context("failed to resolve current amai executable")?;
+    let repo_root = discover_repo_root()?;
+    let principal_code = memory_principal_code_for_client("vscode", &repo_root)?;
     let proof_thread_id = new_mcp_proof_thread_id();
-    let mut child = ProcessCommand::new(&exe)
+    let mut command = ProcessCommand::new(&exe);
+    command
         .arg("mcp")
         .arg("serve")
         .env("CODEX_THREAD_ID", &proof_thread_id)
+        .env("AMAI_AGENT_CODE", &principal_code)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if operator_mode {
+        command
+            .env("AMAI_MCP_OPERATOR_MODE", "1")
+            .env_remove("AMAI_PROJECT_ROOT");
+    } else {
+        command.env_remove("AMAI_MCP_OPERATOR_MODE");
+        if let Some(root_repo) = root_repo.as_deref() {
+            command.env("AMAI_PROJECT_ROOT", root_repo);
+        } else {
+            command.env_remove("AMAI_PROJECT_ROOT");
+        }
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn MCP server from {}", exe.display()))?;
 
@@ -1861,6 +2164,7 @@ async fn handle_request(cfg: &AppConfig, incoming: Value) -> Result<Value> {
                 Ok(version) => version,
                 Err(error) => return Ok(mcp_jsonrpc_error_response(id, &error)),
             };
+            let existing_principal_required = require_existing_mcp_principal_mode()?;
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1874,6 +2178,12 @@ async fn handle_request(cfg: &AppConfig, incoming: Value) -> Result<Value> {
                     "capabilities": {
                         "tools": { "listChanged": false },
                         "prompts": { "listChanged": false },
+                        "experimental": {
+                            "amaiMemorySecurity": {
+                                "principalModeContract": "v1",
+                                "existingPrincipalRequired": existing_principal_required,
+                            }
+                        }
                     },
                     "instructions": server_instructions(),
                 }
@@ -1933,19 +2243,352 @@ async fn handle_request(cfg: &AppConfig, incoming: Value) -> Result<Value> {
     Ok(response)
 }
 
-async fn handle_tool_call(cfg: &AppConfig, request: ToolCallRequest) -> McpToolResult<Value> {
-    if let Some(blocked_result) =
-        maybe_live_client_budget_preflight_block(cfg, request.name.as_str())
-            .await
-            .map_err(McpError::tool_runtime)?
-    {
-        return Ok(blocked_result);
+#[derive(Debug, Clone)]
+struct McpRequestScope {
+    operator_mode: bool,
+    principal_code: String,
+    root_project: Option<postgres::ProjectRecord>,
+}
+
+fn mcp_operator_mode_enabled() -> bool {
+    env::var("AMAI_MCP_OPERATOR_MODE")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+}
+
+async fn resolve_mcp_request_scope(
+    cfg: &AppConfig,
+    operator_mode: bool,
+) -> Result<McpRequestScope> {
+    let principal_code = postgres::configured_memory_principal_code()?;
+    let db = postgres::connect_admin(cfg).await?;
+    postgres::ensure_mcp_memory_principal(&db, &principal_code).await?;
+
+    let configured_root = env::var("AMAI_PROJECT_ROOT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let root_project = match configured_root.as_deref() {
+        Some(root) => Some(
+            postgres::ensure_project_for_repo_root(&db, root, &cfg.default_retrieval_mode)
+                .await
+                .context(
+                    "failed to resolve or automatically register the trusted MCP project root",
+                )?,
+        ),
+        None if operator_mode => None,
+        None => {
+            bail!("memory access denied: AMAI_PROJECT_ROOT is required for ordinary MCP sessions")
+        }
+    };
+
+    if !operator_mode {
+        let root = root_project
+            .as_ref()
+            .ok_or_else(|| anyhow!("memory access denied: trusted project root is unavailable"))?;
+        if !postgres::memory_principal_matches_project_workspace(
+            &db,
+            &principal_code,
+            root.project_id,
+        )
+        .await
+        .context("failed to validate MCP principal/project workspace binding")?
+        {
+            bail!(
+                "memory access denied: configured MCP principal is not active in the workspace of project {}",
+                root.code
+            );
+        }
     }
+
+    Ok(McpRequestScope {
+        operator_mode,
+        principal_code,
+        root_project,
+    })
+}
+
+fn require_root_project_argument(
+    arguments: &Value,
+    field: &str,
+    root_project: &postgres::ProjectRecord,
+    tool_name: &str,
+) -> Result<()> {
+    let supplied = arguments
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "memory access denied: {tool_name} requires an explicit project bound to this MCP instance"
+            )
+        })?;
+    if supplied != root_project.code {
+        bail!(
+            "memory access denied: {tool_name} project {supplied} does not match this MCP instance's bound project {}",
+            root_project.code
+        );
+    }
+    Ok(())
+}
+
+fn force_local_strict_retrieval_mode(
+    arguments: &mut Option<Value>,
+    tool_name: &str,
+    nested_context: bool,
+) -> Result<()> {
+    let value = arguments.get_or_insert_with(|| json!({}));
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("{tool_name} arguments must be an object"))?;
+    let context = if nested_context {
+        object
+            .get_mut("context")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| anyhow!("{tool_name} requires a context object"))?
+    } else {
+        object
+    };
+    match context.get("retrieval_mode").and_then(Value::as_str) {
+        Some("local_strict") | None => {
+            context.insert("retrieval_mode".to_string(), json!("local_strict"));
+            Ok(())
+        }
+        Some(requested) => bail!(
+            "memory access denied: ordinary MCP retrieval mode {requested} is disabled until resource-class cross-project authorization is enforced; use local_strict or an explicitly configured operator MCP instance"
+        ),
+    }
+}
+
+async fn require_context_packs_in_project(
+    cfg: &AppConfig,
+    context_pack_ids: &[String],
+    root_project: &postgres::ProjectRecord,
+    principal_code: &str,
+    require_same_namespace: bool,
+) -> Result<()> {
+    if context_pack_ids.is_empty() {
+        bail!("memory access denied: at least one context_pack_id is required");
+    }
+    let mut ids = Vec::with_capacity(context_pack_ids.len());
+    for value in context_pack_ids {
+        ids.push(Uuid::parse_str(value.trim()).with_context(|| {
+            format!("invalid context_pack_id in MCP token observation: {value}")
+        })?);
+    }
+    let db = postgres::connect_admin(cfg).await?;
+    let rows = db
+        .query(
+            r#"
+            SELECT
+                context_pack_id,
+                project_id,
+                namespace_id,
+                COALESCE(
+                    to_jsonb(cp)->'payload'->'security_context'->>'principal_code',
+                    to_jsonb(cp)->'payload'->'context_pack'->'security_context'->>'principal_code',
+                    to_jsonb(cp)->'metadata'->'security_context'->>'principal_code'
+                ) AS principal_code
+            FROM ami.context_packs cp
+            WHERE context_pack_id = ANY($1::uuid[])
+            "#,
+            &[&ids],
+        )
+        .await
+        .context("failed to validate MCP token observation context-pack scope")?;
+    if rows.len() != ids.len() {
+        bail!(
+            "memory access denied: one or more context packs are missing or not durably registered"
+        );
+    }
+    let mut namespace_id = None;
+    for row in rows {
+        let project_id: Uuid = row.get(1);
+        let current_namespace_id: Uuid = row.get(2);
+        let recorded_principal_code: Option<String> = row.get(3);
+        if recorded_principal_code.as_deref() != Some(principal_code) {
+            bail!(
+                "memory access denied: context pack is not bound to the current MCP principal or lacks principal provenance"
+            );
+        }
+        if project_id != root_project.project_id {
+            bail!(
+                "memory access denied: token observation context packs must belong to bound project {}",
+                root_project.code
+            );
+        }
+        if require_same_namespace {
+            match namespace_id {
+                Some(expected) if expected != current_namespace_id => {
+                    bail!(
+                        "memory access denied: one token observation cannot combine context packs from different namespaces"
+                    );
+                }
+                None => namespace_id = Some(current_namespace_id),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn authorize_mcp_tool_request(
+    cfg: &AppConfig,
+    tool_name: &str,
+    arguments: &mut Option<Value>,
+) -> Result<Option<McpRequestScope>> {
+    if matches!(
+        tool_name,
+        "amai_stack_preflight" | "amai_benchmark_coverage"
+    ) {
+        return Ok(None);
+    }
+
+    let operator_mode = mcp_operator_mode_enabled();
+    if matches!(
+        tool_name,
+        "amai_memory_matrix" | "amai_observe_snapshot" | "amai_warm_cache"
+    ) && !operator_mode
+    {
+        bail!(
+            "operator-only MCP tool {tool_name} is disabled for ordinary agent sessions; configure AMAI_MCP_OPERATOR_MODE=1 only in a trusted operator-controlled MCP entry"
+        );
+    }
+
+    let scope = resolve_mcp_request_scope(cfg, operator_mode).await?;
+    if operator_mode {
+        return Ok(Some(scope));
+    }
+    let root = scope
+        .root_project
+        .as_ref()
+        .ok_or_else(|| anyhow!("memory access denied: trusted project root is unavailable"))?;
+
+    if matches!(tool_name, "amai_context_pack") {
+        force_local_strict_retrieval_mode(arguments, tool_name, false)?;
+    }
+
+    let current_arguments = arguments.as_ref().cloned().unwrap_or_else(|| json!({}));
+    match tool_name {
+        "amai_list_projects" => {}
+        "amai_list_namespaces"
+        | "amai_continuity_handoff"
+        | "amai_context_pack"
+        | "amai_skill_search"
+        | "amai_skill_record_trigger"
+        | "amai_skill_record_outcome"
+        | "amai_skill_review"
+        | "amai_memory_remember"
+        | "amai_memory_recall"
+        | "amai_memory_forget" => {
+            require_root_project_argument(&current_arguments, "project", root, tool_name)?;
+        }
+        "amai_continuity_startup" => {
+            let object = current_arguments
+                .as_object()
+                .ok_or_else(|| anyhow!("amai_continuity_startup arguments must be an object"))?;
+            let project = object
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+            let repo_root = object
+                .get("repo_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(project) = project.as_deref()
+                && project != root.code
+            {
+                bail!(
+                    "memory access denied: amai_continuity_startup project {project} does not match bound project {}",
+                    root.code
+                );
+            }
+            if let Some(repo_root) = repo_root.as_deref() {
+                let db = postgres::connect_admin(cfg).await?;
+                let hinted = postgres::resolve_project_by_repo_root_hint(&db, repo_root).await?;
+                if hinted.project_id != root.project_id {
+                    bail!(
+                        "memory access denied: amai_continuity_startup repo_root does not resolve to bound project {}",
+                        root.code
+                    );
+                }
+            } else if project.is_none() {
+                let object = arguments
+                    .get_or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        anyhow!("amai_continuity_startup arguments must be an object")
+                    })?;
+                object.insert("repo_root".to_string(), json!(root.repo_root));
+            }
+        }
+        _ => bail!(
+            "MCP tool {tool_name} has no explicit project-scope authorization policy and is disabled for ordinary agent sessions"
+        ),
+    }
+    Ok(Some(scope))
+}
+
+async fn ensure_mcp_skill_card_access(
+    cfg: &AppConfig,
+    project_code: &str,
+    namespace_code: &str,
+    skill_card_id: &str,
+) -> Result<()> {
+    if mcp_operator_mode_enabled() {
+        return Ok(());
+    }
+    let principal_code = postgres::configured_memory_principal_code()?;
+    let db = postgres::connect_admin(cfg).await?;
+    postgres::ensure_mcp_memory_principal(&db, &principal_code).await?;
+    let project = postgres::get_project_by_code(&db, project_code).await?;
+    let namespace =
+        postgres::get_namespace_by_code(&db, project.project_id, namespace_code).await?;
+    let skill_card_id = Uuid::parse_str(skill_card_id.trim())
+        .context("invalid skill_card_id for MCP skill access check")?;
+    let bound_root = env::var("AMAI_PROJECT_ROOT").map_err(|_| {
+        anyhow!("memory access denied: AMAI_PROJECT_ROOT is required for skill access")
+    })?;
+    let bound_project = postgres::resolve_project_by_repo_root_hint(&db, &bound_root).await?;
+    if bound_project.project_id != project.project_id {
+        bail!(
+            "memory access denied: skill project does not match this MCP instance's bound project"
+        );
+    }
+    if !postgres::skill_card_read_allowed(
+        &db,
+        &principal_code,
+        project.project_id,
+        namespace.namespace_id,
+        skill_card_id,
+    )
+    .await?
+    {
+        bail!("memory access denied: skill card is not readable by this MCP principal");
+    }
+    Ok(())
+}
+
+async fn handle_tool_call(cfg: &AppConfig, mut request: ToolCallRequest) -> McpToolResult<Value> {
     validate_tool_request_arguments(request.name.as_str(), request.arguments.as_ref())?;
-    match request.name.as_str() {
-        "amai_list_projects" => tool_list_projects(cfg)
+    let request_scope =
+        authorize_mcp_tool_request(cfg, request.name.as_str(), &mut request.arguments)
             .await
-            .map_err(McpError::tool_runtime),
+            .map_err(McpError::tool_runtime)?;
+    match request.name.as_str() {
+        "amai_list_projects" => {
+            let scope = request_scope.as_ref().ok_or_else(|| {
+                McpError::tool_runtime(anyhow!("MCP request scope was not resolved"))
+            })?;
+            tool_list_projects(cfg, scope)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
         "amai_list_namespaces" => {
             let args: ListNamespacesArgs = parse_arguments(request.arguments)?;
             tool_list_namespaces(cfg, args)
@@ -1979,30 +2622,6 @@ async fn handle_tool_call(cfg: &AppConfig, request: ToolCallRequest) -> McpToolR
                 .await
                 .map_err(McpError::tool_runtime)
         }
-        "amai_observe_whole_cycle" => {
-            let args: ObserveWholeCycleToolArgs = parse_arguments(request.arguments)?;
-            tool_observe_whole_cycle(cfg, args)
-                .await
-                .map_err(McpError::tool_runtime)
-        }
-        "amai_observe_whole_cycle_turn" => {
-            let args: ObserveWholeCycleTurnToolArgs = parse_arguments(request.arguments)?;
-            tool_observe_whole_cycle_turn(cfg, args)
-                .await
-                .map_err(McpError::tool_runtime)
-        }
-        "amai_token_benchmark" => {
-            let args: TokenBenchmarkToolArgs = parse_arguments(request.arguments)?;
-            tool_token_benchmark(cfg, args)
-                .await
-                .map_err(McpError::tool_runtime)
-        }
-        "amai_token_report" => {
-            let args: TokenReportToolArgs = parse_arguments(request.arguments)?;
-            tool_token_report(cfg, args)
-                .await
-                .map_err(McpError::tool_runtime)
-        }
         "amai_memory_matrix" => {
             let args: MemoryMatrixToolArgs = parse_arguments(request.arguments)?;
             tool_memory_matrix(cfg, args)
@@ -2018,142 +2637,62 @@ async fn handle_tool_call(cfg: &AppConfig, request: ToolCallRequest) -> McpToolR
                 .await
                 .map_err(McpError::tool_runtime)
         }
+        "amai_skill_search" => {
+            let args: SkillSearchToolArgs = parse_arguments(request.arguments)?;
+            tool_skill_search(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
+        "amai_skill_record_trigger" => {
+            let args: SkillRecordTriggerToolArgs = parse_arguments(request.arguments)?;
+            tool_skill_record_trigger(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
+        "amai_skill_record_outcome" => {
+            let args: SkillRecordOutcomeToolArgs = parse_arguments(request.arguments)?;
+            tool_skill_record_outcome(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
+        "amai_skill_review" => {
+            let args: SkillReviewToolArgs = parse_arguments(request.arguments)?;
+            tool_skill_review(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
+        "amai_memory_remember" => {
+            let args: MemoryRememberToolArgs = parse_arguments(request.arguments)?;
+            tool_memory_remember(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
+        "amai_memory_recall" => {
+            let args: MemoryRecallToolArgs = parse_arguments(request.arguments)?;
+            tool_memory_recall(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
+        "amai_memory_forget" => {
+            let args: MemoryForgetToolArgs = parse_arguments(request.arguments)?;
+            tool_memory_forget(cfg, args)
+                .await
+                .map_err(McpError::tool_runtime)
+        }
         other => Err(McpError::tool_not_found(other)),
     }
 }
 
-async fn maybe_live_client_budget_preflight_block(
-    cfg: &AppConfig,
-    tool_name: &str,
-) -> Result<Option<Value>> {
-    let _ = cfg;
-    let _ = tool_requires_live_client_budget_preflight(tool_name);
-    // Tool-turn client-budget pressure is advisory-only. Live guard data stays
-    // available through client_budget_gate/root_cause surfaces, but MCP tools
-    // must not be hard-blocked by same_meter_pure_burn_turn_active or
-    // max_tool_roundtrips_soft=0.
-    Ok(None)
-}
-
-fn tool_requires_live_client_budget_preflight(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "amai_context_pack"
-            | "amai_token_benchmark"
-            | "amai_token_report"
-            | "amai_memory_matrix"
-            | "amai_observe_snapshot"
-            | "amai_warm_cache"
-    )
-}
-
-#[cfg(test)]
-fn compact_mcp_client_budget_reply_gate_payload(guard: &Value) -> Value {
-    let reply_execution_gate = &guard["reply_execution_gate"];
-    let preserves_return_obligation = reply_execution_gate["preserves_return_obligation"]
-        .as_bool()
-        .map(Value::from)
-        .unwrap_or_else(|| {
-            reply_execution_gate["action_bundle"]["preserves_return_obligation"].clone()
-        });
-    json!({
-        "status_label": guard["status_label"].clone(),
-        "reply_prefix": guard["reply_prefix"].clone(),
-        "observed_at_epoch_ms": guard["observed_at_epoch_ms"].clone(),
-        "max_guard_age_seconds": guard["max_guard_age_seconds"].clone(),
-        "last_request": guard["last_request"].clone(),
-        "client_limits": guard["client_limits"].clone(),
-        "reply_execution_gate": {
-            "action_kind": reply_execution_gate["action_kind"].clone(),
-            "blocking": reply_execution_gate["blocking"].clone(),
-            "must_rotate_before_reply": reply_execution_gate["must_rotate_before_reply"].clone(),
-            "must_wait_for_budget_recovery_before_reply":
-                reply_execution_gate["must_wait_for_budget_recovery_before_reply"].clone(),
-            "reply_budget_mode": reply_execution_gate["reply_budget_mode"].clone(),
-            "reply_prefix": reply_execution_gate["reply_prefix"].clone(),
-            "same_meter_pure_burn_turn_active":
-                reply_execution_gate["same_meter_pure_burn_turn_active"].clone(),
-            "must_avoid_new_tool_turn_without_specific_delta_goal":
-                reply_execution_gate["must_avoid_new_tool_turn_without_specific_delta_goal"].clone(),
-            "max_tool_roundtrips_soft":
-                reply_execution_gate["max_tool_roundtrips_soft"].clone(),
-            "preserves_return_obligation": preserves_return_obligation,
-            "blocking_reply_contract": reply_execution_gate["blocking_reply_contract"].clone(),
-        }
-    })
-}
-
-#[cfg(test)]
-fn client_budget_blocked_tool_result(tool_name: &str, guard: &Value) -> Value {
-    let action_kind = guard["reply_execution_gate"]["action_kind"]
-        .as_str()
-        .unwrap_or("continue_current_chat");
-    let same_meter_pure_burn_turn_active =
-        guard["reply_execution_gate"]["same_meter_pure_burn_turn_active"]
-            .as_bool()
-            .unwrap_or(false);
-    let zero_roundtrip_stop_loss_active =
-        guard["reply_execution_gate"]["must_avoid_new_tool_turn_without_specific_delta_goal"]
-            .as_bool()
-            .unwrap_or(false)
-            && guard["reply_execution_gate"]["max_tool_roundtrips_soft"].as_i64() == Some(0);
-    let reply_prefix = guard["reply_execution_gate"]["reply_prefix"]
-        .as_str()
-        .or_else(|| guard["reply_prefix"].as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let blocked_hint = if same_meter_pure_burn_turn_active {
-        "avoid a new expensive Amai tool turn until you have a specific material delta goal or after compaction/rotation changes the live budget gate"
-    } else {
-        match action_kind {
-            "wait_for_global_client_budget_recovery" => {
-                "wait for global client budget recovery before retrying this tool"
-            }
-            "rotate_chat_for_client_budget" => {
-                "rotate into a new clean work surface before retrying this tool"
-            }
-            "compact_current_thread_for_client_budget" => {
-                "wait until current-thread compaction changes the live budget gate before retrying this tool"
-            }
-            _ => "refresh the live client budget gate before retrying this tool",
-        }
-    };
-    let text = if let Some(reply_prefix) = reply_prefix {
-        format!("{reply_prefix}\ntool blocked by live client budget gate: {blocked_hint}")
-    } else {
-        format!("tool blocked by live client budget gate: {blocked_hint}")
-    };
-    json!({
-        "content": [{
-            "type": "text",
-            "text": text
-        }],
-        "isError": true,
-        "structuredContent": {
-            "error_taxonomy": {
-                "amai_error_code": "tool_blocked_by_live_client_budget_gate",
-                "amai_error_class": "tool_budget_guard",
-                "retryable": true,
-            },
-            "blocked_tool": tool_name,
-            "same_meter_pure_burn_turn_active": same_meter_pure_burn_turn_active,
-            "expensive_tool_turn_stop_loss_active": zero_roundtrip_stop_loss_active,
-            "expensive_tool_turn_stop_loss_reason":
-                if same_meter_pure_burn_turn_active {
-                    json!("same_meter_pure_burn_turn")
-                } else if zero_roundtrip_stop_loss_active {
-                    json!("zero_tool_roundtrips_live_gate")
-                } else {
-                    Value::Null
-                },
-            "client_budget_reply_gate": compact_mcp_client_budget_reply_gate_payload(guard),
-        }
-    })
-}
-
-async fn tool_list_projects(cfg: &AppConfig) -> Result<Value> {
-    let db = postgres::connect_admin(cfg).await?;
-    let projects = postgres::list_projects(&db, None, None).await?;
+async fn tool_list_projects(cfg: &AppConfig, scope: &McpRequestScope) -> Result<Value> {
+    let projects =
+        if scope.operator_mode {
+            let db = postgres::connect_admin(cfg).await?;
+            postgres::list_projects(&db, None, None).await?
+        } else {
+            vec![scope.root_project.clone().ok_or_else(|| {
+                anyhow!("memory access denied: trusted project root is unavailable")
+            })?]
+        };
     let project_summary = summarize_codes(
         &projects
             .iter()
@@ -2331,18 +2870,18 @@ async fn tool_continuity_handoff(
     cfg: &AppConfig,
     args: ContinuityHandoffToolArgs,
 ) -> Result<Value> {
-    let payload = continuity::handoff_payload_from_parts(
+    let payload = continuity::handoff_payload_from_parts(continuity::HandoffPayloadPartsInput {
         cfg,
-        &args.project,
-        &args.namespace,
-        &args.headline,
-        &args.next_step,
-        args.details.as_deref().unwrap_or_default(),
-        args.resolve_current_goal,
-        &args.resolved_headlines,
-        &args.resolved_task_ids,
-        args.promote_active_workline,
-    )
+        project_code: &args.project,
+        namespace_code: &args.namespace,
+        headline: &args.headline,
+        next_step: &args.next_step,
+        details: args.details.as_deref().unwrap_or_default(),
+        resolve_current_goal: args.resolve_current_goal,
+        resolved_headlines: &args.resolved_headlines,
+        resolved_task_ids: &args.resolved_task_ids,
+        promote_active_workline: args.promote_active_workline,
+    })
     .await?;
     let node = &payload["continuity_handoff"];
     let summary = json!({
@@ -2823,6 +3362,7 @@ fn force_continuity_startup_stale_runtime_artifact_after_success_for_test(
     Ok(mutated_payload)
 }
 
+#[cfg(test)]
 fn corrupt_startup_runtime_state_for_stale_success_proof(repo_root: &Path) -> Result<()> {
     let state_path = repo_root.join(".amai/continuity/project-chat-startup-state.json");
     let raw = fs::read_to_string(&state_path)
@@ -3114,13 +3654,6 @@ async fn tool_context_pack(cfg: &AppConfig, args: ContextPackToolArgs) -> Result
     let context_summary = context_pack_summary(&result.payload);
     let tool_result_payload =
         context_pack_tool_result_payload(&result.stats, &model_visible_payload, &context_summary);
-    token_budget::observe_context_pack_tool_overhead(
-        &mut db,
-        &result.stats.context_pack_id.to_string(),
-        &tool_result_payload.summary,
-        &tool_result_payload.structured,
-    )
-    .await?;
     Ok(tool_result(
         tool_result_payload.summary,
         tool_result_payload.structured,
@@ -3192,190 +3725,6 @@ fn context_pack_tool_result_payload(
     }
 }
 
-async fn tool_observe_whole_cycle(
-    cfg: &AppConfig,
-    args: ObserveWholeCycleToolArgs,
-) -> Result<Value> {
-    compatibility::assert_supported(cfg).await?;
-    let db = postgres::connect_admin(cfg).await?;
-    let structured = token_budget::attach_whole_cycle_observed_to_context_pack(
-        &db,
-        &args.context_pack_id,
-        args.client_prompt_tokens,
-        args.assistant_generation_tokens,
-        args.tool_overhead_tokens,
-        args.continuity_restore_tokens,
-    )
-    .await?;
-    let attach = &structured["whole_cycle_observed_attach"];
-    let updated = attach["updated_fields"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "none".to_string());
-    let retained = attach["retained_fields"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "none".to_string());
-    Ok(tool_result(
-        format!(
-            "whole-cycle observed attached for {} :: updated={} retained={}",
-            args.context_pack_id, updated, retained
-        ),
-        structured,
-    ))
-}
-
-async fn tool_observe_whole_cycle_turn(
-    cfg: &AppConfig,
-    args: ObserveWholeCycleTurnToolArgs,
-) -> Result<Value> {
-    compatibility::assert_supported(cfg).await?;
-    let db = postgres::connect_admin(cfg).await?;
-    let context_pack_ids = args
-        .context_pack_ids
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<BTreeSet<_>>();
-    let structured = token_budget::attach_whole_cycle_observed_to_turn_group_with_thread_hint(
-        &db,
-        args.thread_id.as_deref(),
-        &args.turn_id,
-        &context_pack_ids,
-        args.assistant_generation_tokens,
-    )
-    .await?;
-    let attach = &structured["assistant_generation_turn_observed_attach"];
-    Ok(tool_result(
-        format!(
-            "turn-scoped assistant generation attached for {} :: context_packs={} inferred_thread={}",
-            attach["turn_id"].as_str().unwrap_or("unknown"),
-            attach["context_pack_ids"]
-                .as_array()
-                .map_or(0, |items| items.len()),
-            attach["thread_id_inferred"].as_bool().unwrap_or(false)
-        ),
-        structured,
-    ))
-}
-
-async fn tool_token_benchmark(cfg: &AppConfig, args: TokenBenchmarkToolArgs) -> Result<Value> {
-    compatibility::assert_supported(cfg).await?;
-    let mut db = postgres::connect_admin(cfg).await?;
-    let payload = verify::collect_token_benchmark(cfg, &mut db, &args.to_verify_args()).await?;
-    let benchmark_summary = token_benchmark_summary(&payload);
-    let summary = format!(
-        "token benchmark :: saved_tokens={} savings_factor={:.3} savings_percent={:.3} naive_tokens={} context_tokens={} files_considered={}",
-        benchmark_summary.saved_tokens,
-        benchmark_summary.savings_factor,
-        benchmark_summary.savings_percent,
-        benchmark_summary.naive_tokens,
-        benchmark_summary.context_tokens,
-        benchmark_summary.files_considered,
-    );
-    Ok(tool_result(
-        summary,
-        json!({
-            "token_benchmark": payload["token_benchmark"].clone(),
-            "token_benchmark_summary": {
-                "saved_tokens": benchmark_summary.saved_tokens,
-                "savings_factor": benchmark_summary.savings_factor,
-                "savings_percent": benchmark_summary.savings_percent,
-                "naive_tokens": benchmark_summary.naive_tokens,
-                "context_tokens": benchmark_summary.context_tokens,
-                "files_considered": benchmark_summary.files_considered,
-            }
-        }),
-    ))
-}
-
-async fn tool_token_report(cfg: &AppConfig, args: TokenReportToolArgs) -> Result<Value> {
-    compatibility::assert_supported(cfg).await?;
-    let db = postgres::connect_admin(cfg).await?;
-    let payload = token_budget::collect_default_report_with_overrides(
-        &db,
-        args.budget_profile.as_deref(),
-        args.include_verify_events,
-    )
-    .await?;
-    let token_summary = token_report_summary(&payload);
-    let summary = format!(
-        "token report :: metric={} scope={} status={} value_percent={:.3} saved_tokens={} counted={}/{} agent_cycle_scope={} agent_cycle_verified_percent={:.3} contractual_scope={} contractual_state={} coverage={} freshness={} lag={} reconciliation={} margin={} blockers={} note={}",
-        token_summary.metric_code,
-        token_summary.scope_label,
-        token_summary.status,
-        token_summary.value_percent,
-        token_summary.saved_tokens,
-        token_summary.counted_events,
-        token_summary.events_count,
-        token_summary.agent_cycle_scope_label,
-        token_summary.agent_cycle_verified_saved_percent,
-        token_summary.contractual_scope_label,
-        token_summary.contractual_state,
-        token_summary.contractual_coverage_state,
-        token_summary.contractual_freshness_state,
-        token_summary.contractual_lag_state,
-        token_summary.contractual_reconciliation_state,
-        token_summary.contractual_margin_state,
-        token_summary.contractual_blockers_summary,
-        token_summary.note,
-    );
-    Ok(tool_result(
-        summary,
-        json!({
-            "token_budget_report": payload["token_budget_report"].clone(),
-            "token_report_summary": {
-                "metric_code": token_summary.metric_code,
-                "scope_label": token_summary.scope_label,
-                "status": token_summary.status,
-                "value_percent": token_summary.value_percent,
-                "saved_tokens": token_summary.saved_tokens,
-                "events_count": token_summary.events_count,
-                "counted_events": token_summary.counted_events,
-                "agent_cycle_scope_label": token_summary.agent_cycle_scope_label,
-                "agent_cycle_status": token_summary.agent_cycle_status,
-                "agent_cycle_verified_saved_percent": token_summary.agent_cycle_verified_saved_percent,
-                "agent_cycle_verified_saved_tokens": token_summary.agent_cycle_verified_saved_tokens,
-                "agent_cycle_note": token_summary.agent_cycle_note,
-                "contractual_scope_label": token_summary.contractual_scope_label,
-                "contractual_state": token_summary.contractual_state,
-                "contractual_coverage_state": token_summary.contractual_coverage_state,
-                "contractual_metering_ingest_state": token_summary.contractual_metering_ingest_state,
-                "contractual_lag_state": token_summary.contractual_lag_state,
-                "contractual_freshness_state": token_summary.contractual_freshness_state,
-                "contractual_reconciliation_state": token_summary.contractual_reconciliation_state,
-                "contractual_margin_state": token_summary.contractual_margin_state,
-                "contractual_blockers_summary": token_summary.contractual_blockers_summary,
-                "contractual_statement_summary": if payload["token_budget_report"]["contractual_statement_summaries"]["rolling_window"].is_null() {
-                    payload["token_budget_report"]["contractual_statement_summaries"]["lifetime"].clone()
-                } else {
-                    payload["token_budget_report"]["contractual_statement_summaries"]["rolling_window"].clone()
-                },
-                "statement_export_preview": if payload["token_budget_report"]["statement_export_previews"]["rolling_window"].is_null() {
-                    payload["token_budget_report"]["statement_export_previews"]["lifetime"].clone()
-                } else {
-                    payload["token_budget_report"]["statement_export_previews"]["rolling_window"].clone()
-                },
-                "note": token_summary.note,
-            }
-        }),
-    ))
-}
 
 async fn tool_memory_matrix(cfg: &AppConfig, args: MemoryMatrixToolArgs) -> Result<Value> {
     compatibility::assert_supported(cfg).await?;
@@ -3818,32 +4167,6 @@ fn observe_snapshot_reason_summary(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct TokenReportSummary {
-    metric_code: String,
-    scope_label: String,
-    status: String,
-    value_percent: f64,
-    saved_tokens: i64,
-    events_count: u64,
-    counted_events: u64,
-    agent_cycle_scope_label: String,
-    agent_cycle_status: String,
-    agent_cycle_verified_saved_percent: f64,
-    agent_cycle_verified_saved_tokens: i64,
-    agent_cycle_note: String,
-    contractual_scope_label: String,
-    contractual_state: String,
-    contractual_coverage_state: String,
-    contractual_metering_ingest_state: String,
-    contractual_lag_state: String,
-    contractual_freshness_state: String,
-    contractual_reconciliation_state: String,
-    contractual_margin_state: String,
-    contractual_blockers_summary: String,
-    note: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 struct MemoryMatrixSummary {
     matrix: String,
     display_name: String,
@@ -4153,6 +4476,8 @@ pub(crate) fn continuity_startup_summary_json(payload: &Value) -> Value {
         "required_return_task": summary.required_return_task,
         "required_task_set": summary.required_task_set,
         "required_task_set_summary": summary.required_task_set_summary,
+        "required_task_refs": payload["chat_start_restore"]["required_task_refs"],
+        "required_task_refs_integrity": payload["chat_start_restore"]["required_task_refs_integrity"],
         "project_task_tree": summary.project_task_tree,
         "project_task_tree_summary": summary.project_task_tree_summary,
         "project_task_ledger": summary.project_task_ledger,
@@ -4187,100 +4512,6 @@ fn memory_matrix_summary(payload: &Value) -> MemoryMatrixSummary {
         promotion_law_state: policy_state_or_missing(matrix.get("promotion_law")).to_string(),
         measured_approval_state: policy_state_or_missing(matrix.get("measured_approval"))
             .to_string(),
-    }
-}
-
-fn token_report_summary(payload: &Value) -> TokenReportSummary {
-    let headline = &payload["token_budget_report"]["headline"];
-    let report = &payload["token_budget_report"];
-    let agent_cycle_scope = if report["rolling_window"].is_null() {
-        &report["agent_cycle_economics"]["lifetime"]
-    } else {
-        &report["agent_cycle_economics"]["rolling_window"]
-    };
-    let contractual_scope = if report["contractual_statement_summaries"]["rolling_window"].is_null()
-    {
-        &report["contractual_statement_summaries"]["lifetime"]
-    } else {
-        &report["contractual_statement_summaries"]["rolling_window"]
-    };
-    let blockers = contractual_scope["blocking_reasons"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .take(4)
-                .filter_map(|item| item.as_str().map(ToOwned::to_owned))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
-    TokenReportSummary {
-        metric_code: headline["metric_code"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        scope_label: headline["scope_label"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        status: headline["status"].as_str().unwrap_or("unknown").to_string(),
-        value_percent: headline["value_percent"].as_f64().unwrap_or_default(),
-        saved_tokens: headline["saved_tokens"].as_i64().unwrap_or_default(),
-        events_count: headline["events_count"].as_u64().unwrap_or_default(),
-        counted_events: headline["counted_events"].as_u64().unwrap_or_default(),
-        agent_cycle_scope_label: agent_cycle_scope["scope_label"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        agent_cycle_status: report["agent_cycle_economics"]["status"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        agent_cycle_verified_saved_percent: agent_cycle_scope["verified_measured_saved_pct"]
-            .as_f64()
-            .unwrap_or_default(),
-        agent_cycle_verified_saved_tokens: agent_cycle_scope["verified_measured_saved_tokens"]
-            .as_i64()
-            .unwrap_or_default(),
-        agent_cycle_note: report["agent_cycle_economics"]["contract"]["note"]
-            .as_str()
-            .unwrap_or("")
-            .to_string(),
-        contractual_scope_label: contractual_scope["scope_label"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_state: contractual_scope["contractual_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_coverage_state: contractual_scope["coverage_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_metering_ingest_state: contractual_scope["metering_ingest_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_lag_state: contractual_scope["contractual_lag_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_freshness_state: contractual_scope["contractual_freshness_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_reconciliation_state: contractual_scope["reconciliation_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_margin_state: contractual_scope["margin_state"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
-        contractual_blockers_summary: blockers,
-        note: headline["note"].as_str().unwrap_or("").to_string(),
     }
 }
 
@@ -4340,7 +4571,7 @@ fn snapshot_has_only_ignored_critical_metrics(checks: &Value, ignored_metrics: &
         }
         saw_critical = true;
         let metric = check["metric"].as_str().unwrap_or_default();
-        if !ignored_metrics.iter().any(|ignored| *ignored == metric) {
+        if !ignored_metrics.contains(&metric) {
             return false;
         }
     }
@@ -4372,40 +4603,6 @@ fn decision_trace_summary(trace: &Value, key: &str) -> Option<String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct TokenBenchmarkSummary {
-    saved_tokens: u64,
-    savings_factor: f64,
-    savings_percent: f64,
-    naive_tokens: u64,
-    context_tokens: u64,
-    files_considered: u64,
-}
-
-fn token_benchmark_summary(payload: &Value) -> TokenBenchmarkSummary {
-    let benchmark = &payload["token_benchmark"];
-    TokenBenchmarkSummary {
-        saved_tokens: benchmark["savings"]["saved_tokens"]
-            .as_u64()
-            .unwrap_or_default(),
-        savings_factor: benchmark["savings"]["savings_factor"]
-            .as_f64()
-            .unwrap_or_default(),
-        savings_percent: benchmark["savings"]["savings_percent"]
-            .as_f64()
-            .unwrap_or_default(),
-        naive_tokens: benchmark["naive_scope"]["tokens"]
-            .as_u64()
-            .unwrap_or_default(),
-        context_tokens: benchmark["context_pack_render"]["tokens"]
-            .as_u64()
-            .unwrap_or_default(),
-        files_considered: benchmark["naive_scope"]["files_considered"]
-            .as_u64()
-            .unwrap_or_default(),
-    }
-}
-
 async fn tool_warm_cache(cfg: &AppConfig, args: WarmCacheToolArgs) -> Result<Value> {
     compatibility::assert_supported(cfg).await?;
     let mut db = postgres::connect_admin(cfg).await?;
@@ -4423,10 +4620,6 @@ async fn tool_warm_cache(cfg: &AppConfig, args: WarmCacheToolArgs) -> Result<Val
             limit_semantic_chunks: args.limit_semantic_chunks,
             at_epoch_ms: None,
             token_source_kind: "proof_warmup_context_pack".to_string(),
-            client_prompt_tokens: None,
-            assistant_generation_tokens: None,
-            tool_overhead_tokens: None,
-            continuity_restore_tokens: None,
         };
         let stats = retrieval::execute_context_pack(cfg, &mut db, &context, true).await?;
         warmed.push(json!({
@@ -4473,6 +4666,683 @@ async fn tool_warm_cache(cfg: &AppConfig, args: WarmCacheToolArgs) -> Result<Val
             warm_summary.semantic_chunks,
         ),
         structured,
+    ))
+}
+
+/// Compact token-bounded view of a skill card for agent consumption.
+fn skill_card_summary_json(card: &postgres::SkillCardRecord) -> Value {
+    let truncate = |s: &str, max: usize| -> String {
+        if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            let mut out: String = s.chars().take(max).collect();
+            out.push('…');
+            out
+        }
+    };
+    let strings = |value: &Value, max: usize| -> Vec<String> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| truncate(s, max))
+            .collect()
+    };
+    json!({
+        "skill_card_id": card.skill_card_id,
+        "skill_id": card.skill_id,
+        "skill_version": card.skill_version,
+        "skill_title": card.skill_title,
+        "skill_goal": truncate(&card.skill_goal, 300),
+        "skill_trigger_conditions": strings(&card.skill_trigger_conditions, 200),
+        "skill_preconditions": strings(&card.skill_preconditions, 200),
+        "skill_execution_steps": strings(&card.skill_execution_steps, 300),
+        "skill_stop_conditions": strings(&card.skill_stop_conditions, 200),
+        "skill_forbidden_when": strings(&card.skill_forbidden_when, 200),
+        "skill_expected_outcome": card.skill_expected_outcome.as_ref().map(|s| truncate(s, 300)),
+        "skill_trust_state": card.skill_trust_state,
+        "skill_success_count": card.skill_success_count,
+        "skill_failure_count": card.skill_failure_count,
+        "skill_reuse_count": card.skill_reuse_count,
+        "skill_runtime_constraints": card.skill_runtime_constraints,
+        "skill_model_constraints": card.skill_model_constraints,
+        "skill_tool_constraints": card.skill_tool_constraints,
+        "skill_context_constraints": card.skill_context_constraints,
+    })
+}
+
+async fn tool_skill_search(cfg: &AppConfig, args: SkillSearchToolArgs) -> Result<Value> {
+    let db = postgres::connect_admin(cfg).await?;
+    // Fail-closed scope check: project/namespace must exist before any retrieval.
+    let project = postgres::get_project_by_code(&db, &args.project).await?;
+    postgres::get_namespace_by_code(&db, project.project_id, &args.namespace).await?;
+    let include_shadow = args.include_shadow.unwrap_or(false);
+    let execution_cards = postgres::build_skill_execution_cards(
+        &db,
+        &args.project,
+        &args.namespace,
+        args.context.as_deref(),
+        args.runtime.as_deref(),
+        args.model.as_deref(),
+        args.tool.as_deref(),
+        true,
+        include_shadow,
+        false,
+        args.query.as_deref(),
+        Some(cfg),
+    )
+    .await?;
+    let execution_cards = execution_cards.as_array().cloned().unwrap_or_default();
+    let all_skill_cards = postgres::list_skill_cards(
+        &db,
+        Some(args.project.as_str()),
+        Some(args.namespace.as_str()),
+        None,
+    )
+    .await?;
+
+    let principal_code = postgres::configured_memory_principal_code()?;
+    postgres::ensure_mcp_memory_principal(&db, &principal_code).await?;
+    let acl_project = postgres::get_project_by_code(&db, &args.project).await?;
+    let acl_namespace =
+        postgres::get_namespace_by_code(&db, acl_project.project_id, &args.namespace).await?;
+    let mut cards = Vec::new();
+    for card in all_skill_cards {
+        if postgres::skill_card_read_allowed(
+            &db,
+            &principal_code,
+            acl_project.project_id,
+            acl_namespace.namespace_id,
+            card.skill_card_id,
+        )
+        .await?
+        {
+            cards.push(card);
+        }
+    }
+
+    let mut results = Vec::new();
+    for ranked in execution_cards.iter().take(5) {
+        let Some(id_text) = ranked["skill_card_id"].as_str() else {
+            continue;
+        };
+        let Ok(id) = Uuid::parse_str(id_text) else {
+            continue;
+        };
+        let Some(card) = cards.iter().find(|card| card.skill_card_id == id) else {
+            continue;
+        };
+        let mut compact = skill_card_summary_json(card);
+        compact["semantic_similarity"] = ranked["semantic_similarity"].clone();
+        compact["ranking_basis"] = ranked["ranking_basis"].clone();
+        compact["rank"] = json!(results.len() + 1);
+        results.push(compact);
+    }
+    let ranking_basis = results
+        .first()
+        .and_then(|item| item["ranking_basis"].as_str())
+        .unwrap_or("trust_utility");
+    let structured = json!({
+        "skill_search": {
+            "project": args.project,
+            "namespace": args.namespace,
+            "query": args.query,
+            "include_shadow": include_shadow,
+            "ranking_basis": ranking_basis,
+            "result_count": results.len(),
+        },
+        "skill_cards": results,
+    });
+    Ok(tool_result(
+        format!(
+            "skill search: {} relevant card(s) in {}/{} (ranking={})",
+            structured["skill_search"]["result_count"], args.project, args.namespace, ranking_basis
+        ),
+        structured,
+    ))
+}
+
+const MEMORY_TOOL_DEFAULT_NAMESPACE: &str = "continuity";
+
+fn require_existing_mcp_principal_mode() -> Result<bool> {
+    postgres::mcp_principal_requires_existing_only()
+}
+
+async fn prepare_mcp_memory_principal(
+    db: &tokio_postgres::Client,
+    principal_code: &str,
+    preserve_legacy_provisioning: bool,
+) -> Result<()> {
+    if require_existing_mcp_principal_mode()? {
+        postgres::require_existing_mcp_memory_principal(db, principal_code).await
+    } else if preserve_legacy_provisioning {
+        postgres::ensure_mcp_memory_principal(db, principal_code).await
+    } else {
+        Ok(())
+    }
+}
+
+async fn tool_memory_remember(cfg: &AppConfig, args: MemoryRememberToolArgs) -> Result<Value> {
+    let text = args.text.trim().to_string();
+    if text.is_empty() {
+        return Err(anyhow!("amai_memory_remember requires non-empty text"));
+    }
+    let namespace = args
+        .namespace
+        .as_deref()
+        .unwrap_or(MEMORY_TOOL_DEFAULT_NAMESPACE)
+        .to_string();
+    let title = args
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| text.chars().take(80).collect());
+    let summary: String = text.chars().take(240).collect();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default();
+    let principal_code = postgres::configured_memory_principal_code()?;
+    let db = postgres::connect_admin(cfg).await?;
+    prepare_mcp_memory_principal(&db, &principal_code, true).await?;
+    let project = postgres::get_project_by_code(&db, &args.project).await?;
+    let namespace_record =
+        postgres::get_namespace_by_code(&db, project.project_id, &namespace).await?;
+    if !postgres::memory_principal_can_write_scope(
+        &db,
+        &principal_code,
+        project.project_id,
+        namespace_record.namespace_id,
+    )
+    .await?
+    {
+        return Err(anyhow!(
+            "memory write denied: configured principal has no write admission for this project scope"
+        ));
+    }
+    let principal_row = db
+        .query_one(
+            r#"
+            SELECT a.agent_id, a.team_id, t.code
+            FROM ami.agents a
+            LEFT JOIN ami.teams t ON t.team_id = a.team_id
+            WHERE a.code = $1 AND a.status = 'active'
+            "#,
+            &[&principal_code],
+        )
+        .await?;
+    let principal_id: Uuid = principal_row.get(0);
+    let team_id: Option<Uuid> = principal_row.get(1);
+    let team_code: Option<String> = principal_row.get(2);
+    let provenance = json!({
+        "source_event_ids": [format!("mcp_remember:{}", Uuid::new_v4())],
+        "source_kind": "mcp_agent_remember",
+        "derivation_kind": "extract",
+        "owner_agent_code": principal_code,
+        "owner_agent_id": principal_id,
+        "team_id": team_id,
+        "team_code": team_code,
+        "visibility_scope": project.visibility_scope,
+        "sensitivity_class": "internal",
+    });
+    let card = postgres::create_memory_card(
+        &db,
+        &args.project,
+        &namespace,
+        &title,
+        &summary,
+        &text,
+        &args.tags,
+        &provenance,
+        args.subject.as_deref(),
+        args.predicate.as_deref(),
+        args.object.as_deref(),
+        None,
+        None,
+        None,
+        Some(now_ms),
+        Some(now_ms),
+        Some(now_ms),
+        None,
+        None,
+    )
+    .await?;
+    if let Err(error) =
+        crate::memory_vectors::index_memory_card_by_id(cfg, &db, card.memory_card_id).await
+    {
+        eprintln!("amai_memory_remember: vector indexing deferred: {error:#}");
+    }
+    let structured = json!({
+        "memory_card_id": card.memory_card_id,
+        "project": card.project_code,
+        "namespace": card.namespace_code,
+        "truth_state": card.truth_state,
+        "verification_state": card.verification_state,
+        "status": card.status,
+    });
+    Ok(tool_result(
+        format!("remembered: {} ({})", card.title, card.memory_card_id),
+        structured,
+    ))
+}
+
+fn merge_recall_candidates<T, F>(
+    lexical: Vec<T>,
+    semantic: Vec<T>,
+    limit: usize,
+    semantic_preferred_fraction: f64,
+    id_of: F,
+) -> (Vec<T>, std::collections::HashSet<Uuid>)
+where
+    T: Clone,
+    F: Fn(&T) -> Uuid,
+{
+    if limit == 0 {
+        return (Vec::new(), std::collections::HashSet::new());
+    }
+    let preferred_semantic_slots = if semantic_preferred_fraction <= 0.0 {
+        0
+    } else {
+        ((limit as f64 * semantic_preferred_fraction).ceil() as usize).min(limit)
+    };
+    let slots_needed_to_fill = limit.saturating_sub(lexical.len().min(limit));
+    let semantic_slots = semantic
+        .len()
+        .min(preferred_semantic_slots.max(slots_needed_to_fill));
+    let lexical_slots = limit.saturating_sub(semantic_slots);
+    let mut merged = Vec::with_capacity(limit);
+    let mut seen = std::collections::HashSet::new();
+    let mut semantic_ids = std::collections::HashSet::new();
+
+    for card in lexical.iter().take(lexical_slots) {
+        if seen.insert(id_of(card)) {
+            merged.push(card.clone());
+        }
+    }
+    for card in semantic.into_iter().take(semantic_slots) {
+        let id = id_of(&card);
+        if seen.insert(id) {
+            semantic_ids.insert(id);
+            merged.push(card);
+        }
+    }
+    if merged.len() < limit {
+        for card in lexical.iter().skip(lexical_slots) {
+            if merged.len() >= limit {
+                break;
+            }
+            if seen.insert(id_of(card)) {
+                merged.push(card.clone());
+            }
+        }
+    }
+    (merged, semantic_ids)
+}
+
+async fn tool_memory_recall(cfg: &AppConfig, args: MemoryRecallToolArgs) -> Result<Value> {
+    let namespace_code = args
+        .namespace
+        .as_deref()
+        .unwrap_or(MEMORY_TOOL_DEFAULT_NAMESPACE);
+    let limit = args.limit.unwrap_or(8).clamp(1, 25) as usize;
+    let principal_code = postgres::configured_memory_principal_code()?;
+    let db = postgres::connect_admin(cfg).await?;
+    prepare_mcp_memory_principal(&db, &principal_code, true).await?;
+    let project = postgres::get_project_by_code(&db, &args.project).await?;
+    let namespace =
+        postgres::get_namespace_by_code(&db, project.project_id, namespace_code).await?;
+    let lexical_cards = postgres::search_memory_cards_for_namespace_as_agent(
+        &db,
+        project.project_id,
+        namespace.namespace_id,
+        &args.query,
+        limit as i64,
+        None,
+        &principal_code,
+    )
+    .await?;
+
+    // Qdrant is only a candidate generator: every hit is revalidated against PostgreSQL scope/state.
+    let memory_retrieval_policy = match crate::memory_vectors::memory_retrieval_policy() {
+        Ok(policy) => Some(policy),
+        Err(error) => {
+            eprintln!("amai_memory_recall: semantic policy unavailable: {error:#}");
+            None
+        }
+    };
+    let mut semantic_cards = Vec::new();
+    let mut semantic_scores: std::collections::HashMap<Uuid, f32> =
+        std::collections::HashMap::new();
+    if let Some(policy) = memory_retrieval_policy.as_ref() {
+        let semantic_candidate_limit = (limit as u64).saturating_mul(8).min(200);
+        match crate::memory_vectors::search_cards(
+            cfg,
+            &args.project,
+            namespace_code,
+            &args.query,
+            semantic_candidate_limit,
+        )
+        .await
+        {
+            Ok(hits) => {
+                for (card_id, score) in hits {
+                    if score < policy.minimum_semantic_similarity
+                        || lexical_cards
+                            .iter()
+                            .any(|card| card.memory_card_id == card_id)
+                        || semantic_cards
+                            .iter()
+                            .any(|card: &postgres::MemoryCardRecord| card.memory_card_id == card_id)
+                    {
+                        continue;
+                    }
+                    if !postgres::memory_card_read_allowed(
+                        &db,
+                        &principal_code,
+                        project.project_id,
+                        namespace.namespace_id,
+                        card_id,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                    if let Ok(card) = postgres::get_memory_card(&db, card_id).await
+                        && card.project_code == args.project
+                        && card.namespace_code == namespace_code
+                        && card.status == "active"
+                        && card.truth_state == "current"
+                    {
+                        semantic_scores.insert(card_id, score);
+                        semantic_cards.push(card);
+                    }
+                }
+            }
+            Err(error) => eprintln!("amai_memory_recall: semantic layer unavailable: {error:#}"),
+        }
+    }
+
+    // Reserve the configured semantic fraction when lexical results fill the page;
+    // if lexical results are sparse, allow semantic candidates to fill the remaining slots.
+    let (cards, semantic_ids) = merge_recall_candidates(
+        lexical_cards,
+        semantic_cards,
+        limit,
+        memory_retrieval_policy
+            .as_ref()
+            .map_or(0.0, |policy| policy.semantic_preferred_fraction),
+        |card: &postgres::MemoryCardRecord| card.memory_card_id,
+    );
+
+    let ids = cards
+        .iter()
+        .map(|card| card.memory_card_id)
+        .collect::<Vec<_>>();
+    if let Err(error) = postgres::touch_memory_cards_access(&db, &ids).await {
+        eprintln!("amai_memory_recall: access touch failed: {error:#}");
+    }
+    let results = cards
+        .iter()
+        .map(|card| {
+            json!({
+                "match": if semantic_ids.contains(&card.memory_card_id) { "semantic" } else { "text" },
+                "semantic_score": semantic_scores.get(&card.memory_card_id),
+                "memory_card_id": card.memory_card_id,
+                "title": card.title,
+                "summary": card.summary,
+                "body": card.body,
+                "fact": {
+                    "subject": card.fact_subject,
+                    "predicate": card.fact_predicate,
+                    "object": card.fact_object,
+                },
+                "truth_state": card.truth_state,
+                "verification_state": card.verification_state,
+                "status": card.status,
+                "recorded_at_epoch_ms": card.recorded_at_epoch_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    let structured = json!({
+        "project": args.project,
+        "namespace": namespace_code,
+        "query": args.query,
+        "result_count": results.len(),
+        "memory_cards": results,
+    });
+    Ok(tool_result(
+        format!(
+            "recalled {} memory card(s) in {}/{}",
+            results.len(),
+            args.project,
+            namespace_code
+        ),
+        structured,
+    ))
+}
+
+async fn tool_memory_forget(cfg: &AppConfig, args: MemoryForgetToolArgs) -> Result<Value> {
+    let namespace_code = args
+        .namespace
+        .as_deref()
+        .unwrap_or(MEMORY_TOOL_DEFAULT_NAMESPACE);
+    let memory_card_id = Uuid::parse_str(args.memory_card_id.trim())
+        .map_err(|error| anyhow!("invalid memory_card_id {}: {error}", args.memory_card_id))?;
+    let principal_code = postgres::configured_memory_principal_code()?;
+    let db = postgres::connect_admin(cfg).await?;
+    prepare_mcp_memory_principal(&db, &principal_code, false).await?;
+    let reason = postgres::forget_memory_card_with_admission(
+        &db,
+        &principal_code,
+        &args.project,
+        namespace_code,
+        memory_card_id,
+        args.reason.as_deref(),
+        postgres::MemoryCardForgetSource::Mcp,
+    )
+    .await?;
+    if let Err(error) = crate::memory_vectors::drop_inactive_card_points(cfg, &db).await {
+        eprintln!("amai_memory_forget: vector cleanup deferred: {error:#}");
+    }
+    let structured = json!({
+        "memory_card_id": memory_card_id,
+        "truth_state": "retracted",
+        "status": "inactive",
+        "reason": reason,
+    });
+    Ok(tool_result(
+        format!("retracted memory card {memory_card_id}"),
+        structured,
+    ))
+}
+
+fn skill_thread_message_refs(thread_id: Option<&str>) -> Value {
+    match thread_id {
+        Some(id) if !id.trim().is_empty() => json!([format!("thread:{id}")]),
+        _ => json!([]),
+    }
+}
+
+async fn tool_skill_record_trigger(
+    cfg: &AppConfig,
+    args: SkillRecordTriggerToolArgs,
+) -> Result<Value> {
+    ensure_mcp_skill_card_access(cfg, &args.project, &args.namespace, &args.skill_card_id).await?;
+
+    let db = postgres::connect_admin(cfg).await?;
+    let skill_card_id = Uuid::parse_str(args.skill_card_id.trim())
+        .with_context(|| format!("invalid skill_card_id '{}'", args.skill_card_id))?;
+    let message_refs = skill_thread_message_refs(args.thread_id.as_deref());
+    let evidence_span = json!({
+        "kind": "mcp_skill_trigger",
+        "trigger_input": args.trigger_input.clone(),
+        "matched": args.matched,
+        "summary": args.summary.clone(),
+        "thread_id": args.thread_id.clone(),
+    });
+    // Fail-open per tool contract: a recording failure must not break the turn.
+    match postgres::record_skill_trigger_match(
+        &db,
+        skill_card_id,
+        Some(&args.project),
+        Some(&args.namespace),
+        "project_task",
+        &args.trigger_input,
+        args.matched,
+        args.summary.as_deref(),
+        Some("agent_runtime"),
+        None,
+        None,
+        Some(&message_refs),
+        Some(&evidence_span),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(record) => {
+            let structured = json!({
+                "skill_record_trigger": {
+                    "recorded": true,
+                    "skill_card_id": skill_card_id,
+                    "matched": args.matched,
+                    "skill_trigger_match_id": record.skill_trigger_match_id,
+                }
+            });
+            Ok(tool_result(
+                format!(
+                    "skill trigger recorded for card {} (matched={})",
+                    skill_card_id, args.matched
+                ),
+                structured,
+            ))
+        }
+        Err(error) => {
+            let structured = json!({
+                "skill_record_trigger": {
+                    "recorded": false,
+                    "skill_card_id": skill_card_id,
+                    "reason": format!("{error:#}"),
+                }
+            });
+            Ok(tool_result(
+                format!("skill trigger NOT recorded for card {skill_card_id}: {error:#}"),
+                structured,
+            ))
+        }
+    }
+}
+
+async fn tool_skill_record_outcome(
+    cfg: &AppConfig,
+    args: SkillRecordOutcomeToolArgs,
+) -> Result<Value> {
+    ensure_mcp_skill_card_access(cfg, &args.project, &args.namespace, &args.skill_card_id).await?;
+
+    let db = postgres::connect_admin(cfg).await?;
+    let skill_card_id = Uuid::parse_str(args.skill_card_id.trim())
+        .with_context(|| format!("invalid skill_card_id '{}'", args.skill_card_id))?;
+    if !matches!(args.outcome.as_str(), "success" | "failure" | "partial") {
+        return Err(anyhow!(
+            "outcome must be one of success/failure/partial, got '{}'",
+            args.outcome
+        ));
+    }
+    let mode = args.mode.as_deref().unwrap_or("verified");
+    if !matches!(mode, "trial" | "verified") {
+        return Err(anyhow!(
+            "mode must be one of trial/verified, got '{}'",
+            mode
+        ));
+    }
+    let message_refs = skill_thread_message_refs(args.thread_id.as_deref());
+    // This tool records an outcome after the skill was applied; failure means the applied
+    // procedure produced a bad/partial result, not that it was never applied.
+    let evidence_span = json!({
+        "kind": "agent_outcome",
+        "outcome": args.outcome,
+        "mode": mode,
+        "runtime": args.runtime,
+        "context": args.context,
+        "matched": true,
+        "applied": true,
+    });
+    // Fail-open per tool contract: a recording failure must not break the turn.
+    match postgres::record_skill_reuse_log(
+        &db,
+        skill_card_id,
+        Some(&args.project),
+        Some(&args.namespace),
+        mode,
+        args.task_label.as_deref(),
+        &args.outcome,
+        args.summary.as_deref(),
+        &[],
+        &[],
+        Some("agent_runtime"),
+        Some(&message_refs),
+        Some(&evidence_span),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(record) => {
+            let structured = json!({
+                "skill_record_outcome": {
+                    "recorded": true,
+                    "skill_card_id": skill_card_id,
+                    "outcome": args.outcome,
+                    "mode": mode,
+                    "skill_reuse_log_id": record.skill_reuse_log_id,
+                }
+            });
+            Ok(tool_result(
+                format!(
+                    "skill outcome recorded for card {} (outcome={}, mode={})",
+                    skill_card_id, args.outcome, mode
+                ),
+                structured,
+            ))
+        }
+        Err(error) => {
+            let structured = json!({
+                "skill_record_outcome": {
+                    "recorded": false,
+                    "skill_card_id": skill_card_id,
+                    "reason": format!("{error:#}"),
+                }
+            });
+            Ok(tool_result(
+                format!("skill outcome NOT recorded for card {skill_card_id}: {error:#}"),
+                structured,
+            ))
+        }
+    }
+}
+
+async fn tool_skill_review(cfg: &AppConfig, args: SkillReviewToolArgs) -> Result<Value> {
+    ensure_mcp_skill_card_access(cfg, &args.project, &args.namespace, &args.skill_card_id).await?;
+
+    let db = postgres::connect_admin(cfg).await?;
+    let skill_card_id = Uuid::parse_str(args.skill_card_id.trim())
+        .with_context(|| format!("invalid skill_card_id '{}'", args.skill_card_id))?;
+    let payload = postgres::build_skill_review_payload_for_scope(
+        &db,
+        skill_card_id,
+        &args.project,
+        &args.namespace,
+    )
+    .await?;
+    let title = payload["skill_card"]["skill_title"]
+        .as_str()
+        .unwrap_or("unknown");
+    Ok(tool_result(
+        format!("skill review payload for card {skill_card_id} ({title})"),
+        payload,
     ))
 }
 
@@ -4571,11 +5441,8 @@ fn server_instructions() -> String {
         "Use amai_list_projects when you do not know what is registered.",
         "Use amai_list_namespaces before querying an unfamiliar project.",
         "Use amai_context_pack for retrieval instead of asking for whole repositories.",
+        "Use amai_memory_recall to look up previously saved facts and decisions before asking the user to repeat themselves; use amai_memory_remember to save a durable decision, fact or user preference as one self-contained statement; use amai_memory_forget to retract a saved memory that is wrong or no longer wanted.",
         "Use amai_stack_preflight when you need to know what this machine can honestly support.",
-        "Use amai_observe_whole_cycle when the client only learns assistant output tokens after the context-pack tool call and needs to attach real whole-cycle evidence back to the same event.",
-        "Use amai_observe_whole_cycle_turn when the client learns assistant-generation tokens for one logical turn across multiple context packs and needs a turn-scoped attach without per-event duplication.",
-        "Use amai_token_benchmark when you need a measured token-economy comparison.",
-        "Use amai_token_report when you need cumulative token savings for the current session, budget window, or lifetime.",
         "Use amai_benchmark_coverage when you need the external benchmark and eval coverage map for Amai.",
         "Use amai_memory_matrix when you need the measured product-eval verdict for memory usefulness and isolation.",
         "Use amai_observe_snapshot when you need live stack health and SLA evidence.",
@@ -4864,7 +5731,9 @@ fn protocol_manifest() -> Value {
                     "unrelated_work_allowed_false_blocks_unrelated_work": true,
                     "must_read_prompt_text_true_requires_prompt_before_reply": true,
                     "required_action_kind_resume_required_value": "resume_required_return_task",
-                    "no_silent_drop_must_be_true": true
+                    "no_silent_drop_must_be_true": true,
+                    "required_task_set_nonempty_when_resume_required": true,
+                    "required_task_set_or_valid_refs_nonempty_when_resume_required": true
                 },
                 "live_client_budget_enforcement": {
                     "guard_command": "observe client-budget-gate",
@@ -5022,22 +5891,6 @@ fn protocol_manifest() -> Value {
             "amai_context_pack": {
                 "summary_field": "context_pack_summary",
                 "short_summary_contract": "layer totals plus included/excluded retrieval reasons",
-            },
-            "amai_observe_whole_cycle": {
-                "summary_field": "whole_cycle_observed_attach",
-                "short_summary_contract": "post-call attachment result for whole-cycle observed tokens on an existing context-pack event",
-            },
-            "amai_observe_whole_cycle_turn": {
-                "summary_field": "assistant_generation_turn_observed_attach",
-                "short_summary_contract": "turn-scoped attachment result for assistant-generation tokens that belong to one logical reply across multiple context-pack events",
-            },
-            "amai_token_benchmark": {
-                "summary_field": "token_benchmark_summary",
-                "short_summary_contract": "naive-vs-context token comparison with savings totals",
-            },
-            "amai_token_report": {
-                "summary_field": "token_report_summary",
-                "short_summary_contract": "scope, status, counted-events semantics and saved tokens",
             },
             "amai_memory_matrix": {
                 "summary_field": "memory_matrix_summary",
@@ -5214,53 +6067,6 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "amai_observe_whole_cycle",
-            "description": "Attach post-call whole-cycle observed tokens such as assistant generation back to an existing context-pack event.",
-            "inputSchema": observe_whole_cycle_input_schema(),
-            "annotations": {
-                "title": "Attach Whole-Cycle Observed Tokens",
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            }
-        }),
-        json!({
-            "name": "amai_observe_whole_cycle_turn",
-            "description": "Attach assistant-generation tokens once for a whole turn-group that spans one or more context-pack events.",
-            "inputSchema": observe_whole_cycle_turn_input_schema(),
-            "annotations": {
-                "title": "Attach Turn-Scoped Assistant Generation",
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            }
-        }),
-        json!({
-            "name": "amai_token_benchmark",
-            "description": "Measure naive-scope vs compact context-pack token usage on the same query.",
-            "inputSchema": token_benchmark_input_schema(),
-            "annotations": {
-                "title": "Measure Token Savings",
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            }
-        }),
-        json!({
-            "name": "amai_token_report",
-            "description": "Report cumulative token savings for the current session, budget window, and lifetime.",
-            "inputSchema": token_report_input_schema(),
-            "annotations": {
-                "title": "Token Report",
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            }
-        }),
         json!({
             "name": "amai_memory_matrix",
             "description": "Run the canonical measured memory matrix for Amai and return product-eval verdicts.",
@@ -5341,6 +6147,223 @@ fn tool_definitions() -> Vec<Value> {
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "amai_memory_remember",
+            "description": "Save a durable fact or note into Amai long-term memory (a searchable memory card with provenance). Use for decisions, user preferences, project facts that must survive across chats. Optionally give subject/predicate/object for a structured fact: a newer fact with the same subject+predicate supersedes the older one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Registered project code."},
+                    "namespace": {"type": "string", "description": "Namespace code (default 'continuity')."},
+                    "text": {"type": "string", "description": "The fact/note to remember, in a self-contained sentence or two."},
+                    "title": {"type": "string", "description": "Optional short title (defaults to the start of text)."},
+                    "subject": {"type": "string", "description": "Optional structured fact subject."},
+                    "predicate": {"type": "string", "description": "Optional structured fact predicate."},
+                    "object": {"type": "string", "description": "Optional structured fact object."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."}
+                },
+                "required": ["project", "text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "amai_memory_recall",
+            "description": "Search Amai long-term memory cards in one project/namespace by free text. Returns the most relevant current facts/notes (and counts the use, which strengthens frequently used memories).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Registered project code."},
+                    "namespace": {"type": "string", "description": "Namespace code (default 'continuity')."},
+                    "query": {"type": "string", "description": "What to recall."},
+                    "limit": {"type": "integer", "description": "Max results (default 8, max 25)."}
+                },
+                "required": ["project", "query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "amai_memory_forget",
+            "description": "Retract a memory card that is wrong or no longer wanted. The card is not deleted: it is marked retracted/inactive with an audit transition, so it stops appearing in recall.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Registered project code."},
+                    "namespace": {"type": "string", "description": "Namespace code (default 'continuity')."},
+                    "memory_card_id": {"type": "string", "description": "UUID of the memory card to retract."},
+                    "reason": {"type": "string", "description": "Why it is being retracted."}
+                },
+                "required": ["project", "memory_card_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "amai_skill_search",
+            "description": "Search verified/trial skill cards relevant to a task. Returns compact execution cards (goal, triggers, steps, constraints) ranked by semantic similarity when embeddings are available, with trust/utility fallback otherwise. Use this at the start of a non-trivial task to check if Amai already knows a proven procedure for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Registered project code."
+                    },
+                    "namespace": {
+                        "type": "string",
+                        "description": "Namespace code inside the project (usually 'default')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Free-text task description used for semantic ranking of skill cards."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional context constraint (e.g. 'continuity') to filter skill cards."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "description": "Optional runtime constraint (e.g. 'hermes', 'codex') to filter skill cards."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional model constraint to filter skill cards."
+                    },
+                    "tool": {
+                        "type": "string",
+                        "description": "Optional tool constraint to filter skill cards."
+                    },
+                    "include_shadow": {
+                        "type": "boolean",
+                        "description": "Also include shadow-state cards (default: false — only verified+trial)."
+                    }
+                },
+                "required": ["project", "namespace"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Skill Search",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "amai_skill_record_trigger",
+            "description": "Record that a skill card's trigger condition matched the current task. Call this when you notice a skill applies to the work you are doing, even if you do not run it. Feeds the skill evaluator. Fail-open: returns recorded=false with a reason instead of failing the turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Registered project code that owns the skill card."},
+                    "namespace": {"type": "string", "description": "Namespace code that owns the skill card."},
+                    "skill_card_id": {
+                        "type": "string",
+                        "description": "UUID of the skill card whose trigger matched."
+                    },
+                    "trigger_input": {
+                        "type": "string",
+                        "description": "Short description of the task/context that matched the trigger."
+                    },
+                    "matched": {
+                        "type": "boolean",
+                        "description": "true if the trigger matched, false if it was considered but did not match."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Optional one-line summary of why the trigger matched."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Optional thread/session identifier recorded as message ref basis."
+                    }
+                },
+                "required": ["project", "namespace", "skill_card_id", "trigger_input", "matched"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Skill Record Trigger",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "amai_skill_record_outcome",
+            "description": "Record the outcome of applying a skill card to real work. This is what closes the learning loop: the evaluator promotes/demotes skills based on these outcomes. Call after finishing work where you followed a skill card. Fail-open: returns recorded=false with a reason instead of failing the turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Registered project code that owns the skill card."},
+                    "namespace": {"type": "string", "description": "Namespace code that owns the skill card."},
+                    "skill_card_id": {
+                        "type": "string",
+                        "description": "UUID of the skill card that was applied."
+                    },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["success", "failure", "partial"],
+                        "description": "How the work went after applying the skill."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["trial", "verified"],
+                        "description": "Application mode. 'verified' = the card is verified and you reused it; 'trial' = you tried a not-yet-verified card. Default: 'verified'."
+                    },
+                    "task_label": {
+                        "type": "string",
+                        "description": "Short label of the task where the skill was applied."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Optional one-line summary of what happened."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Optional thread/session identifier recorded as message ref basis."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "description": "Runtime applying the skill (e.g. 'hermes', 'codex'). Required when the card declares runtime constraints."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Context in which the skill is applied (e.g. 'continuity'). Required when the card declares context constraints."
+                    }
+                },
+                "required": ["project", "namespace", "skill_card_id", "outcome"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Skill Record Outcome",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "amai_skill_review",
+            "description": "Build the full review payload for a skill card: card data, evidence, trigger matches, trial runs, evals and reuse logs. Use before relying on a skill or before recording a negative outcome.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Registered project code that owns the skill card."},
+                    "namespace": {"type": "string", "description": "Namespace code that owns the skill card."},
+                    "skill_card_id": {
+                        "type": "string",
+                        "description": "UUID of the skill card to review."
+                    }
+                },
+                "required": ["project", "namespace", "skill_card_id"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Skill Review",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
                 "openWorldHint": false
             }
         }),
@@ -5550,43 +6573,11 @@ fn context_pack_input_schema(include_persist: bool) -> Value {
             }),
         ),
         (
-            "token_source_kind".to_string(),
+            "delivery_source_kind".to_string(),
             json!({
                 "type": "string",
                 "default": "live_context_pack",
-                "description": "Token ledger source kind for this context-pack call. Use proof_/verify_ prefixes for engineering calls."
-            }),
-        ),
-        (
-            "client_prompt_tokens".to_string(),
-            json!({
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional upstream-observed client prompt tokens in the same meter the client/provider reports."
-            }),
-        ),
-        (
-            "assistant_generation_tokens".to_string(),
-            json!({
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional upstream-observed assistant generation tokens for the same context-pack event."
-            }),
-        ),
-        (
-            "tool_overhead_tokens".to_string(),
-            json!({
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional upstream-observed non-retrieval tool overhead tokens for the same context-pack event."
-            }),
-        ),
-        (
-            "continuity_restore_tokens".to_string(),
-            json!({
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional upstream-observed continuity-restore tokens outside retrieval for the same context-pack event."
+                "description": "Internal context-pack delivery origin tag; callers normally omit this field."
             }),
         ),
     ]);
@@ -5624,10 +6615,10 @@ fn continuity_startup_input_schema() -> Value {
                 "default": "continuity",
                 "description": "Continuity namespace code."
             },
-            "token_source_kind": {
+            "delivery_source_kind": {
                 "type": "string",
                 "default": "live_continuity_startup",
-                "description": "Token ledger source kind for continuity-startup observed whole-cycle events. Use proof_/verify_ prefixes for engineering calls."
+                "description": "Internal continuity delivery origin tag; callers normally omit this field."
             }
         },
         "additionalProperties": false
@@ -5681,122 +6672,6 @@ fn continuity_handoff_input_schema() -> Value {
             }
         },
         "required": ["project", "headline", "next_step"],
-        "additionalProperties": false
-    })
-}
-
-fn token_benchmark_input_schema() -> Value {
-    let mut schema = context_pack_input_schema(false);
-    let properties = schema
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-        .expect("context pack schema always has properties");
-    properties.insert(
-        "tokenizer".to_string(),
-        json!({
-            "type": "string",
-            "default": "o200k_base",
-            "enum": ["o200k_base", "cl100k_base"]
-        }),
-    );
-    properties.insert(
-        "naive_limit_files".to_string(),
-        json!({
-            "type": "integer",
-            "minimum": 1,
-            "default": 20
-        }),
-    );
-    properties.insert(
-        "naive_max_bytes_per_file".to_string(),
-        json!({
-            "type": "integer",
-            "minimum": 1,
-            "default": 32768
-        }),
-    );
-    schema
-}
-
-fn token_report_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "budget_profile": {
-                "type": "string",
-                "description": "Optional canonical token budget profile code such as client_primary_budget. Provider- or duration-shaped profile names are not accepted."
-            },
-            "include_verify_events": {
-                "type": "boolean",
-                "description": "Whether verification and benchmark events should be included with live token usage.",
-                "default": false
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
-fn observe_whole_cycle_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "context_pack_id": {
-                "type": "string",
-                "description": "Context-pack id returned by amai_context_pack for the event that should receive whole-cycle observed tokens."
-            },
-            "client_prompt_tokens": {
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional observed client prompt tokens in the same meter the client/provider reports."
-            },
-            "assistant_generation_tokens": {
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional observed assistant generation tokens learned after the client finished its answer."
-            },
-            "tool_overhead_tokens": {
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional observed non-retrieval tool overhead tokens for the same context-pack event."
-            },
-            "continuity_restore_tokens": {
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Optional observed continuity-restore tokens outside retrieval for the same context-pack event."
-            }
-        },
-        "required": ["context_pack_id"],
-        "additionalProperties": false
-    })
-}
-
-fn observe_whole_cycle_turn_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "thread_id": {
-                "type": ["string", "null"],
-                "description": "Optional thread id for the turn-group. If omitted, Amai infers it from working_state metadata for the provided context packs and fails closed on ambiguity."
-            },
-            "turn_id": {
-                "type": "string",
-                "description": "Logical turn id whose assistant-generation tokens should be counted once for the whole turn-group."
-            },
-            "context_pack_ids": {
-                "type": "array",
-                "description": "One or more context-pack ids that belong to the same logical turn-group.",
-                "items": {
-                    "type": "string"
-                },
-                "minItems": 1
-            },
-            "assistant_generation_tokens": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "Observed assistant-generation tokens for the whole turn-group. These tokens are counted once, not once per context pack."
-            }
-        },
-        "required": ["turn_id", "context_pack_ids", "assistant_generation_tokens"],
         "additionalProperties": false
     })
 }
@@ -5933,14 +6808,31 @@ fn normalized_server_name(raw: &str) -> Result<String> {
 fn render_client_config(args: &McpConfigArgs) -> Result<String> {
     let client = args.client.trim().to_ascii_lowercase();
     let repo_root = args.cwd.clone().unwrap_or(discover_repo_root()?);
+    let project_root = args
+        .project_root
+        .clone()
+        .unwrap_or_else(|| repo_root.clone());
     let cwd = repo_root.display().to_string();
-    let launcher = resolve_launcher(
+    let project_root = project_root.display().to_string();
+    let agent_code = memory_principal_code_for_client(&client, &repo_root)?;
+    let mut launcher = resolve_launcher(
         &repo_root,
         &args.launcher_platform,
         args.command.as_deref(),
         args.ssh_destination.as_deref(),
         args.remote_repo_root.as_deref(),
     )?;
+    if args.ssh_destination.is_some() {
+        if let Some(remote_command) = launcher.args.get_mut(1) {
+            let suffix = " && ./scripts/run_mcp_stdio.sh";
+            if let Some(prefix) = remote_command.strip_suffix(suffix) {
+                *remote_command = format!(
+                    "{prefix} && AMAI_AGENT_CODE={} ./scripts/run_mcp_stdio.sh",
+                    shell_escape_single_quotes(&agent_code)
+                );
+            }
+        }
+    }
     let server_name = normalized_server_name(&args.server_name)?;
 
     match config_shape_for_client(&client)? {
@@ -5949,7 +6841,8 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
             "transport": "stdio",
             "command": launcher.command,
             "args": launcher.args,
-            "cwd": cwd
+            "cwd": cwd,
+            "env": { "AMAI_AGENT_CODE": agent_code, "AMAI_PROJECT_ROOT": project_root }
         }))
         .context("failed to render generic MCP config"),
         ConfigShape::VscodeJson => serde_json::to_string_pretty(&json!({
@@ -5958,7 +6851,8 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
                     "type": "stdio",
                     "command": launcher.command,
                     "args": launcher.args,
-                    "cwd": cwd
+                    "cwd": cwd,
+                    "env": { "AMAI_AGENT_CODE": agent_code, "AMAI_PROJECT_ROOT": project_root }
                 }
             }
         }))
@@ -5968,7 +6862,8 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
                 server_name: {
                     "command": launcher.command,
                     "args": launcher.args,
-                    "cwd": cwd
+                    "cwd": cwd,
+                    "env": { "AMAI_AGENT_CODE": agent_code, "AMAI_PROJECT_ROOT": project_root }
                 }
             }
         }))
@@ -5979,7 +6874,8 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
                     server_name: {
                         "command": launcher.command,
                         "args": launcher.args,
-                        "cwd": cwd
+                        "cwd": cwd,
+                        "env": { "AMAI_AGENT_CODE": agent_code, "AMAI_PROJECT_ROOT": project_root }
                     }
                 }
             }
@@ -5993,7 +6889,8 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
                         .chain(launcher.args)
                         .collect::<Vec<_>>(),
                     "environment": {
-                        "AMAI_PROJECT_ROOT": cwd
+                        "AMAI_PROJECT_ROOT": project_root,
+                        "AMAI_AGENT_CODE": agent_code
                     },
                     "enabled": true
                 }
@@ -6007,6 +6904,16 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
                 "args".to_string(),
                 toml::Value::Array(launcher.args.into_iter().map(toml::Value::String).collect()),
             );
+            let mut env_table = toml::map::Map::new();
+            env_table.insert(
+                "AMAI_AGENT_CODE".to_string(),
+                toml::Value::String(agent_code),
+            );
+            env_table.insert(
+                "AMAI_PROJECT_ROOT".to_string(),
+                toml::Value::String(project_root),
+            );
+            server_table.insert("env".to_string(), toml::Value::Table(env_table));
 
             let mut mcp_servers = toml::map::Map::new();
             mcp_servers.insert(server_name, toml::Value::Table(server_table));
@@ -6021,8 +6928,35 @@ fn render_client_config(args: &McpConfigArgs) -> Result<String> {
             &server_name,
             &launcher.command,
             &launcher.args,
+            &agent_code,
+            &project_root,
         )),
     }
+}
+
+fn memory_principal_code_for_client(client: &str, repo_root: &Path) -> Result<String> {
+    let client = client.trim().to_ascii_lowercase();
+    let manifest_path = repo_root.join("config/client_targets.toml");
+    let configured = if manifest_path.is_file() {
+        let content = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+        let manifest: toml::Value = toml::from_str(&content)
+            .context("failed to parse config/client_targets.toml for MCP principal")?;
+        manifest
+            .get("clients")
+            .and_then(|clients| clients.get(&client))
+            .and_then(|target| target.get("agent_code"))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+    let code = configured.unwrap_or_else(|| format!("amai-mcp-v1-{client}"));
+    postgres::validate_memory_principal_code(&code).with_context(|| {
+        format!("invalid configured MCP memory principal code for client {client}")
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -6040,7 +6974,7 @@ fn config_shape_for_client(client: &str) -> Result<ConfigShape> {
     match client.trim().to_ascii_lowercase().as_str() {
         "generic" => Ok(ConfigShape::GenericJson),
         "vscode" => Ok(ConfigShape::VscodeJson),
-        "cursor" | "claude-desktop" | "claude-code" | "kimi-code" => {
+        "cursor" | "claude-desktop" | "claude-code" | "kimi-code" | "continue" | "cline" => {
             Ok(ConfigShape::McpServersJson)
         }
         "openclaw" => Ok(ConfigShape::OpenClawJson),
@@ -6048,7 +6982,7 @@ fn config_shape_for_client(client: &str) -> Result<ConfigShape> {
         "codex" => Ok(ConfigShape::CodexToml),
         "hermes" => Ok(ConfigShape::HermesYaml),
         other => Err(anyhow!(
-            "unsupported MCP client config target: {other}; use generic|vscode|cursor|claude-desktop|claude-code|codex|hermes|openclaw|opencode|kimi-code"
+            "unsupported MCP client config target: {other}; use generic|vscode|cursor|claude-desktop|claude-code|codex|hermes|openclaw|opencode|kimi-code|continue|cline"
         )),
     }
 }
@@ -6066,6 +7000,11 @@ fn resolve_launcher(
     ssh_destination: Option<&str>,
     remote_repo_root: Option<&Path>,
 ) -> Result<LauncherCommand> {
+    if explicit_command.is_some() && ssh_destination.is_some() {
+        return Err(anyhow!(
+            "--command cannot be combined with --ssh-destination; the remote launcher must be generated so its principal environment is preserved"
+        ));
+    }
     if let Some(command) = explicit_command {
         return Ok(LauncherCommand {
             command: command.to_string(),
@@ -6246,6 +7185,11 @@ fn openclaw_cli_command_missing(error: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
     })
+}
+
+fn openclaw_cli_size_drop_rejected(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Config write rejected:") && message.contains("size-drop:")
 }
 
 fn openclaw_cli_set_server(config_path: &Path, server_name: &str, rendered: &str) -> Result<()> {
@@ -6622,7 +7566,7 @@ fn remove_openclaw_server_from_file(
     let removed = root
         .get_mut("mcp")
         .and_then(Value::as_object_mut)
-        .and_then(|mcp| {
+        .map(|mcp| {
             let removed = mcp
                 .get_mut("servers")
                 .and_then(Value::as_object_mut)
@@ -6635,7 +7579,7 @@ fn remove_openclaw_server_from_file(
             if servers_empty {
                 mcp.remove("servers");
             }
-            Some(removed)
+            removed
         })
         .unwrap_or(false);
     let mcp_empty = root
@@ -6956,17 +7900,31 @@ fn remove_yaml_server(
     Ok((updated, true, is_empty))
 }
 
-fn render_hermes_yaml_config(server_name: &str, command: &str, args: &[String]) -> String {
+fn render_hermes_yaml_config(
+    server_name: &str,
+    command: &str,
+    args: &[String],
+    agent_code: &str,
+    project_root: &str,
+) -> String {
     format!(
         "mcp_servers:\n{}",
-        render_hermes_yaml_server_block(server_name, Some(command), args)
+        render_hermes_yaml_server_block_with_project_root(
+            server_name,
+            Some(command),
+            args,
+            Some(agent_code),
+            Some(project_root),
+        )
     )
 }
 
-fn render_hermes_yaml_server_block(
+fn render_hermes_yaml_server_block_with_project_root(
     server_name: &str,
     command: Option<&str>,
     args: &[String],
+    agent_code: Option<&str>,
+    project_root: Option<&str>,
 ) -> String {
     let key = yaml_key(server_name);
     let mut lines = vec![format!("  {key}:")];
@@ -6979,6 +7937,21 @@ fn render_hermes_yaml_server_block(
         lines.push("    args:".to_string());
         for arg in args {
             lines.push(format!("      - {}", yaml_scalar(arg)));
+        }
+    }
+    if agent_code.is_some() || project_root.is_some() {
+        lines.push("    env:".to_string());
+        if let Some(agent_code) = agent_code {
+            lines.push(format!(
+                "      AMAI_AGENT_CODE: {}",
+                yaml_scalar(agent_code)
+            ));
+        }
+        if let Some(project_root) = project_root {
+            lines.push(format!(
+                "      AMAI_PROJECT_ROOT: {}",
+                yaml_scalar(project_root)
+            ));
         }
     }
     format!("{}\n", lines.join("\n"))
@@ -7193,6 +8166,102 @@ struct ListNamespacesArgs {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+struct MemoryRememberToolArgs {
+    project: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    text: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    predicate: Option<String>,
+    #[serde(default)]
+    object: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct MemoryRecallToolArgs {
+    project: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    query: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct MemoryForgetToolArgs {
+    project: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    memory_card_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SkillSearchToolArgs {
+    project: String,
+    namespace: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    runtime: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    include_shadow: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SkillRecordTriggerToolArgs {
+    project: String,
+    namespace: String,
+    skill_card_id: String,
+    trigger_input: String,
+    matched: bool,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SkillRecordOutcomeToolArgs {
+    project: String,
+    namespace: String,
+    skill_card_id: String,
+    outcome: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    task_label: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    runtime: Option<String>,
+    #[serde(default)]
+    context: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SkillReviewToolArgs {
+    project: String,
+    namespace: String,
+    skill_card_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ContextPackToolArgs {
     #[serde(default)]
     project: String,
@@ -7213,16 +8282,8 @@ struct ContextPackToolArgs {
     limit_semantic_chunks: usize,
     #[serde(default)]
     at_epoch_ms: Option<i64>,
-    #[serde(default = "default_context_pack_token_source_kind")]
-    token_source_kind: String,
-    #[serde(default)]
-    client_prompt_tokens: Option<u64>,
-    #[serde(default)]
-    assistant_generation_tokens: Option<u64>,
-    #[serde(default)]
-    tool_overhead_tokens: Option<u64>,
-    #[serde(default)]
-    continuity_restore_tokens: Option<u64>,
+    #[serde(default = "default_context_pack_delivery_source_kind")]
+    delivery_source_kind: String,
     #[serde(default = "default_true")]
     persist: bool,
 }
@@ -7235,8 +8296,8 @@ struct ContinuityStartupToolArgs {
     repo_root: Option<String>,
     #[serde(default = "default_continuity_namespace")]
     namespace: String,
-    #[serde(default = "default_continuity_startup_token_source_kind")]
-    token_source_kind: String,
+    #[serde(default = "default_continuity_startup_delivery_source_kind")]
+    delivery_source_kind: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -7261,32 +8322,6 @@ struct ContinuityHandoffToolArgs {
     promote_active_workline: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct ObserveWholeCycleToolArgs {
-    #[serde(default)]
-    context_pack_id: String,
-    #[serde(default)]
-    client_prompt_tokens: Option<u64>,
-    #[serde(default)]
-    assistant_generation_tokens: Option<u64>,
-    #[serde(default)]
-    tool_overhead_tokens: Option<u64>,
-    #[serde(default)]
-    continuity_restore_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct ObserveWholeCycleTurnToolArgs {
-    #[serde(default)]
-    thread_id: Option<String>,
-    #[serde(default)]
-    turn_id: String,
-    #[serde(default)]
-    context_pack_ids: Vec<String>,
-    #[serde(default)]
-    assistant_generation_tokens: u64,
-}
-
 impl ContextPackToolArgs {
     fn to_context_args(&self) -> ContextPackArgs {
         ContextPackArgs {
@@ -7300,11 +8335,11 @@ impl ContextPackToolArgs {
             limit_chunks: self.limit_chunks,
             limit_semantic_chunks: self.limit_semantic_chunks,
             at_epoch_ms: self.at_epoch_ms,
-            token_source_kind: self.token_source_kind.clone(),
-            client_prompt_tokens: self.client_prompt_tokens,
-            assistant_generation_tokens: self.assistant_generation_tokens,
-            tool_overhead_tokens: self.tool_overhead_tokens,
-            continuity_restore_tokens: self.continuity_restore_tokens,
+            token_source_kind: self.delivery_source_kind.clone(),
+            client_prompt_tokens: None,
+            assistant_generation_tokens: None,
+            tool_overhead_tokens: None,
+            continuity_restore_tokens: None,
         }
     }
 }
@@ -7319,41 +8354,10 @@ impl ContinuityStartupToolArgs {
             runtime_state_json: false,
             internal_preview_json: false,
             internal_raw_json: false,
-            token_source_kind: self.token_source_kind.clone(),
+            token_source_kind: self.delivery_source_kind.clone(),
             skip_live_client_budget_guard: false,
         }
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct TokenBenchmarkToolArgs {
-    #[serde(flatten)]
-    context: ContextPackToolArgs,
-    #[serde(default = "default_tokenizer")]
-    tokenizer: String,
-    #[serde(default = "default_naive_limit_files")]
-    naive_limit_files: usize,
-    #[serde(default = "default_naive_max_bytes_per_file")]
-    naive_max_bytes_per_file: usize,
-}
-
-impl TokenBenchmarkToolArgs {
-    fn to_verify_args(&self) -> VerifyTokenBenchmarkArgs {
-        VerifyTokenBenchmarkArgs {
-            context: self.context.to_context_args(),
-            tokenizer: self.tokenizer.clone(),
-            naive_limit_files: self.naive_limit_files,
-            naive_max_bytes_per_file: self.naive_max_bytes_per_file,
-            min_savings_factor: 0.0,
-            min_savings_percent: 0.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct TokenReportToolArgs {
-    budget_profile: Option<String>,
-    include_verify_events: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -7428,11 +8432,11 @@ fn default_limit_semantic_chunks() -> usize {
     8
 }
 
-fn default_context_pack_token_source_kind() -> String {
+fn default_context_pack_delivery_source_kind() -> String {
     "live_context_pack".to_string()
 }
 
-fn default_continuity_startup_token_source_kind() -> String {
+fn default_continuity_startup_delivery_source_kind() -> String {
     "live_continuity_startup".to_string()
 }
 
@@ -7450,18 +8454,6 @@ fn default_memory_matrix() -> String {
 
 fn default_memory_project_prefix() -> String {
     "memory_eval".to_string()
-}
-
-fn default_tokenizer() -> String {
-    "o200k_base".to_string()
-}
-
-fn default_naive_limit_files() -> usize {
-    20
-}
-
-fn default_naive_max_bytes_per_file() -> usize {
-    32768
 }
 
 fn default_warm_query() -> String {
@@ -7564,14 +8556,13 @@ mod tests {
         context_pack_contains_primary_project, context_pack_input_schema, context_pack_summary,
         context_pack_tool_result_payload, context_pack_tool_stats_block, context_pack_tool_summary,
         continuity_handoff_input_schema, continuity_startup_input_schema,
-        continuity_startup_summary, inject_proof_tool_arguments, mcp_tool_error_result,
-        memory_matrix_summary, new_mcp_proof_thread_id, normalized_server_name,
-        observe_snapshot_matrix_summary, observe_snapshot_summary,
-        observe_whole_cycle_input_schema, observe_whole_cycle_turn_input_schema, prompt_result,
-        protocol_manifest, render_client_config, snapshot_has_only_ignored_critical_metrics,
-        stack_preflight_summary, summarize_codes, summarize_namespace_modes,
-        token_benchmark_summary, token_report_summary, tool_requires_live_client_budget_preflight,
-        tool_result, validate_initialize_protocol_version, validate_tool_request_arguments,
+        continuity_startup_summary, force_local_strict_retrieval_mode, inject_proof_tool_arguments,
+        mcp_tool_error_result, memory_matrix_summary, new_mcp_proof_thread_id,
+        normalized_server_name, observe_snapshot_matrix_summary, observe_snapshot_summary,
+        prompt_result, protocol_manifest, render_client_config, resolve_launcher,
+        snapshot_has_only_ignored_critical_metrics, stack_preflight_summary, summarize_codes,
+        summarize_namespace_modes, tool_result,
+        validate_initialize_protocol_version, validate_tool_request_arguments,
         verify_mcp_scope_label, verify_mcp_scope_requires_memory_matrix,
         verify_mcp_scope_requires_warm_cache, warm_cache_summary,
     };
@@ -7607,7 +8598,9 @@ mod tests {
                 }
                 if let Some((key, value)) = trimmed.split_once('=') {
                     unsafe {
-                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                        if std::env::var_os(key.trim()).is_none() {
+                            std::env::set_var(key.trim(), value.trim_matches('"'));
+                        }
                     }
                 }
             }
@@ -7663,6 +8656,7 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7670,6 +8664,93 @@ mod tests {
             serde_json::from_str(&config).expect("config must be valid JSON");
         assert_eq!(json["servers"]["amai"]["type"], "stdio");
         assert_eq!(json["servers"]["amai"]["command"], "/tmp/run_mcp_stdio.sh");
+        assert_eq!(
+            json["servers"]["amai"]["env"]["AMAI_AGENT_CODE"],
+            "amai-mcp-v1-vscode"
+        );
+    }
+
+    #[test]
+    fn renders_continue_and_cline_mcp_servers_configs() {
+        for client in ["continue", "cline"] {
+            let config = render_client_config(&McpConfigArgs {
+                client: client.to_string(),
+                server_name: "amai".to_string(),
+                launcher_platform: "auto".to_string(),
+                ssh_destination: None,
+                remote_repo_root: None,
+                command: Some("/tmp/run_mcp_stdio.sh".to_string()),
+                cwd: Some(PathBuf::from("/tmp/amai")),
+                project_root: None,
+                output: None,
+            })
+            .expect("client config should render");
+            let json: serde_json::Value =
+                serde_json::from_str(&config).expect("client config must be valid JSON");
+            assert_eq!(
+                json["mcpServers"]["amai"]["command"],
+                "/tmp/run_mcp_stdio.sh"
+            );
+            assert_eq!(json["mcpServers"]["amai"]["cwd"], "/tmp/amai");
+            assert_eq!(
+                json["mcpServers"]["amai"]["env"]["AMAI_AGENT_CODE"],
+                format!("amai-mcp-v1-{client}")
+            );
+        }
+    }
+
+    #[test]
+    fn continuity_client_configs_bind_helper_checkout_and_workspace_separately() {
+        let temp =
+            std::env::temp_dir().join(format!("amai-project-root-binding-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).expect("create target workspace");
+        let helper_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for client in ["codex", "continue", "cline", "opencode", "kimi-code"] {
+            let args = McpConfigArgs {
+                client: client.to_string(),
+                server_name: "amai".to_string(),
+                launcher_platform: "auto".to_string(),
+                ssh_destination: None,
+                remote_repo_root: None,
+                command: None,
+                cwd: Some(helper_root.clone()),
+                project_root: Some(temp.clone()),
+                output: None,
+            };
+            let rendered = super::render_client_config(&args).expect("render client config");
+            match client {
+                "codex" => {
+                    let config: toml::Value = toml::from_str(&rendered).expect("valid Codex TOML");
+                    assert_eq!(
+                        config["mcp_servers"]["amai"]["env"]["AMAI_PROJECT_ROOT"].as_str(),
+                        Some(temp.to_str().unwrap())
+                    );
+                }
+                "opencode" => {
+                    let config: Value =
+                        serde_json::from_str(&rendered).expect("valid OpenCode JSON");
+                    assert_eq!(
+                        config["mcp"]["amai"]["environment"]["AMAI_PROJECT_ROOT"].as_str(),
+                        Some(temp.to_str().unwrap())
+                    );
+                }
+                _ => {
+                    let config: Value =
+                        serde_json::from_str(&rendered).expect("valid mcpServers JSON");
+                    assert_eq!(
+                        config["mcpServers"]["amai"]["env"]["AMAI_PROJECT_ROOT"].as_str(),
+                        Some(temp.to_str().unwrap()),
+                        "{client} must receive the selected workspace root"
+                    );
+                    assert_eq!(
+                        config["mcpServers"]["amai"]["cwd"].as_str(),
+                        Some(helper_root.to_str().unwrap()),
+                        "{client} must launch from the Amai helper checkout"
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&temp).ok();
     }
 
     #[test]
@@ -7682,6 +8763,7 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7690,6 +8772,28 @@ mod tests {
             value["mcp_servers"]["amai"]["command"].as_str(),
             Some("/tmp/run_mcp_stdio.sh")
         );
+        assert_eq!(
+            value["mcp_servers"]["amai"]["env"]["AMAI_AGENT_CODE"].as_str(),
+            Some("amai-mcp-v1-codex")
+        );
+    }
+
+    #[test]
+    fn mcp_memory_principal_uses_client_target_registry() {
+        let temp_root = std::env::temp_dir().join(format!("amai-mcp-principal-{}", Uuid::new_v4()));
+        let config_dir = temp_root.join("config");
+        fs::create_dir_all(&config_dir).expect("create config directory");
+        fs::write(
+            config_dir.join("client_targets.toml"),
+            "[clients.vscode]\ndisplay_name = \"VS Code\"\nagent_code = \"custom-vscode-principal\"\n",
+        )
+        .expect("write client target registry");
+        assert_eq!(
+            super::memory_principal_code_for_client("vscode", &temp_root)
+                .expect("resolve principal"),
+            "custom-vscode-principal"
+        );
+        fs::remove_dir_all(&temp_root).expect("remove temp root");
     }
 
     #[test]
@@ -7708,6 +8812,7 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7728,12 +8833,24 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
         assert!(config.contains("mcp_servers:"));
         assert!(config.contains("  amai:"));
         assert!(config.contains("    command: '/tmp/run_mcp_stdio.sh'"));
+        assert!(config.contains("      AMAI_AGENT_CODE: 'amai-mcp-v1-hermes'"));
+    }
+
+    #[test]
+    fn openclaw_size_drop_rejection_is_a_safe_file_fallback_case() {
+        let rejected = anyhow::anyhow!(
+            "openclaw mcp unset failed: Config write rejected: /tmp/openclaw.json (size-drop:593->223)"
+        );
+        let unrelated = anyhow::anyhow!("openclaw mcp unset failed: permission denied");
+        assert!(super::openclaw_cli_size_drop_rejected(&rejected));
+        assert!(!super::openclaw_cli_size_drop_rejected(&unrelated));
     }
 
     #[test]
@@ -7746,6 +8863,7 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7756,6 +8874,144 @@ mod tests {
             "/tmp/run_mcp_stdio.sh"
         );
         assert_eq!(json["mcp"]["servers"]["amai"]["cwd"], "/tmp/amai");
+        assert_eq!(
+            json["mcp"]["servers"]["amai"]["env"]["AMAI_AGENT_CODE"],
+            "amai-mcp-v1-openclaw"
+        );
+    }
+
+    #[test]
+    fn legacy_client_config_migration_allows_only_known_project_root_drift() {
+        let temp = std::env::temp_dir().join(format!("amai-legacy-config-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).expect("create workspace");
+        let helper_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let output = temp.join(".kimi-code/mcp.json");
+        let args = McpConfigArgs {
+            client: "kimi-code".to_string(),
+            server_name: "amai".to_string(),
+            launcher_platform: "auto".to_string(),
+            ssh_destination: None,
+            remote_repo_root: None,
+            command: None,
+            cwd: Some(helper_root.clone()),
+            project_root: Some(temp.clone()),
+            output: Some(output.clone()),
+        };
+        let mut config: Value =
+            serde_json::from_str(&super::render_client_config(&args).unwrap()).unwrap();
+        config["mcpServers"]["amai"]["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove("AMAI_PROJECT_ROOT");
+        config["mcpServers"]["amai"]["cwd"] = json!(temp.to_str().unwrap());
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        assert!(super::client_config_server_matches_known_legacy(&args, &helper_root).unwrap());
+
+        config["mcpServers"]["amai"]["env"]["AMAI_PROJECT_ROOT"] =
+            json!(helper_root.to_str().unwrap());
+        fs::write(&output, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        assert!(super::client_config_server_matches_known_legacy(&args, &helper_root).unwrap());
+
+        config["mcpServers"]["amai"]["env"]["AMAI_PROJECT_ROOT"] =
+            json!(temp.join("other").display().to_string());
+        fs::write(&output, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        assert!(!super::client_config_server_matches_known_legacy(&args, &helper_root).unwrap());
+
+        config["mcpServers"]["amai"]["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove("AMAI_PROJECT_ROOT");
+        config["mcpServers"]["amai"]["command"] = json!("user-edited-command");
+        fs::write(&output, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        assert!(!super::client_config_server_matches_known_legacy(&args, &helper_root).unwrap());
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn guarded_mcp_config_write_and_disconnect_preserve_changed_user_entry() {
+        let temp = std::env::temp_dir().join(format!("amai-guarded-mcp-config-{}", Uuid::new_v4()));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let output = workspace.join(".kimi-code/mcp.json");
+        let helper_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let args = McpConfigArgs {
+            client: "kimi-code".to_string(),
+            server_name: "amai".to_string(),
+            launcher_platform: "auto".to_string(),
+            ssh_destination: None,
+            remote_repo_root: None,
+            command: None,
+            cwd: Some(helper_root),
+            project_root: Some(workspace.clone()),
+            output: Some(output.clone()),
+        };
+        super::write_client_config(&args).expect("write initial Amai config");
+        let fingerprint = super::client_config_server_fingerprint(&args)
+            .expect("fingerprint generated server")
+            .expect("Amai entry exists");
+
+        let mut config: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+        config["user_setting"] = json!({"keep": true});
+        fs::write(&output, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        assert_eq!(
+            super::client_config_server_fingerprint(&args)
+                .unwrap()
+                .as_deref(),
+            Some(fingerprint.as_str()),
+            "unrelated config edits must not change the managed-entry fingerprint"
+        );
+
+        config["mcpServers"]["amai"]["command"] = json!("user-edited-command");
+        let changed = serde_json::to_vec_pretty(&config).unwrap();
+        fs::write(&output, &changed).unwrap();
+        assert!(super::remove_client_config_if_fingerprint(&args, true, &fingerprint).is_err());
+        assert!(super::write_client_config_guarded(&args, Some(&fingerprint), false).is_err());
+        assert!(super::write_client_config_guarded(&args, None, true).is_err());
+        assert_eq!(
+            fs::read(&output).unwrap(),
+            changed,
+            "failed guards must preserve user-edited bytes"
+        );
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_config_write_preserves_symlink_and_existing_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = std::env::temp_dir().join(format!("amai-atomic-config-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).expect("create temp directory");
+        let target = temp.join("real-config.json");
+        let link = temp.join("config.json");
+        fs::write(&target, "{\"keep\":true}\n").expect("seed config");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).expect("set mode");
+        symlink(&target, &link).expect("create config symlink");
+
+        let args = McpConfigArgs {
+            client: "generic".to_string(),
+            server_name: "amai".to_string(),
+            launcher_platform: "auto".to_string(),
+            ssh_destination: None,
+            remote_repo_root: None,
+            command: None,
+            cwd: None,
+            project_root: None,
+            output: Some(link.clone()),
+        };
+        super::atomic_write_config(&args, &link, b"{\"keep\":true,\"updated\":true}\n")
+            .expect("atomic write through symlink");
+
+        assert!(link.is_symlink(), "the caller's symlink must remain intact");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"keep\":true,\"updated\":true}\n"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        fs::remove_dir_all(&temp).ok();
     }
 
     #[test]
@@ -7776,6 +9032,7 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: Some(output.clone()),
         })
         .expect("merge OpenCode config");
@@ -7790,6 +9047,10 @@ mod tests {
             json!(["/tmp/run_mcp_stdio.sh"])
         );
         assert_eq!(value["mcp"]["amai"]["enabled"], json!(true));
+        assert_eq!(
+            value["mcp"]["amai"]["environment"]["AMAI_AGENT_CODE"],
+            "amai-mcp-v1-opencode"
+        );
         fs::remove_dir_all(&temp_root).expect("remove temp root");
     }
 
@@ -7811,6 +9072,7 @@ mod tests {
             remote_repo_root: None,
             command: Some("/tmp/run_mcp_stdio.sh".to_string()),
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: Some(output.clone()),
         })
         .expect("merge config");
@@ -7835,12 +9097,17 @@ mod tests {
             remote_repo_root: None,
             command: None,
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
         let json: serde_json::Value =
             serde_json::from_str(&config).expect("config must be valid JSON");
         assert_eq!(json["mcpServers"]["amai"]["command"], "powershell.exe");
+        assert_eq!(
+            json["mcpServers"]["amai"]["env"]["AMAI_AGENT_CODE"],
+            "amai-mcp-v1-cursor"
+        );
         let args = json["mcpServers"]["amai"]["args"]
             .as_array()
             .expect("args must be array");
@@ -7860,6 +9127,7 @@ mod tests {
             remote_repo_root: Some(PathBuf::from("/srv/amai")),
             command: None,
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7870,7 +9138,14 @@ mod tests {
             .as_array()
             .expect("args must be array");
         assert_eq!(args[0], "ops@example-host");
-        assert_eq!(args[1], "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh");
+        assert_eq!(
+            args[1],
+            "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-cursor' ./scripts/run_mcp_stdio.sh"
+        );
+        assert_eq!(
+            json["mcpServers"]["amai"]["env"]["AMAI_AGENT_CODE"],
+            "amai-mcp-v1-cursor"
+        );
     }
 
     #[test]
@@ -7883,6 +9158,7 @@ mod tests {
             remote_repo_root: Some(PathBuf::from("/srv/amai")),
             command: None,
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7890,7 +9166,7 @@ mod tests {
         assert!(config.contains("  amai:"));
         assert!(config.contains("    command: 'ssh'"));
         assert!(config.contains("    - 'ops@example-host'"));
-        assert!(config.contains("    - 'cd ''/srv/amai'' && ./scripts/run_mcp_stdio.sh'"));
+        assert!(config.contains("    - 'cd ''/srv/amai'' && AMAI_AGENT_CODE=''amai-mcp-v1-hermes'' ./scripts/run_mcp_stdio.sh'"));
     }
 
     #[test]
@@ -7903,6 +9179,7 @@ mod tests {
             remote_repo_root: Some(PathBuf::from("/srv/amai")),
             command: None,
             cwd: Some(PathBuf::from("/tmp/amai")),
+            project_root: None,
             output: None,
         })
         .expect("render should succeed");
@@ -7913,52 +9190,10 @@ mod tests {
             .as_array()
             .expect("args must be array");
         assert_eq!(args[0], "ops@example-host");
-        assert_eq!(args[1], "cd '/srv/amai' && ./scripts/run_mcp_stdio.sh");
-    }
-
-    #[test]
-    fn context_pack_schema_exposes_whole_cycle_observed_fields() {
-        let schema = context_pack_input_schema(true);
-        let properties = schema["properties"]
-            .as_object()
-            .expect("properties must be object");
-        for field in [
-            "client_prompt_tokens",
-            "assistant_generation_tokens",
-            "tool_overhead_tokens",
-            "continuity_restore_tokens",
-        ] {
-            assert!(properties.contains_key(field), "missing field {field}");
-        }
-    }
-
-    #[test]
-    fn context_pack_tool_args_forward_whole_cycle_observed_fields() {
-        let args = ContextPackToolArgs {
-            project: "art".to_string(),
-            namespace: "continuity".to_string(),
-            query: "same meter".to_string(),
-            retrieval_mode: Some("local_strict".to_string()),
-            disable_cache: false,
-            limit_documents: 5,
-            limit_symbols: 8,
-            limit_chunks: 8,
-            limit_semantic_chunks: 8,
-            at_epoch_ms: None,
-            token_source_kind: "proof_mcp_context_pack".to_string(),
-            client_prompt_tokens: Some(42),
-            assistant_generation_tokens: Some(24),
-            tool_overhead_tokens: Some(7),
-            continuity_restore_tokens: Some(3),
-            persist: true,
-        };
-
-        let context = args.to_context_args();
-        assert_eq!(context.token_source_kind, "proof_mcp_context_pack");
-        assert_eq!(context.client_prompt_tokens, Some(42));
-        assert_eq!(context.assistant_generation_tokens, Some(24));
-        assert_eq!(context.tool_overhead_tokens, Some(7));
-        assert_eq!(context.continuity_restore_tokens, Some(3));
+        assert_eq!(
+            args[1],
+            "cd '/srv/amai' && AMAI_AGENT_CODE='amai-mcp-v1-openclaw' ./scripts/run_mcp_stdio.sh"
+        );
     }
 
     #[test]
@@ -7970,7 +9205,7 @@ mod tests {
         assert!(properties.contains_key("project"));
         assert!(properties.contains_key("repo_root"));
         assert!(properties.contains_key("namespace"));
-        assert!(properties.contains_key("token_source_kind"));
+        assert!(properties.contains_key("delivery_source_kind"));
     }
 
     #[test]
@@ -7995,7 +9230,7 @@ mod tests {
             project: Some("art".to_string()),
             repo_root: Some("/tmp/art".to_string()),
             namespace: "continuity".to_string(),
-            token_source_kind: "proof_mcp_continuity_startup".to_string(),
+            delivery_source_kind: "proof_mcp_continuity_startup".to_string(),
         };
         let cli = args.to_cli_args();
         assert_eq!(cli.project.as_deref(), Some("art"));
@@ -8023,6 +9258,40 @@ mod tests {
             manifest["tool_contracts"]["amai_continuity_handoff"]["summary_field"],
             json!("continuity_handoff_summary")
         );
+    }
+
+    #[test]
+    fn mcp_registry_excludes_legacy_tokenomics_tools_and_usage_fields() {
+        let tools = super::tool_definitions();
+        for removed in [
+            "amai_observe_whole_cycle",
+            "amai_observe_whole_cycle_turn",
+            "amai_token_benchmark",
+            "amai_token_report",
+        ] {
+            assert!(
+                !tools
+                    .iter()
+                    .any(|tool| tool["name"].as_str() == Some(removed)),
+                "legacy tokenomics tool must not be registered: {removed}"
+            );
+        }
+
+        let schema = super::context_pack_input_schema(true);
+        let properties = schema["properties"]
+            .as_object()
+            .expect("context pack properties must be an object");
+        for removed in [
+            "client_prompt_tokens",
+            "assistant_generation_tokens",
+            "tool_overhead_tokens",
+            "continuity_restore_tokens",
+        ] {
+            assert!(
+                !properties.contains_key(removed),
+                "context-pack API must not expose token accounting field: {removed}"
+            );
+        }
     }
 
     #[test]
@@ -8121,6 +9390,7 @@ mod tests {
             remote_repo_root: None,
             command: None,
             cwd: Some(temp_root.clone()),
+            project_root: None,
             output: Some(output.clone()),
         })
         .expect("inspect config");
@@ -8155,6 +9425,7 @@ mod tests {
                 remote_repo_root: None,
                 command: None,
                 cwd: Some(temp_root.clone()),
+                project_root: None,
                 output: Some(output.clone()),
             },
             false,
@@ -8189,6 +9460,7 @@ mod tests {
                 remote_repo_root: None,
                 command: None,
                 cwd: Some(temp_root.clone()),
+                project_root: None,
                 output: Some(output.clone()),
             },
             false,
@@ -8233,6 +9505,7 @@ mod tests {
                 remote_repo_root: None,
                 command: None,
                 cwd: Some(temp_root.clone()),
+                project_root: None,
                 output: Some(output.clone()),
             },
             false,
@@ -8267,6 +9540,7 @@ mod tests {
                 remote_repo_root: None,
                 command: None,
                 cwd: Some(temp_root.clone()),
+                project_root: None,
                 output: Some(output.clone()),
             },
             false,
@@ -8292,24 +9566,24 @@ mod tests {
             }),
         );
         assert_eq!(
-            injected["token_source_kind"].as_str(),
+            injected["delivery_source_kind"].as_str(),
             Some("proof_mcp_context_pack")
         );
     }
 
     #[test]
-    fn proof_tool_call_preserves_explicit_token_source_kind() {
+    fn proof_tool_call_preserves_explicit_delivery_source_kind() {
         let injected = inject_proof_tool_arguments(
             "amai_context_pack",
             json!({
                 "project": "art",
                 "namespace": "continuity",
                 "query": "token drift",
-                "token_source_kind": "verify_context_pack"
+                "delivery_source_kind": "verify_context_pack"
             }),
         );
         assert_eq!(
-            injected["token_source_kind"].as_str(),
+            injected["delivery_source_kind"].as_str(),
             Some("verify_context_pack")
         );
     }
@@ -8324,35 +9598,8 @@ mod tests {
             }),
         );
         assert_eq!(
-            injected["token_source_kind"].as_str(),
+            injected["delivery_source_kind"].as_str(),
             Some("proof_mcp_continuity_startup")
-        );
-    }
-
-    #[test]
-    fn observe_whole_cycle_schema_requires_context_pack_id() {
-        let schema = observe_whole_cycle_input_schema();
-        let properties = schema["properties"]
-            .as_object()
-            .expect("properties must be object");
-        assert!(properties.contains_key("context_pack_id"));
-        assert!(properties.contains_key("assistant_generation_tokens"));
-        assert_eq!(schema["required"], json!(["context_pack_id"]));
-    }
-
-    #[test]
-    fn observe_whole_cycle_turn_schema_requires_turn_group_fields() {
-        let schema = observe_whole_cycle_turn_input_schema();
-        let properties = schema["properties"]
-            .as_object()
-            .expect("properties must be object");
-        assert!(properties.contains_key("thread_id"));
-        assert!(properties.contains_key("turn_id"));
-        assert!(properties.contains_key("context_pack_ids"));
-        assert!(properties.contains_key("assistant_generation_tokens"));
-        assert_eq!(
-            schema["required"],
-            json!(["turn_id", "context_pack_ids", "assistant_generation_tokens"])
         );
     }
 
@@ -8709,99 +9956,6 @@ mod tests {
                 .as_ref()
                 .and_then(|value| value["warnings"]["projection_preview_limited"].as_bool()),
             Some(true)
-        );
-    }
-
-    #[test]
-    fn token_report_summary_surfaces_scope_and_counting_semantics() {
-        let payload = json!({
-            "token_budget_report": {
-                "headline": {
-                    "metric_code": "verified_effective_savings_pct",
-                    "scope_label": "окно Обычная рабочая машина",
-                    "status": "pass",
-                    "value_percent": 99.48,
-                    "saved_tokens": 6923645,
-                    "events_count": 120,
-                    "counted_events": 75,
-                    "note": "Это главный честный KPI: live-only, quality-gated и с учётом recovery."
-                },
-                "rolling_window": {
-                    "events_total": 120
-                },
-                "agent_cycle_economics": {
-                    "status": "partial_lower_bound",
-                    "contract": {
-                        "note": "Это честная нижняя граница полного агентного цикла."
-                    },
-                    "rolling_window": {
-                        "scope_label": "окно Обычная рабочая машина",
-                        "verified_measured_saved_pct": 96.11,
-                        "verified_measured_saved_tokens": 6812345
-                    }
-                },
-                "contractual_statement_summaries": {
-                    "rolling_window": {
-                        "scope_label": "окно Обычная рабочая машина",
-                        "contractual_state": "report_only_preview_open",
-                        "coverage_state": "partially_confirmed",
-                        "metering_ingest_state": "soft_lag",
-                        "contractual_lag_state": "awaiting_late_events",
-                        "contractual_freshness_state": "provisional_open_window",
-                        "reconciliation_state": "awaiting_provider_usage_source",
-                        "margin_state": "awaiting_rate_card",
-                        "blocking_reasons": [
-                            "provider_usage_source_missing",
-                            "provider_rate_card_unpriced"
-                        ]
-                    }
-                }
-            }
-        });
-
-        let summary = token_report_summary(&payload);
-        assert_eq!(summary.metric_code, "verified_effective_savings_pct");
-        assert_eq!(summary.scope_label, "окно Обычная рабочая машина");
-        assert_eq!(summary.status, "pass");
-        assert_eq!(summary.value_percent, 99.48);
-        assert_eq!(summary.saved_tokens, 6923645);
-        assert_eq!(summary.events_count, 120);
-        assert_eq!(summary.counted_events, 75);
-        assert_eq!(
-            summary.agent_cycle_scope_label,
-            "окно Обычная рабочая машина"
-        );
-        assert_eq!(summary.agent_cycle_status, "partial_lower_bound");
-        assert_eq!(summary.agent_cycle_verified_saved_percent, 96.11);
-        assert_eq!(summary.agent_cycle_verified_saved_tokens, 6812345);
-        assert_eq!(
-            summary.agent_cycle_note,
-            "Это честная нижняя граница полного агентного цикла."
-        );
-        assert_eq!(
-            summary.contractual_scope_label,
-            "окно Обычная рабочая машина"
-        );
-        assert_eq!(summary.contractual_state, "report_only_preview_open");
-        assert_eq!(summary.contractual_coverage_state, "partially_confirmed");
-        assert_eq!(summary.contractual_metering_ingest_state, "soft_lag");
-        assert_eq!(summary.contractual_lag_state, "awaiting_late_events");
-        assert_eq!(
-            summary.contractual_freshness_state,
-            "provisional_open_window"
-        );
-        assert_eq!(
-            summary.contractual_reconciliation_state,
-            "awaiting_provider_usage_source"
-        );
-        assert_eq!(summary.contractual_margin_state, "awaiting_rate_card");
-        assert_eq!(
-            summary.contractual_blockers_summary,
-            "provider_usage_source_missing, provider_rate_card_unpriced"
-        );
-        assert_eq!(
-            summary.note,
-            "Это главный честный KPI: live-only, quality-gated и с учётом recovery."
         );
     }
 
@@ -9402,34 +10556,6 @@ mod tests {
             result["content"][0]["text"],
             json!("ctx d=2 s=1 l=3 m=4 c=1 :: context_pack.refresh_restore_snapshot degraded")
         );
-    }
-
-    #[test]
-    fn token_benchmark_summary_surfaces_naive_vs_context_scope() {
-        let payload = json!({
-            "token_benchmark": {
-                "naive_scope": {
-                    "files_considered": 12,
-                    "tokens": 4096
-                },
-                "context_pack_render": {
-                    "tokens": 512
-                },
-                "savings": {
-                    "saved_tokens": 3584,
-                    "savings_factor": 8.0,
-                    "savings_percent": 87.5
-                }
-            }
-        });
-
-        let summary = token_benchmark_summary(&payload);
-        assert_eq!(summary.saved_tokens, 3584);
-        assert_eq!(summary.savings_factor, 8.0);
-        assert_eq!(summary.savings_percent, 87.5);
-        assert_eq!(summary.naive_tokens, 4096);
-        assert_eq!(summary.context_tokens, 512);
-        assert_eq!(summary.files_considered, 12);
     }
 
     #[test]
@@ -10151,6 +11277,13 @@ mod tests {
             Some(true)
         );
         assert_eq!(
+            manifest["startup_contracts"]["project_chat_startup"]
+                ["startup_execution_gate_enforcement"]
+                ["required_task_set_nonempty_when_resume_required"]
+                .as_bool(),
+            Some(true)
+        );
+        assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["resume_enforcement"]
                 ["obligation_field"]
                 .as_str(),
@@ -10211,14 +11344,6 @@ mod tests {
         assert_eq!(
             manifest["tool_contracts"]["amai_context_pack"]["summary_field"].as_str(),
             Some("context_pack_summary")
-        );
-        assert_eq!(
-            manifest["tool_contracts"]["amai_observe_whole_cycle"]["summary_field"].as_str(),
-            Some("whole_cycle_observed_attach")
-        );
-        assert_eq!(
-            manifest["tool_contracts"]["amai_observe_whole_cycle_turn"]["summary_field"].as_str(),
-            Some("assistant_generation_turn_observed_attach")
         );
         assert_eq!(
             manifest["tool_contracts"]["amai_warm_cache"]["summary_field"].as_str(),
@@ -10395,11 +11520,10 @@ mod tests {
                 .as_str(),
             Some(working_state::CLIENT_BUDGET_BLOCKING_REPLY_CONTRACT_VERSION)
         );
-        assert_eq!(
+        assert!(
             manifest["startup_contracts"]["project_chat_startup"]["live_client_budget_enforcement"]
                 ["blocking_reply_response_kind"]
-                .is_null(),
-            true
+                .is_null()
         );
         assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["live_client_budget_enforcement"]
@@ -10941,7 +12065,7 @@ mod tests {
             project: Some("amai".to_string()),
             repo_root: None,
             namespace: "continuity".to_string(),
-            token_source_kind: "proof".to_string(),
+            delivery_source_kind: "proof".to_string(),
         };
         let payload = json!({
             "continuity_startup": {
@@ -10964,7 +12088,7 @@ mod tests {
             project: Some("amai".to_string()),
             repo_root: Some("/repo/args".to_string()),
             namespace: "continuity".to_string(),
-            token_source_kind: "proof".to_string(),
+            delivery_source_kind: "proof".to_string(),
         };
         let payload = json!({
             "continuity_startup": {
@@ -11024,132 +12148,6 @@ mod tests {
         );
         assert!(payload["execctl_active_lease"]["source_event_id"].is_null());
         fs::remove_dir_all(&temp_root).expect("remove temp root");
-    }
-
-    #[test]
-    fn token_report_tool_result_keeps_summary_and_compact_text_aligned() {
-        let payload = json!({
-            "token_budget_report": {
-                "headline": {
-                    "metric_code": "verified_effective_savings_pct",
-                    "scope_label": "окно Обычная рабочая машина",
-                    "status": "pass",
-                    "value_percent": 99.48,
-                    "saved_tokens": 6923645,
-                    "events_count": 120,
-                    "counted_events": 75,
-                    "note": "Это главный честный KPI: live-only, quality-gated и с учётом recovery."
-                },
-                "rolling_window": {
-                    "events_total": 120
-                },
-                "agent_cycle_economics": {
-                    "status": "partial_lower_bound",
-                    "contract": {
-                        "note": "Это честная нижняя граница полного агентного цикла."
-                    },
-                    "rolling_window": {
-                        "scope_label": "окно Обычная рабочая машина",
-                        "verified_measured_saved_pct": 96.11,
-                        "verified_measured_saved_tokens": 6812345
-                    }
-                },
-                "contractual_statement_summaries": {
-                    "rolling_window": {
-                        "scope_label": "окно Обычная рабочая машина",
-                        "contractual_state": "report_only_preview_open",
-                        "coverage_state": "partially_confirmed",
-                        "metering_ingest_state": "soft_lag",
-                        "contractual_lag_state": "awaiting_late_events",
-                        "contractual_freshness_state": "provisional_open_window",
-                        "reconciliation_state": "awaiting_provider_usage_source",
-                        "margin_state": "awaiting_rate_card",
-                        "blocking_reasons": [
-                            "provider_usage_source_missing",
-                            "provider_rate_card_unpriced"
-                        ]
-                    }
-                },
-                "statement_export_previews": {
-                    "rolling_window": {
-                        "preview_state": "available"
-                    }
-                }
-            }
-        });
-
-        let summary = token_report_summary(&payload);
-        let result = tool_result(
-            format!(
-                "token report :: metric={} scope={} status={} value_percent={:.3} saved_tokens={} counted={}/{} agent_cycle_scope={} agent_cycle_verified_percent={:.3} contractual_scope={} contractual_state={} coverage={} freshness={} lag={} reconciliation={} margin={} blockers={} note={}",
-                summary.metric_code,
-                summary.scope_label,
-                summary.status,
-                summary.value_percent,
-                summary.saved_tokens,
-                summary.counted_events,
-                summary.events_count,
-                summary.agent_cycle_scope_label,
-                summary.agent_cycle_verified_saved_percent,
-                summary.contractual_scope_label,
-                summary.contractual_state,
-                summary.contractual_coverage_state,
-                summary.contractual_freshness_state,
-                summary.contractual_lag_state,
-                summary.contractual_reconciliation_state,
-                summary.contractual_margin_state,
-                summary.contractual_blockers_summary,
-                summary.note,
-            ),
-            json!({
-                "token_budget_report": payload["token_budget_report"].clone(),
-                "token_report_summary": {
-                    "metric_code": summary.metric_code,
-                    "scope_label": summary.scope_label,
-                    "status": summary.status,
-                    "value_percent": summary.value_percent,
-                    "saved_tokens": summary.saved_tokens,
-                    "events_count": summary.events_count,
-                    "counted_events": summary.counted_events,
-                    "agent_cycle_scope_label": summary.agent_cycle_scope_label,
-                    "agent_cycle_status": summary.agent_cycle_status,
-                    "agent_cycle_verified_saved_percent": summary.agent_cycle_verified_saved_percent,
-                    "agent_cycle_verified_saved_tokens": summary.agent_cycle_verified_saved_tokens,
-                    "agent_cycle_note": summary.agent_cycle_note,
-                    "contractual_scope_label": summary.contractual_scope_label,
-                    "contractual_state": summary.contractual_state,
-                    "contractual_coverage_state": summary.contractual_coverage_state,
-                    "contractual_metering_ingest_state": summary.contractual_metering_ingest_state,
-                    "contractual_lag_state": summary.contractual_lag_state,
-                    "contractual_freshness_state": summary.contractual_freshness_state,
-                    "contractual_reconciliation_state": summary.contractual_reconciliation_state,
-                    "contractual_margin_state": summary.contractual_margin_state,
-                    "contractual_blockers_summary": summary.contractual_blockers_summary,
-                    "contractual_statement_summary": payload["token_budget_report"]["contractual_statement_summaries"]["rolling_window"].clone(),
-                    "statement_export_preview": payload["token_budget_report"]["statement_export_previews"]["rolling_window"].clone(),
-                    "note": summary.note,
-                }
-            }),
-        );
-
-        assert_eq!(
-            result["content"][0]["text"],
-            json!(
-                "token report :: metric=verified_effective_savings_pct scope=окно Обычная рабочая машина status=pass value_percent=99.480 saved_tokens=6923645 counted=75/120 agent_cycle_scope=окно Обычная рабочая машина agent_cycle_verified_percent=96.110 contractual_scope=окно Обычная рабочая машина contractual_state=report_only_preview_open coverage=partially_confirmed freshness=provisional_open_window lag=awaiting_late_events reconciliation=awaiting_provider_usage_source margin=awaiting_rate_card blockers=provider_usage_source_missing, provider_rate_card_unpriced note=Это главный честный KPI: live-only, quality-gated и с учётом recovery."
-            )
-        );
-        assert_eq!(
-            result["structuredContent"]["token_report_summary"]["metric_code"],
-            json!("verified_effective_savings_pct")
-        );
-        assert_eq!(
-            result["structuredContent"]["token_report_summary"]["counted_events"],
-            json!(75)
-        );
-        assert_eq!(
-            result["structuredContent"]["token_report_summary"]["contractual_blockers_summary"],
-            json!("provider_usage_source_missing, provider_rate_card_unpriced")
-        );
     }
 
     #[test]
@@ -11530,12 +12528,11 @@ mod tests {
         )
         .expect("write contract");
 
-        assert_eq!(
+        assert!(
             super::continuity_startup_workspace_contract_requires_runtime_reconcile_for_repo_root(
                 &temp_root
             )
-            .expect("workspace contract precheck"),
-            true
+            .expect("workspace contract precheck")
         );
 
         fs::remove_dir_all(&temp_root).expect("cleanup temp root");
@@ -11592,7 +12589,7 @@ mod tests {
             project: Some(project_code),
             repo_root: None,
             namespace: "continuity".to_string(),
-            token_source_kind: "proof".to_string(),
+            delivery_source_kind: "proof".to_string(),
         };
 
         let canonical_repo_root =
@@ -11600,12 +12597,11 @@ mod tests {
                 .await
                 .expect("canonical project repo root");
         assert_eq!(canonical_repo_root, Some(project_root.clone()));
-        assert_eq!(
+        assert!(
             super::continuity_startup_workspace_contract_requires_runtime_reconcile(
                 canonical_repo_root.as_deref()
             )
-            .expect("workspace contract precheck"),
-            true
+            .expect("workspace contract precheck")
         );
 
         fs::remove_dir_all(&project_root).expect("cleanup project root");
@@ -11626,7 +12622,7 @@ mod tests {
             project: Some("amai".to_string()),
             repo_root: Some(temp_root.display().to_string()),
             namespace: "continuity".to_string(),
-            token_source_kind: "proof".to_string(),
+            delivery_source_kind: "proof".to_string(),
         };
         let payload = json!({
             "continuity_startup": {
@@ -11885,260 +12881,72 @@ mod tests {
     }
 
     #[test]
-    fn live_client_budget_preflight_only_gates_expensive_tools() {
-        assert!(tool_requires_live_client_budget_preflight(
-            "amai_context_pack"
-        ));
-        assert!(tool_requires_live_client_budget_preflight(
-            "amai_token_benchmark"
-        ));
-        assert!(tool_requires_live_client_budget_preflight(
-            "amai_token_report"
-        ));
-        assert!(tool_requires_live_client_budget_preflight(
-            "amai_memory_matrix"
-        ));
-        assert!(tool_requires_live_client_budget_preflight(
-            "amai_observe_snapshot"
-        ));
-        assert!(tool_requires_live_client_budget_preflight(
-            "amai_warm_cache"
-        ));
-        assert!(!tool_requires_live_client_budget_preflight(
-            "amai_list_projects"
-        ));
-        assert!(!tool_requires_live_client_budget_preflight(
-            "amai_list_namespaces"
-        ));
-        assert!(!tool_requires_live_client_budget_preflight(
-            "amai_stack_preflight"
-        ));
-        assert!(!tool_requires_live_client_budget_preflight(
-            "amai_continuity_startup"
-        ));
-        assert!(!tool_requires_live_client_budget_preflight(
-            "amai_observe_whole_cycle"
-        ));
-        assert!(!tool_requires_live_client_budget_preflight(
-            "amai_observe_whole_cycle_turn"
-        ));
-    }
-
-    #[test]
-    fn client_budget_blocked_tool_result_keeps_compact_machine_readable_gate() {
-        let guard = json!({
-            "status_label": "сожми текущий чат сейчас",
-            "reply_prefix": "Burn guard: переплата 6.62%",
-            "observed_at_epoch_ms": 1774765483000_u64,
-            "max_guard_age_seconds": 10,
-            "last_request": "187520 из 258400",
-            "client_limits": "основное окно остаётся 89.00%, расширенное окно остаётся 3.00%",
-            "reply_execution_gate": {
-                "action_kind": "rotate_chat_for_client_budget",
-                "blocking": true,
-                "must_rotate_before_reply": true,
-                "must_wait_for_budget_recovery_before_reply": false,
-                "reply_budget_mode": working_state::CLIENT_REPLY_BUDGET_MODE_COMPACT_HIGH_SIGNAL,
-                "reply_prefix": "Burn guard: переплата 6.62%",
-                "preserves_return_obligation": true,
-                "blocking_reply_contract": working_state::build_client_budget_blocking_reply_contract(
-                    working_state::ClientBudgetBlockingReplyMode::RotateChatOnly,
-                ),
-                "action_bundle": {
-                    "preserves_return_obligation": true
-                }
-            }
-        });
-        let result = super::client_budget_blocked_tool_result("amai_context_pack", &guard);
-        assert_eq!(result["isError"].as_bool(), Some(true));
+    fn semantic_recall_candidates_are_not_starved_by_a_full_lexical_page() {
+        let lexical = (0..8).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        let semantic = (0..8).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        let (merged, semantic_ids) =
+            super::merge_recall_candidates(lexical, semantic, 8, 0.33, |id| *id);
+        assert_eq!(merged.len(), 8);
         assert_eq!(
-            result["structuredContent"]["error_taxonomy"]["amai_error_code"].as_str(),
-            Some("tool_blocked_by_live_client_budget_gate")
+            semantic_ids.len(),
+            3,
+            "one third of a full page is reserved for semantic-only hits"
         );
+        assert!(merged.iter().any(|id| semantic_ids.contains(id)));
         assert_eq!(
-            result["structuredContent"]["blocked_tool"].as_str(),
-            Some("amai_context_pack")
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]
-                ["action_kind"]
-                .as_str(),
-            Some("rotate_chat_for_client_budget")
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_prefix"].as_str(),
-            Some("Burn guard: переплата 6.62%")
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]
-                ["reply_prefix"]
-                .as_str(),
-            Some("Burn guard: переплата 6.62%")
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]
-                ["blocking_reply_contract"]["response_kind"]
-                .as_str(),
-            Some(working_state::CLIENT_BUDGET_ROTATE_BLOCKING_REPLY_RESPONSE_KIND)
-        );
-        assert_eq!(
-            result["content"][0]["text"].as_str(),
-            Some(
-                "Burn guard: переплата 6.62%\ntool blocked by live client budget gate: rotate into a new clean work surface before retrying this tool"
-            )
-        );
-        assert!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]
-                .get("action_bundle")
-                .is_none()
+            merged
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            8
         );
     }
 
     #[test]
-    fn client_budget_blocked_tool_result_keeps_same_meter_stop_loss_reason() {
-        let guard = json!({
-            "status_label": "сожми текущий чат сейчас",
-            "reply_prefix": "Burn guard: переплата 42.00%",
-            "observed_at_epoch_ms": 1774765483000_u64,
-            "max_guard_age_seconds": 10,
-            "last_request": "120531 из 258400",
-            "client_limits": "основное окно остаётся 11.00%, расширенное окно остаётся 77.00%",
-            "reply_execution_gate": {
-                "action_kind": "compact_current_thread_for_client_budget",
-                "blocking": false,
-                "must_rotate_before_reply": false,
-                "must_wait_for_budget_recovery_before_reply": false,
-                "reply_budget_mode": working_state::CLIENT_REPLY_BUDGET_MODE_COMPACT_HIGH_SIGNAL,
-                "reply_prefix": "Burn guard: переплата 42.00%",
-                "same_meter_pure_burn_turn_active": true,
-                "must_avoid_new_tool_turn_without_specific_delta_goal": true,
-                "max_tool_roundtrips_soft": 0,
-                "preserves_return_obligation": true,
-                "blocking_reply_contract": working_state::build_client_budget_blocking_reply_contract(
-                    working_state::ClientBudgetBlockingReplyMode::Inactive,
-                ),
-                "action_bundle": {
-                    "preserves_return_obligation": true
-                }
-            }
-        });
-        let result = super::client_budget_blocked_tool_result("amai_context_pack", &guard);
-        assert_eq!(
-            result["structuredContent"]["same_meter_pure_burn_turn_active"],
-            json!(true)
-        );
-        assert_eq!(
-            result["structuredContent"]["expensive_tool_turn_stop_loss_active"],
-            json!(true)
-        );
-        assert_eq!(
-            result["structuredContent"]["expensive_tool_turn_stop_loss_reason"],
-            json!("same_meter_pure_burn_turn")
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]["same_meter_pure_burn_turn_active"],
-            json!(true)
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]["must_avoid_new_tool_turn_without_specific_delta_goal"],
-            json!(true)
-        );
-        assert_eq!(
-            result["structuredContent"]["client_budget_reply_gate"]["reply_execution_gate"]["max_tool_roundtrips_soft"],
-            json!(0)
-        );
-        assert_eq!(
-            result["content"][0]["text"].as_str(),
-            Some(
-                "Burn guard: переплата 42.00%\ntool blocked by live client budget gate: avoid a new expensive Amai tool turn until you have a specific material delta goal or after compaction/rotation changes the live budget gate"
-            )
-        );
+    fn semantic_recall_fills_sparse_lexical_pages_and_keeps_lexical_fallback() {
+        let lexical = vec![Uuid::new_v4()];
+        let semantic = (0..4).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        let (merged, semantic_ids) =
+            super::merge_recall_candidates(lexical.clone(), semantic, 5, 0.33, |id| *id);
+        assert_eq!(merged.len(), 5);
+        assert_eq!(semantic_ids.len(), 4);
+        let (fallback, fallback_semantic) =
+            super::merge_recall_candidates(lexical.clone(), Vec::new(), 5, 0.33, |id| *id);
+        assert_eq!(fallback, lexical);
+        assert!(fallback_semantic.is_empty());
     }
 
     #[test]
-    fn client_budget_blocked_tool_result_marks_zero_roundtrip_stop_loss_without_pure_burn() {
-        let guard = json!({
-            "status_label": "сожми текущий чат сейчас",
-            "reply_prefix": "Burn guard: переплата 8.00%",
-            "observed_at_epoch_ms": 1774765483000_u64,
-            "max_guard_age_seconds": 10,
-            "last_request": "88234 из 258400",
-            "client_limits": "основное окно остаётся 65.85%, расширенное окно остаётся 70.00%",
-            "reply_execution_gate": {
-                "action_kind": "rotate_chat_for_client_budget",
-                "blocking": false,
-                "must_rotate_before_reply": false,
-                "must_wait_for_budget_recovery_before_reply": false,
-                "reply_budget_mode": working_state::CLIENT_REPLY_BUDGET_MODE_COMPACT_HIGH_SIGNAL,
-                "reply_prefix": "Burn guard: переплата 8.00%",
-                "same_meter_pure_burn_turn_active": false,
-                "must_avoid_new_tool_turn_without_specific_delta_goal": true,
-                "max_tool_roundtrips_soft": 0,
-                "preserves_return_obligation": true,
-                "blocking_reply_contract": working_state::build_client_budget_blocking_reply_contract(
-                    working_state::ClientBudgetBlockingReplyMode::Inactive,
-                ),
-                "action_bundle": {
-                    "preserves_return_obligation": true
-                }
+    fn skill_mcp_tools_require_explicit_project_and_namespace_scope() {
+        let tools = super::tool_definitions();
+        for (name, required_fields) in [
+            (
+                "amai_skill_record_trigger",
+                vec!["project", "namespace", "skill_card_id"],
+            ),
+            (
+                "amai_skill_record_outcome",
+                vec!["project", "namespace", "skill_card_id"],
+            ),
+            (
+                "amai_skill_review",
+                vec!["project", "namespace", "skill_card_id"],
+            ),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .expect("tool exists");
+            let required = tool["inputSchema"]["required"]
+                .as_array()
+                .expect("required array");
+            for field in required_fields {
+                assert!(
+                    required.iter().any(|value| value == field),
+                    "{name} must require {field}"
+                );
             }
-        });
-        let result = super::client_budget_blocked_tool_result("amai_context_pack", &guard);
-        assert_eq!(
-            result["structuredContent"]["same_meter_pure_burn_turn_active"],
-            json!(false)
-        );
-        assert_eq!(
-            result["structuredContent"]["expensive_tool_turn_stop_loss_active"],
-            json!(true)
-        );
-        assert_eq!(
-            result["structuredContent"]["expensive_tool_turn_stop_loss_reason"],
-            json!("zero_tool_roundtrips_live_gate")
-        );
-        assert_eq!(
-            result["content"][0]["text"].as_str(),
-            Some(
-                "Burn guard: переплата 8.00%\ntool blocked by live client budget gate: rotate into a new clean work surface before retrying this tool"
-            )
-        );
-    }
-
-    #[test]
-    fn client_budget_blocked_tool_result_compact_current_thread_hint_is_actionable() {
-        let guard = json!({
-            "status_label": "сожми текущий чат сейчас",
-            "reply_prefix": "Burn guard: экономия 4.33%",
-            "observed_at_epoch_ms": 1774765483000_u64,
-            "max_guard_age_seconds": 10,
-            "last_request": "130966 из 258400",
-            "client_limits": "основное окно остаётся 83.00%, расширенное окно остаётся 69.00%",
-            "reply_execution_gate": {
-                "action_kind": "compact_current_thread_for_client_budget",
-                "blocking": false,
-                "must_rotate_before_reply": false,
-                "must_wait_for_budget_recovery_before_reply": false,
-                "reply_budget_mode": working_state::CLIENT_REPLY_BUDGET_MODE_COMPACT_HIGH_SIGNAL,
-                "reply_prefix": "Burn guard: экономия 4.33%",
-                "same_meter_pure_burn_turn_active": false,
-                "must_avoid_new_tool_turn_without_specific_delta_goal": true,
-                "max_tool_roundtrips_soft": 0,
-                "preserves_return_obligation": true,
-                "blocking_reply_contract": working_state::build_client_budget_blocking_reply_contract(
-                    working_state::ClientBudgetBlockingReplyMode::Inactive,
-                ),
-                "action_bundle": {
-                    "preserves_return_obligation": true
-                }
-            }
-        });
-        let result = super::client_budget_blocked_tool_result("amai_context_pack", &guard);
-        assert_eq!(
-            result["content"][0]["text"].as_str(),
-            Some(
-                "Burn guard: экономия 4.33%\ntool blocked by live client budget gate: wait until current-thread compaction changes the live budget gate before retrying this tool"
-            )
-        );
+        }
     }
 
     #[test]
@@ -12160,6 +12968,56 @@ mod tests {
                 ("review", "local_plus_related")
             ]),
             "continuity=local_strict, review=local_plus_related"
+        );
+    }
+
+    #[test]
+    fn rejects_explicit_command_when_remote_ssh_is_requested() {
+        let error = match resolve_launcher(
+            Path::new("/tmp/amai"),
+            "linux",
+            Some("/custom/mcp"),
+            Some("art@host"),
+            Some(Path::new("/srv/amai")),
+        ) {
+            Ok(_) => panic!("explicit command and remote SSH must be rejected together"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("--command cannot be combined with --ssh-destination")
+        );
+    }
+
+    #[test]
+    fn ordinary_mcp_retrieval_mode_fails_closed_on_cross_project_modes() {
+        let mut local = Some(json!({"retrieval_mode": "local_strict"}));
+        assert!(force_local_strict_retrieval_mode(&mut local, "amai_context_pack", false).is_ok());
+        assert_eq!(
+            local
+                .as_ref()
+                .and_then(|value| value.get("retrieval_mode"))
+                .and_then(Value::as_str),
+            Some("local_strict")
+        );
+
+        let mut inherited = Some(json!({}));
+        assert!(
+            force_local_strict_retrieval_mode(&mut inherited, "amai_context_pack", false).is_ok()
+        );
+        assert_eq!(
+            inherited
+                .as_ref()
+                .and_then(|value| value.get("retrieval_mode"))
+                .and_then(Value::as_str),
+            Some("local_strict")
+        );
+
+        let mut related = Some(json!({"retrieval_mode": "local_plus_related"}));
+        assert!(
+            force_local_strict_retrieval_mode(&mut related, "amai_context_pack", false).is_err(),
+            "ordinary MCP retrieval must not opt into cross-project modes"
         );
     }
 }

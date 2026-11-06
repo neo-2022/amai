@@ -653,7 +653,7 @@ pub fn nth_previous_chat_tail_from_snapshots(
             (key, snapshot)
         })
         .collect::<Vec<_>>();
-    scoped.sort_by(|left, right| right.0.cmp(&left.0));
+    scoped.sort_by_key(|item| std::cmp::Reverse(item.0));
     let snapshot = scoped
         .into_iter()
         .nth(offset.saturating_sub(1))

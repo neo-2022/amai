@@ -26,6 +26,7 @@ use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, System};
 use tokio::process::Command;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InstallState {
@@ -63,6 +64,61 @@ struct InstallState {
     agent_preflight_contract_status: Option<String>,
     #[serde(default)]
     agent_preflight_contract_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientLifecycleJournal {
+    schema_version: u32,
+    transaction_id: String,
+    operation: String,
+    client_key: String,
+    workspace_root: String,
+    client_config_path: String,
+    phase: String,
+    started_at_epoch_ms: u64,
+    updated_at_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ClientLifecycleTxn {
+    state_root: PathBuf,
+    journal_path: PathBuf,
+    record: ClientLifecycleJournal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KimiWorkspaceRegistration {
+    workspace_root: String,
+    active: bool,
+    updated_at_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KimiWorkspaceRegistry {
+    schema_version: u32,
+    workspaces: Vec<KimiWorkspaceRegistration>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientInstallRecord {
+    install_id: String,
+    client_key: String,
+    workspace_root: String,
+    client_config_path: String,
+    canonical_config_path: String,
+    install_scope: String,
+    status: String,
+    config_entry_fingerprint: String,
+    startup_instruction_path: Option<String>,
+    client_runtime_path: Option<String>,
+    installed_at_epoch_ms: u64,
+    updated_at_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientInstallRegistry {
+    schema_version: u32,
+    installs: Vec<ClientInstallRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -199,7 +255,6 @@ struct MemoryBridgeInstallSummary {
 pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
     let repo_root = discover_repo_root(args.cwd.as_deref())?;
     let workspace_root = resolve_workspace_root(&repo_root, args.workspace_root.as_deref())?;
-    best_effort_cleanup_mcp_orphans(&repo_root).await;
     let remote_mode = args.ssh_destination.is_some();
     if cfg!(windows) && !remote_mode {
         bail!(
@@ -208,7 +263,12 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
     }
     let client_prompt_allowed = env::var("AMAI_ALLOW_CLIENT_PROMPT").unwrap_or_default() == "1"
         || (!args.yes && interactive_prompt_allowed());
-    let client_resolution = resolve_client_target(&repo_root, &args.client, client_prompt_allowed)?;
+    let client_resolution = resolve_client_target_with_roots(
+        &repo_root,
+        &workspace_root,
+        &args.client,
+        client_prompt_allowed,
+    )?;
     let package_version = env!("CARGO_PKG_VERSION").to_string();
     let repo_revision = current_repo_revision(&repo_root).await;
     let mut local_preflight_report: Option<profiles::PreflightReport> = None;
@@ -218,6 +278,43 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
 
     let target = client_resolution.target.clone();
     let output = resolve_output_path(&workspace_root, &target, args.output.as_ref())?;
+    let lifecycle_enabled = matches!(
+        client_resolution.client_key.as_str(),
+        "codex" | "continue" | "cline" | "opencode" | "kimi-code"
+    );
+    let needs_startup_rules_lock = target
+        .startup_instructions
+        .as_ref()
+        .is_some_and(|startup| startup.mode == "managed_append_block");
+    let _workspace_lock = if lifecycle_enabled || needs_startup_rules_lock {
+        Some(crate::atomic_file::lock_nonblocking(
+            &client_workspace_lock_path(client_workspace_lock_key(&client_resolution), &workspace_root)?,
+        )?)
+    } else {
+        None
+    };
+    preflight_workspace_managed_paths(&workspace_root, &client_resolution.client_key)?;
+    preflight_workspace_config_symlink(&output, &workspace_root, &target.install_scope)?;
+    if lifecycle_enabled {
+        preflight_client_runtime_artifacts(
+            &workspace_root,
+            &repo_root,
+            &client_resolution.client_key,
+        )?;
+    }
+    preflight_startup_instructions(&workspace_root, &repo_root, &client_resolution)?;
+    if client_resolution.client_key == "kimi-code" {
+        let kimi_home = kimi_home_dir()?;
+        if ["amai-session-hook.disabled", "amai-continuity.disabled"]
+            .iter()
+            .any(|name| kimi_home.join(name).exists())
+        {
+            bail!(
+                "Kimi global continuity hook is explicitly disabled under {}; remove the Amai kill switch before connecting",
+                kimi_home.display()
+            );
+        }
+    }
     let config_args = McpConfigArgs {
         client: client_resolution.client_key.clone(),
         server_name: "amai".to_string(),
@@ -226,16 +323,123 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
         remote_repo_root: args.remote_repo_root.clone(),
         command: None,
         cwd: Some(repo_root.clone()),
+        project_root: Some(workspace_root.clone()),
         output: Some(output.clone()),
     };
     let install_state_before = load_install_state(&repo_root)?;
-    let config_existed_before = mcp::client_config_contains_server(&config_args).unwrap_or(false);
+    let config_existed_before = mcp::client_config_contains_server(&config_args)?;
+    let existing_install_record = if lifecycle_enabled {
+        lookup_client_install_record(&client_resolution.client_key, &workspace_root, &output)?
+    } else {
+        None
+    };
+    let existing_journal = if lifecycle_enabled {
+        existing_client_lifecycle_journal(&client_resolution.client_key, &workspace_root, &output)?
+    } else {
+        None
+    };
+    if existing_journal
+        .as_ref()
+        .is_some_and(|journal| journal.operation != "connect")
+    {
+        bail!(
+            "unfinished {} transaction exists for {}; resume that operation before connecting",
+            existing_journal.as_ref().unwrap().operation,
+            client_resolution.client_key
+        );
+    }
+    if let Some(marker) = match client_resolution.client_key.as_str() {
+        "kimi-code" => Some(".kimi-code/amai-continuity.in-progress"),
+        "opencode" => Some(".opencode/plugins/amai-continuity.in-progress"),
+        _ => None,
+    } {
+        validate_in_progress_marker_for_journal(
+            &workspace_root,
+            marker,
+            existing_journal.as_ref(),
+            "connect",
+        )?;
+    }
+    let rendered_entry_fingerprint = if lifecycle_enabled {
+        Some(mcp::rendered_client_config_server_fingerprint(
+            &config_args,
+        )?)
+    } else {
+        None
+    };
+    let existing_entry_fingerprint = if lifecycle_enabled && config_existed_before {
+        Some(
+            mcp::client_config_server_fingerprint(&config_args)?.ok_or_else(|| {
+                anyhow!(
+                    "MCP config reports Amai present but its entry could not be fingerprinted: {}",
+                    output.display()
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    if lifecycle_enabled && target.install_scope == "user_global" {
+        let canonical_config = canonical_config_path_identity(&output)?;
+        let conflicts = active_global_config_conflicts(
+            &client_resolution.client_key,
+            &workspace_root,
+            &canonical_config,
+        )?;
+        if !conflicts.is_empty() {
+            bail!(
+                "{} uses one user-global MCP entry already bound to another active workspace ({}); refusing to silently replace that workspace binding",
+                client_resolution.client_key,
+                conflicts
+                    .iter()
+                    .map(|record| record.workspace_root.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+
+    if lifecycle_enabled && config_existed_before {
+        if let Some(record) = existing_install_record.as_ref() {
+            if record.config_entry_fingerprint
+                != existing_entry_fingerprint.clone().unwrap_or_default()
+            {
+                bail!(
+                    "existing Amai MCP entry in {} differs from the recorded managed entry; preserve it and reconcile manually",
+                    output.display()
+                );
+            }
+        } else {
+            let legacy_state_matches = install_state_before.as_ref().is_some_and(|state| {
+                legacy_install_state_matches(
+                    state,
+                    &client_resolution.client_key,
+                    &repo_root,
+                    &workspace_root,
+                    &output,
+                )
+            });
+            let legacy_entry_matches = legacy_state_matches
+                && mcp::client_config_server_matches_known_legacy(&config_args, &repo_root)?;
+            let resumable_entry_matches = existing_journal
+                .as_ref()
+                .is_some_and(|journal| journal.operation == "connect")
+                && existing_entry_fingerprint.as_deref() == rendered_entry_fingerprint.as_deref();
+            if !legacy_entry_matches && !resumable_entry_matches {
+                bail!(
+                    "refusing to overwrite unregistered existing Amai MCP entry in {}; no matching managed-entry fingerprint, exact legacy install state, or verified resumable transaction exists",
+                    output.display()
+                );
+            }
+        }
+    }
+
     let local_dashboard_url = (!remote_mode).then(|| {
         let bind = env::var("AMI_OBSERVE_BIND").unwrap_or_else(|_| "0.0.0.0:9464".to_string());
         observe::human_dashboard_base_url(&bind)
     });
 
-    if !remote_mode {
+    if !remote_mode && !args.client_only {
         let report = profiles::preflight_report(&repo_root, &args.stack_profile)?;
         if env::var("AMAI_PREFLIGHT_ALREADY_SHOWN").unwrap_or_default() != "1" {
             profiles::print_preflight_report(&report);
@@ -247,7 +451,9 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
         dotenvy::from_path_override(repo_root.join(".env"))
             .context("failed to load generated .env for onboarding")?;
 
-        check_dependency(&repo_root, "docker", &["--version"]).await?;
+        if !args.skip_stack {
+            check_dependency(&repo_root, "docker", &["--version"]).await?;
+        }
         let cargo_bin = check_dependency(&repo_root, "cargo", &["--version"]).await?;
         let rustc_bin = check_dependency(&repo_root, "rustc", &["--version"]).await?;
 
@@ -266,13 +472,12 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
             );
             bootstrap_stack.env("AMAI_SKIP_STACK_PREFLIGHT", "1");
             run_command("bootstrap stack", bootstrap_stack).await?;
+            run_command(
+                "install managed stack autostart",
+                script_command(&repo_root, "scripts/install_stack_autostart.sh", []),
+            )
+            .await?;
         }
-
-        run_command(
-            "install managed stack autostart",
-            script_command(&repo_root, "scripts/install_stack_autostart.sh", []),
-        )
-        .await?;
 
         local_memory_bridge_summary = Some(install_memory_bridge(&repo_root)?);
 
@@ -280,18 +485,108 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
             local_metrics_summary = collect_install_metrics_summary(&cfg).await.ok();
         }
     }
+
+    let mut lifecycle_txn = if lifecycle_enabled {
+        Some(ClientLifecycleTxn::begin(
+            &client_resolution.client_key,
+            &workspace_root,
+            &output,
+            "connect",
+        )?)
+    } else {
+        None
+    };
+    let marker_paths = match client_resolution.client_key.as_str() {
+        "kimi-code" => Some((
+            ".kimi-code/amai-continuity.disabled",
+            ".kimi-code/amai-continuity.in-progress",
+        )),
+        "opencode" => Some((
+            ".opencode/plugins/amai-continuity.disabled",
+            ".opencode/plugins/amai-continuity.in-progress",
+        )),
+        _ => None,
+    };
+    if let Some((disabled_marker, in_progress_marker)) = marker_paths {
+        validate_workspace_marker(&workspace_root, disabled_marker, "disabled")?;
+        validate_workspace_marker(&workspace_root, in_progress_marker, "in-progress")?;
+        let transaction_id = lifecycle_txn
+            .as_ref()
+            .ok_or_else(|| anyhow!("native client lifecycle journal is missing"))?
+            .transaction_id()
+            .to_string();
+        write_workspace_marker(
+            &workspace_root,
+            in_progress_marker,
+            "in-progress",
+            &transaction_id,
+            true,
+        )?;
+        lifecycle_txn
+            .as_mut()
+            .expect("transaction checked")
+            .set_phase("in_progress_marker_written")?;
+    }
+    let kimi_hook_config_path = if client_resolution.client_key == "kimi-code" {
+        let script_path = resolve_kimi_code_session_hook_script(&repo_root)?;
+        let path = ensure_kimi_code_session_hook(&script_path)?;
+        lifecycle_txn
+            .as_mut()
+            .expect("Kimi lifecycle transaction exists")
+            .set_phase("global_session_hook_installed")?;
+        Some(path)
+    } else {
+        None
+    };
+
     let backup = maybe_backup_user_global(&output, &target.install_scope)?;
-    mcp::write_client_config(&config_args)?;
+    let config_fingerprint = if lifecycle_enabled {
+        Some(mcp::write_client_config_guarded(
+            &config_args,
+            existing_entry_fingerprint.as_deref(),
+            !config_existed_before,
+        )?)
+    } else {
+        mcp::write_client_config(&config_args)?;
+        None
+    };
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("client_config_written")?;
+    }
     let startup_contract_summary = install_startup_contract_artifact(&workspace_root, &repo_root)?;
     let agent_preflight_summary = install_agent_preflight_artifacts(&workspace_root, &repo_root)?;
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("workspace_contracts_written")?;
+    }
     let mut startup_instructions_summary =
         install_startup_instructions(&workspace_root, &repo_root, &client_resolution)?;
-    let client_runtime_summary = install_client_runtime_artifacts(
-        &repo_root,
-        &output,
-        &client_resolution,
-        startup_instructions_summary.as_mut(),
-    )?;
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("startup_instructions_written")?;
+    }
+    let client_runtime_summary = if let Some(path) = kimi_hook_config_path {
+        if let Some(summary) = startup_instructions_summary.as_mut() {
+            summary.status = "managed_kimi_code_session_hook_installed".to_string();
+            summary.auto_start_ready = true;
+            summary.reason = "Kimi Code SessionStart hook dispatches only to an explicitly registered active workspace and uses the exact Kimi session ID".to_string();
+        }
+        Some(ClientRuntimeInstallSummary {
+            status: "managed_kimi_code_session_hook_installed".to_string(),
+            output_path: path,
+            install_scope: "user_global".to_string(),
+            reason: "global SessionStart hook is installed; project routing is controlled by the workspace registry and fail-closed markers".to_string(),
+        })
+    } else {
+        install_client_runtime_artifacts(
+            &workspace_root,
+            &repo_root,
+            &output,
+            &client_resolution,
+            startup_instructions_summary.as_mut(),
+        )?
+    };
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("client_runtime_written")?;
+    }
     let install_status = build_install_status(
         install_state_before.as_ref(),
         config_existed_before,
@@ -356,6 +651,46 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
                 .map(|summary| summary.sha256.clone()),
         },
     )?;
+
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("install_state_written")?;
+    }
+    if let Some(fingerprint) = config_fingerprint.as_deref() {
+        upsert_client_install_record(
+            &client_resolution.client_key,
+            &workspace_root,
+            &output,
+            &target.install_scope,
+            fingerprint,
+            startup_instructions_summary
+                .as_ref()
+                .map(|summary| summary.output_path.as_path()),
+            client_runtime_summary
+                .as_ref()
+                .map(|summary| summary.output_path.as_path()),
+        )?;
+        lifecycle_txn
+            .as_mut()
+            .expect("continuity lifecycle transaction exists")
+            .set_phase("install_registry_written")?;
+    }
+    if client_resolution.client_key == "kimi-code" {
+        update_kimi_workspace_registration(&workspace_root, true)?;
+        lifecycle_txn
+            .as_mut()
+            .expect("Kimi lifecycle transaction exists")
+            .set_phase("workspace_registered_active")?;
+    }
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("ready_to_commit")?;
+    }
+    if let Some((disabled_marker, in_progress_marker)) = marker_paths {
+        remove_workspace_marker(&workspace_root, disabled_marker, "disabled")?;
+        remove_workspace_marker(&workspace_root, in_progress_marker, "in-progress")?;
+    }
+    if let Some(txn) = lifecycle_txn {
+        txn.commit()?;
+    }
 
     let release_binary = compiled_binary_path(&repo_root, "target/release", "amai");
     let release_ready = remote_mode || release_binary.is_file();
@@ -438,13 +773,13 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
         );
         println!("Почему runtime materialized: {}", summary.reason);
     }
-    if client_resolution.client_key == "generic" {
-        if let Some(summary) = &client_runtime_summary {
-            println!(
-                "Для Generic-клиента: вставь содержимое {} в system prompt (одна строка-затравка).",
-                summary.output_path.display()
-            );
-        }
+    if client_resolution.client_key == "generic"
+        && let Some(summary) = &client_runtime_summary
+    {
+        println!(
+            "Для Generic-клиента: вставь содержимое {} в system prompt (одна строка-затравка).",
+            summary.output_path.display()
+        );
     }
     if let Some(summary) = &startup_contract_summary {
         println!("Machine-readable startup contract: {}", summary.status);
@@ -701,22 +1036,21 @@ pub fn print_agent_preflight(args: &BootstrapAgentPreflightArgs) -> Result<()> {
     {
         println!("Stage checklist: все этапы закрыты по current status snapshot");
     }
-    if let Some(focus) = payload["agent_preflight_summary"]["active_focus"].as_array() {
-        if !focus.is_empty() {
-            println!("Что сейчас в работе:");
-            for item in focus.iter().filter_map(Value::as_str) {
-                println!("- {item}");
-            }
+    if let Some(focus) = payload["agent_preflight_summary"]["active_focus"].as_array()
+        && !focus.is_empty()
+    {
+        println!("Что сейчас в работе:");
+        for item in focus.iter().filter_map(Value::as_str) {
+            println!("- {item}");
         }
     }
     if let Some(mechanisms) =
         payload["agent_preflight_summary"]["next_stage_ready_mechanisms"].as_array()
+        && !mechanisms.is_empty()
     {
-        if !mechanisms.is_empty() {
-            println!("Готовые механизмы для следующего этапа:");
-            for item in mechanisms.iter().filter_map(Value::as_str) {
-                println!("- {item}");
-            }
+        println!("Готовые механизмы для следующего этапа:");
+        for item in mechanisms.iter().filter_map(Value::as_str) {
+            println!("- {item}");
         }
     }
     println!("Как обновить snapshot: {}", summary.refresh_shell_command);
@@ -736,6 +1070,7 @@ pub async fn reconnect(args: &BootstrapReconnectArgs) -> Result<()> {
         workspace_root: args.workspace_root.clone(),
         skip_release_build: true,
         skip_stack: true,
+        client_only: false,
     };
     run(&reconnect_args).await
 }
@@ -761,6 +1096,820 @@ fn resolve_workspace_root(source_repo_root: &Path, explicit: Option<&Path>) -> R
         );
     }
     Ok(canonical)
+}
+
+fn current_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
+
+fn client_lifecycle_state_root() -> Result<PathBuf> {
+    crate::atomic_file::lifecycle_state_root()
+}
+
+fn ensure_private_state_dir(path: &Path) -> Result<()> {
+    crate::atomic_file::ensure_private_directory(path)
+}
+
+fn client_lifecycle_identity(client_key: &str, workspace_root: &Path) -> String {
+    hex_sha256(format!("{client_key}\0{}", workspace_root.display()).as_bytes())
+}
+
+fn client_workspace_lock_key(client_resolution: &ClientResolution) -> &str {
+    if client_resolution
+        .target
+        .startup_instructions
+        .as_ref()
+        .is_some_and(|startup| startup.mode == "managed_append_block")
+    {
+        "shared-startup-rules"
+    } else {
+        &client_resolution.client_key
+    }
+}
+
+fn client_workspace_lock_path(client_key: &str, workspace_root: &Path) -> Result<PathBuf> {
+    let workspace_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+    let root = client_lifecycle_state_root()?;
+    let projected_root = if root.exists() {
+        fs::canonicalize(&root)?
+    } else {
+        root.clone()
+    };
+    if projected_root.starts_with(&workspace_root) {
+        bail!(
+            "client lifecycle state root {} is inside workspace {}; refusing to create lock files there",
+            projected_root.display(),
+            workspace_root.display()
+        );
+    }
+    ensure_private_state_dir(&root)?;
+    ensure_private_state_dir(&root.join("locks"))?;
+    Ok(root.join("locks").join(format!(
+        "{client_key}-{}.lock",
+        client_lifecycle_identity(client_key, &workspace_root)
+    )))
+}
+
+fn existing_client_lifecycle_journal(
+    client_key: &str,
+    workspace_root: &Path,
+    client_config_path: &Path,
+) -> Result<Option<ClientLifecycleJournal>> {
+    let state_root = client_lifecycle_state_root()?;
+    let workspace_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+    let config_path = if client_config_path.is_absolute() {
+        client_config_path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("failed to resolve current directory for client config path")?
+            .join(client_config_path)
+    };
+    let path = state_root.join("journals").join(format!(
+        "{}-{}.json",
+        client_key,
+        client_lifecycle_identity(client_key, &workspace_root)
+    ));
+    if path.is_symlink() {
+        bail!(
+            "refusing symlink lifecycle journal {}; preserve it for manual recovery",
+            path.display()
+        );
+    }
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path)
+        .with_context(|| format!("failed to read lifecycle journal {}", path.display()))?;
+    let record: ClientLifecycleJournal = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "malformed lifecycle journal {}; preserve it for manual recovery",
+            path.display()
+        )
+    })?;
+    if record.schema_version != 1
+        || record.client_key != client_key
+        || record.workspace_root != workspace_root.display().to_string()
+        || record.client_config_path != config_path.display().to_string()
+    {
+        bail!(
+            "lifecycle journal identity mismatch at {}; refusing to use it for this workspace",
+            path.display()
+        );
+    }
+    Ok(Some(record))
+}
+
+impl ClientLifecycleTxn {
+    fn begin(
+        client_key: &str,
+        workspace_root: &Path,
+        client_config_path: &Path,
+        operation: &str,
+    ) -> Result<Self> {
+        let state_root = client_lifecycle_state_root()?;
+        Self::begin_at(
+            &state_root,
+            client_key,
+            workspace_root,
+            client_config_path,
+            operation,
+        )
+    }
+
+    fn begin_at(
+        state_root: &Path,
+        client_key: &str,
+        workspace_root: &Path,
+        client_config_path: &Path,
+        operation: &str,
+    ) -> Result<Self> {
+        if !matches!(operation, "connect" | "disconnect") {
+            bail!("unsupported client lifecycle operation: {operation}");
+        }
+        let workspace_root = fs::canonicalize(workspace_root)
+            .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+        let state_root_abs = if state_root.is_absolute() {
+            state_root.to_path_buf()
+        } else {
+            env::current_dir()
+                .context("failed to resolve current directory for lifecycle state root")?
+                .join(state_root)
+        };
+        if state_root_abs.starts_with(&workspace_root) {
+            bail!(
+                "client lifecycle state root {} is inside workspace {}; refusing to mix control state with project files",
+                state_root_abs.display(),
+                workspace_root.display()
+            );
+        }
+        let config_path = if client_config_path.is_absolute() {
+            client_config_path.to_path_buf()
+        } else {
+            env::current_dir()
+                .context("failed to resolve current directory for client config path")?
+                .join(client_config_path)
+        };
+        ensure_private_state_dir(state_root)?;
+        let canonical_state_root = fs::canonicalize(state_root).with_context(|| {
+            format!(
+                "failed to resolve lifecycle state root {}",
+                state_root.display()
+            )
+        })?;
+        if canonical_state_root.starts_with(&workspace_root) {
+            bail!(
+                "canonical lifecycle state root {} is inside workspace {}; refusing to mix control state with project files",
+                canonical_state_root.display(),
+                workspace_root.display()
+            );
+        }
+        let journals_dir = state_root.join("journals");
+        ensure_private_state_dir(&journals_dir)?;
+        let journal_path = journals_dir.join(format!(
+            "{}-{}.json",
+            client_key,
+            client_lifecycle_identity(client_key, &workspace_root)
+        ));
+
+        if journal_path.is_symlink() {
+            bail!(
+                "refusing symlink lifecycle journal {}",
+                journal_path.display()
+            );
+        }
+        let record = if journal_path.is_file() {
+            let bytes = fs::read(&journal_path).with_context(|| {
+                format!(
+                    "failed to read lifecycle journal {}",
+                    journal_path.display()
+                )
+            })?;
+            let record: ClientLifecycleJournal =
+                serde_json::from_slice(&bytes).with_context(|| {
+                    format!(
+                        "malformed lifecycle journal {}; preserve it for manual recovery",
+                        journal_path.display()
+                    )
+                })?;
+            if record.schema_version != 1
+                || record.client_key != client_key
+                || record.workspace_root != workspace_root.display().to_string()
+                || record.client_config_path != config_path.display().to_string()
+            {
+                bail!(
+                    "lifecycle journal identity mismatch at {}; refusing a different operation",
+                    journal_path.display()
+                );
+            }
+            if record.operation != operation {
+                bail!(
+                    "unfinished {} transaction exists for {} at {}; rerun the same operation or recover it explicitly before requesting {}",
+                    record.operation,
+                    client_key,
+                    journal_path.display(),
+                    operation
+                );
+            }
+            record
+        } else {
+            let now = current_epoch_millis();
+            ClientLifecycleJournal {
+                schema_version: 1,
+                transaction_id: Uuid::new_v4().to_string(),
+                operation: operation.to_string(),
+                client_key: client_key.to_string(),
+                workspace_root: workspace_root.display().to_string(),
+                client_config_path: config_path.display().to_string(),
+                phase: "prepared".to_string(),
+                started_at_epoch_ms: now,
+                updated_at_epoch_ms: now,
+            }
+        };
+        let txn = Self {
+            state_root: state_root.to_path_buf(),
+            journal_path,
+            record,
+        };
+        if !txn.journal_path.is_file() {
+            txn.persist()?;
+        }
+        Ok(txn)
+    }
+
+    fn transaction_id(&self) -> &str {
+        &self.record.transaction_id
+    }
+
+    fn set_phase(&mut self, phase: &str) -> Result<()> {
+        self.record.phase = phase.to_string();
+        self.record.updated_at_epoch_ms = current_epoch_millis();
+        self.persist()
+    }
+
+    fn persist(&self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.record)
+            .context("failed to serialize client lifecycle journal")?;
+        crate::atomic_file::replace(&self.journal_path, &bytes, 0o600, Some(&self.state_root))
+    }
+
+    fn commit(self) -> Result<()> {
+        if self.record.phase != "ready_to_commit" {
+            bail!(
+                "refusing to delete unfinished {} transaction {} in phase {}",
+                self.record.operation,
+                self.record.transaction_id,
+                self.record.phase
+            );
+        }
+        crate::atomic_file::remove(&self.journal_path, Some(&self.state_root))?;
+        Ok(())
+    }
+}
+
+fn client_install_id(client_key: &str, workspace_root: &Path, output: &Path) -> String {
+    hex_sha256(
+        format!(
+            "{client_key}\0{}\0{}",
+            workspace_root.display(),
+            output.display()
+        )
+        .as_bytes(),
+    )
+}
+
+fn canonical_config_path_identity(output: &Path) -> Result<String> {
+    let output = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("failed to resolve current directory for config identity")?
+            .join(output)
+    };
+    let canonical = if output.is_symlink() || output.exists() {
+        fs::canonicalize(&output).with_context(|| {
+            format!(
+                "failed to resolve canonical config target {}",
+                output.display()
+            )
+        })?
+    } else {
+        let parent = output
+            .parent()
+            .ok_or_else(|| anyhow!("config path has no parent: {}", output.display()))?;
+        if parent.exists() {
+            fs::canonicalize(parent)
+                .with_context(|| format!("failed to resolve config parent {}", parent.display()))?
+                .join(
+                    output.file_name().ok_or_else(|| {
+                        anyhow!("config path has no file name: {}", output.display())
+                    })?,
+                )
+        } else {
+            output
+        }
+    };
+    Ok(canonical.display().to_string())
+}
+
+fn load_client_install_registry(state_root: &Path) -> Result<ClientInstallRegistry> {
+    let path = state_root.join("client-installs.json");
+    if path.is_symlink() {
+        bail!(
+            "refusing symlink client install registry {}; preserve it for manual reconciliation",
+            path.display()
+        );
+    }
+    if !path.is_file() {
+        return Ok(ClientInstallRegistry {
+            schema_version: 1,
+            installs: Vec::new(),
+        });
+    }
+    let bytes = fs::read(&path)
+        .with_context(|| format!("failed to read client install registry {}", path.display()))?;
+    let registry: ClientInstallRegistry = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "malformed client install registry {}; preserve it for manual reconciliation",
+            path.display()
+        )
+    })?;
+    if registry.schema_version != 1 {
+        bail!(
+            "unsupported client install registry schema in {}",
+            path.display()
+        );
+    }
+    let mut seen = BTreeSet::new();
+    for record in &registry.installs {
+        if !seen.insert(record.install_id.as_str()) {
+            bail!(
+                "duplicate install_id in client install registry {}; registry preserved",
+                path.display()
+            );
+        }
+    }
+    Ok(registry)
+}
+
+fn with_client_install_registry<T>(
+    update: impl FnOnce(&mut ClientInstallRegistry) -> Result<T>,
+) -> Result<T> {
+    let state_root = client_lifecycle_state_root()?;
+    ensure_private_state_dir(&state_root)?;
+    let _lock =
+        crate::atomic_file::lock_nonblocking(&state_root.join("locks/install-registry.lock"))?;
+    let mut registry = load_client_install_registry(&state_root)?;
+    let result = update(&mut registry)?;
+    let bytes = serde_json::to_vec_pretty(&registry)
+        .context("failed to serialize client install registry")?;
+    crate::atomic_file::replace(
+        &state_root.join("client-installs.json"),
+        &bytes,
+        0o600,
+        Some(&state_root),
+    )?;
+    Ok(result)
+}
+
+fn lookup_client_install_record(
+    client_key: &str,
+    workspace_root: &Path,
+    output: &Path,
+) -> Result<Option<ClientInstallRecord>> {
+    let state_root = client_lifecycle_state_root()?;
+    ensure_private_state_dir(&state_root)?;
+    let _lock =
+        crate::atomic_file::lock_nonblocking(&state_root.join("locks/install-registry.lock"))?;
+    let registry = load_client_install_registry(&state_root)?;
+    let workspace_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+    let install_id = client_install_id(client_key, &workspace_root, output);
+    let matching = registry
+        .installs
+        .iter()
+        .filter(|record| record.install_id == install_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    if matching.len() > 1 {
+        bail!(
+            "duplicate client install identity for {client_key} in {}; registry preserved",
+            workspace_root.display()
+        );
+    }
+    let Some(record) = matching.into_iter().next() else {
+        return Ok(None);
+    };
+    if record.client_key != client_key
+        || record.workspace_root != workspace_root.display().to_string()
+        || record.client_config_path != output.display().to_string()
+    {
+        bail!(
+            "client install registry identity mismatch for {}",
+            output.display()
+        );
+    }
+    if output.exists() || output.is_symlink() {
+        let canonical = canonical_config_path_identity(output)?;
+        if record.canonical_config_path != canonical {
+            bail!(
+                "client config target changed since install for {}; preserve it and reconcile manually",
+                output.display()
+            );
+        }
+    }
+    Ok(Some(record))
+}
+
+fn upsert_client_install_record(
+    client_key: &str,
+    workspace_root: &Path,
+    output: &Path,
+    install_scope: &str,
+    fingerprint: &str,
+    startup_instruction_path: Option<&Path>,
+    client_runtime_path: Option<&Path>,
+) -> Result<ClientInstallRecord> {
+    let workspace_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+    let canonical_config_path = canonical_config_path_identity(output)?;
+    let install_id = client_install_id(client_key, &workspace_root, output);
+    let now = current_epoch_millis();
+    with_client_install_registry(|registry| {
+        let matching = registry
+            .installs
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.install_id == install_id)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if matching.len() > 1 {
+            bail!(
+                "duplicate install identity {}; registry preserved",
+                install_id
+            );
+        }
+        let installed_at = matching
+            .first()
+            .map(|index| registry.installs[*index].installed_at_epoch_ms)
+            .unwrap_or(now);
+        let record = ClientInstallRecord {
+            install_id: install_id.clone(),
+            client_key: client_key.to_string(),
+            workspace_root: workspace_root.display().to_string(),
+            client_config_path: output.display().to_string(),
+            canonical_config_path: canonical_config_path.clone(),
+            install_scope: install_scope.to_string(),
+            status: "connected".to_string(),
+            config_entry_fingerprint: fingerprint.to_string(),
+            startup_instruction_path: startup_instruction_path
+                .map(|path| path.display().to_string()),
+            client_runtime_path: client_runtime_path.map(|path| path.display().to_string()),
+            installed_at_epoch_ms: installed_at,
+            updated_at_epoch_ms: now,
+        };
+        if let Some(index) = matching.first().copied() {
+            registry.installs[index] = record.clone();
+        } else {
+            registry.installs.push(record.clone());
+        }
+        Ok(record)
+    })
+}
+
+fn active_global_config_conflicts(
+    client_key: &str,
+    workspace_root: &Path,
+    canonical_config_path: &str,
+) -> Result<Vec<ClientInstallRecord>> {
+    let state_root = client_lifecycle_state_root()?;
+    ensure_private_state_dir(&state_root)?;
+    ensure_private_state_dir(&state_root.join("locks"))?;
+    let _lock =
+        crate::atomic_file::lock_nonblocking(&state_root.join("locks/install-registry.lock"))?;
+    let registry = load_client_install_registry(&state_root)?;
+    let workspace_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+    let mut conflicts = Vec::new();
+    for record in registry.installs {
+        if record.client_key != client_key
+            || record.install_scope != "user_global"
+            || record.status != "connected"
+            || record.canonical_config_path != canonical_config_path
+            || record.workspace_root == workspace_root.display().to_string()
+        {
+            continue;
+        }
+        let args = McpConfigArgs {
+            client: record.client_key.clone(),
+            server_name: "amai".to_string(),
+            launcher_platform: "auto".to_string(),
+            ssh_destination: None,
+            remote_repo_root: None,
+            command: None,
+            cwd: None,
+            project_root: None,
+            output: Some(PathBuf::from(&record.client_config_path)),
+        };
+        let current = mcp::client_config_server_fingerprint(&args)?;
+        if current.as_deref() == Some(record.config_entry_fingerprint.as_str()) {
+            conflicts.push(record);
+        }
+    }
+    Ok(conflicts)
+}
+
+fn mark_client_install_disconnected(
+    client_key: &str,
+    workspace_root: &Path,
+    output: &Path,
+    client_wide: bool,
+) -> Result<()> {
+    let workspace_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("failed to resolve workspace {}", workspace_root.display()))?;
+    let install_id = client_install_id(client_key, &workspace_root, output);
+    let canonical_config_path = canonical_config_path_identity(output).ok();
+    with_client_install_registry(|registry| {
+        let current = registry
+            .installs
+            .iter()
+            .position(|record| record.install_id == install_id);
+        let Some(index) = current else {
+            if client_wide {
+                if let Some(canonical) = canonical_config_path.as_deref() {
+                    for record in &mut registry.installs {
+                        if record.client_key == client_key
+                            && record.canonical_config_path == canonical
+                        {
+                            record.status = "disconnected".to_string();
+                            record.updated_at_epoch_ms = current_epoch_millis();
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let scope = registry.installs[index].install_scope.clone();
+        if client_wide && scope == "user_global" {
+            let canonical = canonical_config_path
+                .clone()
+                .unwrap_or_else(|| registry.installs[index].canonical_config_path.clone());
+            for record in &mut registry.installs {
+                if record.client_key == client_key && record.canonical_config_path == canonical {
+                    record.status = "disconnected".to_string();
+                    record.updated_at_epoch_ms = current_epoch_millis();
+                }
+            }
+        } else {
+            registry.installs[index].status = "disconnected".to_string();
+            registry.installs[index].updated_at_epoch_ms = current_epoch_millis();
+        }
+        Ok(())
+    })
+}
+
+fn legacy_install_state_matches(
+    state: &InstallState,
+    client_key: &str,
+    helper_repo_root: &Path,
+    workspace_root: &Path,
+    output: &Path,
+) -> bool {
+    if state.client_key != client_key || state.client_config != output.display().to_string() {
+        return false;
+    }
+    let Ok(helper_repo_root) = fs::canonicalize(helper_repo_root) else {
+        return false;
+    };
+    let Ok(workspace_root) = fs::canonicalize(workspace_root) else {
+        return false;
+    };
+    if helper_repo_root == workspace_root {
+        return true;
+    }
+    [
+        state.startup_instruction_path.as_deref(),
+        state.startup_contract_path.as_deref(),
+        state.client_runtime_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|path| Path::new(path).starts_with(&workspace_root))
+}
+
+fn kimi_home_dir() -> Result<PathBuf> {
+    let path = if let Some(path) = env::var_os("KIMI_CODE_HOME") {
+        PathBuf::from(path)
+    } else {
+        dirs::home_dir()
+            .ok_or_else(|| anyhow!("failed to resolve user home directory"))?
+            .join(".kimi-code")
+    };
+    if !path.is_absolute() {
+        bail!(
+            "KIMI_CODE_HOME must be an absolute path: {}",
+            path.display()
+        );
+    }
+    if path.is_symlink() {
+        bail!(
+            "refusing symlink Kimi home {}; preserve it and reconcile manually",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+fn kimi_global_lock_path(kimi_home: &Path) -> PathBuf {
+    kimi_home.join(".amai-locks/session-hook-config.lock")
+}
+
+fn update_kimi_workspace_registration(workspace_root: &Path, active: bool) -> Result<()> {
+    let workspace_root = fs::canonicalize(workspace_root).with_context(|| {
+        format!(
+            "failed to resolve Kimi workspace {}",
+            workspace_root.display()
+        )
+    })?;
+    let kimi_home = kimi_home_dir()?;
+    if kimi_home.is_symlink() {
+        bail!(
+            "refusing symlink Kimi home {}; preserve it and reconcile manually",
+            kimi_home.display()
+        );
+    }
+    fs::create_dir_all(&kimi_home)
+        .with_context(|| format!("failed to create Kimi home {}", kimi_home.display()))?;
+    ensure_private_state_dir(&kimi_home.join(".amai-locks"))?;
+    let _lock = crate::atomic_file::lock_nonblocking(&kimi_global_lock_path(&kimi_home))?;
+    let registry_path = kimi_home.join("amai-workspaces.json");
+    if registry_path.is_symlink() {
+        bail!(
+            "refusing symlink Kimi workspace registry {}",
+            registry_path.display()
+        );
+    }
+    let mut registry = if registry_path.is_file() {
+        let bytes = fs::read(&registry_path)
+            .with_context(|| format!("failed to read {}", registry_path.display()))?;
+        let registry: KimiWorkspaceRegistry =
+            serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "malformed Kimi workspace registry {}; preserve it for manual reconciliation",
+                    registry_path.display()
+                )
+            })?;
+        if registry.schema_version != 1 {
+            bail!(
+                "unsupported Kimi workspace registry version in {}",
+                registry_path.display()
+            );
+        }
+        registry
+    } else {
+        KimiWorkspaceRegistry {
+            schema_version: 1,
+            workspaces: Vec::new(),
+        }
+    };
+    let root = workspace_root.display().to_string();
+    let matching = registry
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.workspace_root == root)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if matching.len() > 1 {
+        bail!(
+            "duplicate Kimi workspace registrations for {}; registry preserved",
+            root
+        );
+    }
+    let entry = KimiWorkspaceRegistration {
+        workspace_root: root,
+        active,
+        updated_at_epoch_ms: current_epoch_millis(),
+    };
+    if let Some(index) = matching.first().copied() {
+        registry.workspaces[index] = entry;
+    } else {
+        registry.workspaces.push(entry);
+    }
+    registry
+        .workspaces
+        .sort_by(|left, right| left.workspace_root.cmp(&right.workspace_root));
+    let bytes = serde_json::to_vec_pretty(&registry)
+        .context("failed to serialize Kimi workspace registry")?;
+    crate::atomic_file::replace(&registry_path, &bytes, 0o600, Some(&kimi_home))
+}
+
+fn validate_workspace_marker(
+    workspace_root: &Path,
+    relative_path: &str,
+    kind: &str,
+) -> Result<bool> {
+    let path = workspace_root.join(relative_path);
+    if !path.exists() && !path.is_symlink() {
+        return Ok(false);
+    }
+    if path.is_symlink() {
+        bail!("refusing symlink lifecycle marker {}", path.display());
+    }
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read lifecycle marker {}", path.display()))?;
+    let expected = format!("AMAI MANAGED CLIENT LIFECYCLE v1\nkind={kind}\n");
+    if !content.starts_with(&expected) {
+        bail!(
+            "unowned lifecycle marker {}; preserve it and reconcile manually",
+            path.display()
+        );
+    }
+    Ok(true)
+}
+
+fn validate_in_progress_marker_for_journal(
+    workspace_root: &Path,
+    relative_path: &str,
+    journal: Option<&ClientLifecycleJournal>,
+    operation: &str,
+) -> Result<()> {
+    if !validate_workspace_marker(workspace_root, relative_path, "in-progress")? {
+        return Ok(());
+    }
+    let Some(journal) = journal else {
+        bail!(
+            "stale in-progress marker {} has no matching lifecycle journal; preserve the workspace and reconcile manually",
+            workspace_root.join(relative_path).display()
+        );
+    };
+    if journal.operation != operation {
+        bail!(
+            "in-progress marker {} belongs to {} operation, not {}; preserve it for recovery",
+            workspace_root.join(relative_path).display(),
+            journal.operation,
+            operation
+        );
+    }
+    let content = fs::read_to_string(workspace_root.join(relative_path)).with_context(|| {
+        format!(
+            "failed to read lifecycle marker {}",
+            workspace_root.join(relative_path).display()
+        )
+    })?;
+    if !content
+        .lines()
+        .any(|line| line == format!("transaction_id={}", journal.transaction_id))
+    {
+        bail!(
+            "in-progress marker {} does not match lifecycle journal {}; preserve both for manual recovery",
+            workspace_root.join(relative_path).display(),
+            journal.transaction_id
+        );
+    }
+    Ok(())
+}
+
+fn write_workspace_marker(
+    workspace_root: &Path,
+    relative_path: &str,
+    kind: &str,
+    transaction_id: &str,
+    require_same_transaction: bool,
+) -> Result<()> {
+    let path = workspace_root.join(relative_path);
+    if validate_workspace_marker(workspace_root, relative_path, kind)? {
+        let current = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read lifecycle marker {}", path.display()))?;
+        if require_same_transaction
+            && !current
+                .lines()
+                .any(|line| line == format!("transaction_id={transaction_id}"))
+        {
+            bail!(
+                "lifecycle marker {} belongs to another transaction; preserve it for recovery",
+                path.display()
+            );
+        }
+        if !require_same_transaction {
+            return Ok(());
+        }
+    }
+    let content =
+        format!("AMAI MANAGED CLIENT LIFECYCLE v1\nkind={kind}\ntransaction_id={transaction_id}\n");
+    atomic_replace_file_scoped(&path, content.as_bytes(), 0o644, Some(workspace_root))
+}
+
+fn remove_workspace_marker(workspace_root: &Path, relative_path: &str, kind: &str) -> Result<()> {
+    if !validate_workspace_marker(workspace_root, relative_path, kind)? {
+        return Ok(());
+    }
+    crate::atomic_file::remove(&workspace_root.join(relative_path), Some(workspace_root))?;
+    Ok(())
 }
 
 fn current_epoch_seconds() -> u64 {
@@ -1171,9 +2320,7 @@ pub(crate) fn inspect_startup_artifacts(repo_root: &Path) -> Result<Option<Start
     let hermes_compact_instruction = state.client_key == "hermes"
         && startup_instruction_content
             .as_deref()
-            .map_or(false, |content| {
-                content.contains("compact contract-pointer")
-            });
+            .is_some_and(|content| content.contains("compact contract-pointer"));
 
     let startup_instruction_ok = if hermes_compact_instruction {
         startup_instruction_contains_expected_sha == Some(true)
@@ -1306,15 +2453,20 @@ pub(crate) fn inspect_startup_artifacts(repo_root: &Path) -> Result<Option<Start
 
 fn save_install_state(repo_root: &Path, state: &InstallState) -> Result<()> {
     let path = install_state_path(repo_root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    if path.is_symlink() {
+        bail!(
+            "refusing symlink install-state path {}; preserve it and reconcile manually",
+            path.display()
+        );
     }
-    let content =
-        serde_json::to_string_pretty(state).context("failed to serialize install state")?;
-    fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))
+    let state_root = client_lifecycle_state_root()?;
+    ensure_private_state_dir(&state_root)?;
+    ensure_private_state_dir(&state_root.join("locks"))?;
+    let _lock = crate::atomic_file::lock_nonblocking(&state_root.join("locks/install-state.lock"))?;
+    let bytes = serde_json::to_vec_pretty(state).context("failed to serialize install state")?;
+    atomic_replace_file(&path, &bytes, 0o600)?;
+    Ok(())
 }
-
 fn install_memory_bridge(repo_root: &Path) -> Result<MemoryBridgeInstallSummary> {
     #[cfg(not(unix))]
     {
@@ -1836,30 +2988,270 @@ fn full_remove_mode_enabled() -> bool {
 
 async fn disconnect_summary(args: &BootstrapDisconnectArgs) -> Result<DisconnectSummary> {
     let repo_root = discover_repo_root(args.cwd.as_deref())?;
-    best_effort_cleanup_mcp_orphans(&repo_root).await;
+    let workspace_root = resolve_workspace_root(&repo_root, args.workspace_root.as_deref())?;
     let install_state_before = load_install_state(&repo_root)?;
-    let client_resolution = resolve_client_target(&repo_root, &args.client, false)?;
+    let client_resolution =
+        resolve_client_target_with_roots(&repo_root, &workspace_root, &args.client, false)?;
     let target = client_resolution.target.clone();
-    let output = resolve_output_path(&repo_root, &target, args.output.as_ref())?;
-    let backup = maybe_backup_user_global(&output, &target.install_scope)?;
-    let client_runtime_removed =
-        remove_client_runtime_artifacts(&repo_root, &client_resolution.client_key, &output)?;
-    let startup_instructions_removed =
-        remove_startup_instructions(&repo_root, &target).unwrap_or(None);
+    let output = resolve_output_path(&workspace_root, &target, args.output.as_ref())?;
+    let lifecycle_enabled = matches!(
+        client_resolution.client_key.as_str(),
+        "codex" | "continue" | "cline" | "opencode" | "kimi-code"
+    );
+    let needs_startup_rules_lock = target
+        .startup_instructions
+        .as_ref()
+        .is_some_and(|startup| startup.mode == "managed_append_block");
+    let _workspace_lock = if lifecycle_enabled || needs_startup_rules_lock {
+        Some(crate::atomic_file::lock_nonblocking(
+            &client_workspace_lock_path(client_workspace_lock_key(&client_resolution), &workspace_root)?,
+        )?)
+    } else {
+        None
+    };
+    preflight_workspace_managed_paths(&workspace_root, &client_resolution.client_key)?;
+    preflight_workspace_config_symlink(&output, &workspace_root, &target.install_scope)?;
+    preflight_startup_instructions(&workspace_root, &repo_root, &client_resolution)?;
 
-    let result = mcp::remove_client_config(
-        &McpConfigArgs {
-            client: client_resolution.client_key.clone(),
-            server_name: "amai".to_string(),
-            launcher_platform: "auto".to_string(),
-            ssh_destination: None,
-            remote_repo_root: None,
-            command: None,
-            cwd: Some(repo_root.clone()),
-            output: Some(output.clone()),
-        },
-        args.purge_empty_file,
+    if args.client_wide && target.install_scope != "user_global" {
+        bail!("--client-wide is only valid for user-global MCP config targets");
+    }
+
+    let config_args = McpConfigArgs {
+        client: client_resolution.client_key.clone(),
+        server_name: "amai".to_string(),
+        launcher_platform: "auto".to_string(),
+        ssh_destination: None,
+        remote_repo_root: None,
+        command: None,
+        cwd: Some(repo_root.clone()),
+        project_root: Some(workspace_root.clone()),
+        output: Some(output.clone()),
+    };
+    let existing_journal = if lifecycle_enabled {
+        existing_client_lifecycle_journal(&client_resolution.client_key, &workspace_root, &output)?
+    } else {
+        None
+    };
+    if existing_journal
+        .as_ref()
+        .is_some_and(|journal| journal.operation != "disconnect")
+    {
+        bail!(
+            "unfinished {} transaction exists for {}; resume that operation before disconnecting",
+            existing_journal.as_ref().unwrap().operation,
+            client_resolution.client_key
+        );
+    }
+    if let Some(marker) = match client_resolution.client_key.as_str() {
+        "kimi-code" => Some(".kimi-code/amai-continuity.in-progress"),
+        "opencode" => Some(".opencode/plugins/amai-continuity.in-progress"),
+        _ => None,
+    } {
+        validate_in_progress_marker_for_journal(
+            &workspace_root,
+            marker,
+            existing_journal.as_ref(),
+            "disconnect",
+        )?;
+    }
+
+    let config_present = mcp::client_config_contains_server(&config_args)?;
+    let current_fingerprint = if lifecycle_enabled && config_present {
+        Some(
+            mcp::client_config_server_fingerprint(&config_args)?.ok_or_else(|| {
+                anyhow!(
+                    "MCP config reports Amai present but its entry could not be fingerprinted: {}",
+                    output.display()
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let rendered_entry_fingerprint = if lifecycle_enabled {
+        Some(mcp::rendered_client_config_server_fingerprint(
+            &config_args,
+        )?)
+    } else {
+        None
+    };
+    let install_record = if lifecycle_enabled {
+        lookup_client_install_record(&client_resolution.client_key, &workspace_root, &output)?
+    } else {
+        None
+    };
+    let global_conflicts = if lifecycle_enabled && target.install_scope == "user_global" {
+        let canonical_config = canonical_config_path_identity(&output)?;
+        active_global_config_conflicts(
+            &client_resolution.client_key,
+            &workspace_root,
+            &canonical_config,
+        )?
+    } else {
+        Vec::new()
+    };
+    if !global_conflicts.is_empty() && !args.client_wide {
+        bail!(
+            "{} uses one user-global MCP entry also recorded for active workspace(s) {}; disconnect is client-wide, rerun with --client-wide only if that is intended",
+            client_resolution.client_key,
+            global_conflicts
+                .iter()
+                .map(|record| record.workspace_root.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    if lifecycle_enabled && config_present {
+        if let Some(record) = install_record.as_ref() {
+            if Some(record.config_entry_fingerprint.as_str()) != current_fingerprint.as_deref() {
+                bail!(
+                    "refusing to disconnect {} from {}: the Amai server entry differs from the recorded managed entry",
+                    client_resolution.client_key,
+                    output.display()
+                );
+            }
+        } else {
+            let legacy_state_matches = install_state_before.as_ref().is_some_and(|state| {
+                legacy_install_state_matches(
+                    state,
+                    &client_resolution.client_key,
+                    &repo_root,
+                    &workspace_root,
+                    &output,
+                )
+            });
+            let legacy_entry_matches = legacy_state_matches
+                && mcp::client_config_server_matches_known_legacy(&config_args, &repo_root)?;
+            let resumable_entry_matches = existing_journal
+                .as_ref()
+                .is_some_and(|journal| journal.operation == "disconnect")
+                && current_fingerprint.as_deref() == rendered_entry_fingerprint.as_deref();
+            let client_wide_owned_entry = args.client_wide
+                && global_conflicts.iter().any(|record| {
+                    Some(record.config_entry_fingerprint.as_str()) == current_fingerprint.as_deref()
+                });
+            if !legacy_entry_matches && !resumable_entry_matches && !client_wide_owned_entry {
+                bail!(
+                    "refusing to remove unregistered existing Amai MCP entry in {}; no matching managed-entry fingerprint, exact legacy install state, verified resumable transaction, or confirmed shared owner exists",
+                    output.display()
+                );
+            }
+        }
+    }
+
+    let mut lifecycle_txn = if lifecycle_enabled {
+        Some(ClientLifecycleTxn::begin(
+            &client_resolution.client_key,
+            &workspace_root,
+            &output,
+            "disconnect",
+        )?)
+    } else {
+        None
+    };
+    let backup = maybe_backup_user_global(&output, &target.install_scope)?;
+    let marker_paths = match client_resolution.client_key.as_str() {
+        "kimi-code" => Some((
+            ".kimi-code/amai-continuity.disabled",
+            ".kimi-code/amai-continuity.in-progress",
+        )),
+        "opencode" => Some((
+            ".opencode/plugins/amai-continuity.disabled",
+            ".opencode/plugins/amai-continuity.in-progress",
+        )),
+        _ => None,
+    };
+    if let Some((disabled_marker, in_progress_marker)) = marker_paths {
+        validate_workspace_marker(&workspace_root, disabled_marker, "disabled")?;
+        validate_workspace_marker(&workspace_root, in_progress_marker, "in-progress")?;
+        let transaction_id = lifecycle_txn
+            .as_ref()
+            .ok_or_else(|| anyhow!("native client lifecycle journal is missing"))?
+            .transaction_id()
+            .to_string();
+        write_workspace_marker(
+            &workspace_root,
+            disabled_marker,
+            "disabled",
+            &transaction_id,
+            false,
+        )?;
+        write_workspace_marker(
+            &workspace_root,
+            in_progress_marker,
+            "in-progress",
+            &transaction_id,
+            true,
+        )?;
+        lifecycle_txn
+            .as_mut()
+            .expect("transaction checked")
+            .set_phase("native_disable_markers_written")?;
+    }
+    if client_resolution.client_key == "kimi-code"
+        && (install_record.is_some() || config_present || existing_journal.is_some())
+    {
+        update_kimi_workspace_registration(&workspace_root, false)?;
+        lifecycle_txn
+            .as_mut()
+            .expect("Kimi lifecycle transaction exists")
+            .set_phase("workspace_registered_inactive")?;
+    }
+
+    let startup_instructions_removed = remove_startup_instructions(
+        &workspace_root,
+        &repo_root,
+        &client_resolution.client_key,
+        &target,
     )?;
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("startup_instructions_removed")?;
+    }
+    let client_runtime_removed = remove_client_runtime_artifacts(
+        &workspace_root,
+        &repo_root,
+        &client_resolution.client_key,
+        &output,
+    )?;
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("client_runtime_removed")?;
+    }
+    let result = if lifecycle_enabled && config_present {
+        let fingerprint = install_record
+            .as_ref()
+            .map(|record| record.config_entry_fingerprint.as_str())
+            .or(current_fingerprint.as_deref())
+            .ok_or_else(|| anyhow!("verified Amai server entry has no fingerprint"))?;
+        mcp::remove_client_config_if_fingerprint(&config_args, args.purge_empty_file, fingerprint)?
+    } else {
+        mcp::remove_client_config(&config_args, args.purge_empty_file)?
+    };
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("client_config_removed")?;
+    }
+    if lifecycle_enabled && (install_record.is_some() || args.client_wide) {
+        mark_client_install_disconnected(
+            &client_resolution.client_key,
+            &workspace_root,
+            &output,
+            args.client_wide,
+        )?;
+        lifecycle_txn
+            .as_mut()
+            .expect("lifecycle transaction exists")
+            .set_phase("install_registry_updated")?;
+    }
+    if let Some(txn) = lifecycle_txn.as_mut() {
+        txn.set_phase("ready_to_commit")?;
+    }
+    if let Some((_, in_progress_marker)) = marker_paths {
+        remove_workspace_marker(&workspace_root, in_progress_marker, "in-progress")?;
+    }
+    if let Some(txn) = lifecycle_txn {
+        txn.commit()?;
+    }
 
     Ok(DisconnectSummary {
         repo_root,
@@ -2380,39 +3772,6 @@ async fn resolve_program_path(repo_root: &Path, program: &str) -> Result<PathBuf
     Ok(PathBuf::from(trimmed))
 }
 
-async fn best_effort_cleanup_mcp_orphans(repo_root: &Path) {
-    let script_path = repo_root.join("scripts/cleanup_mcp_orphans.sh");
-    if !script_path.is_file() {
-        return;
-    }
-
-    let status = Command::new(&script_path)
-        .arg(repo_root)
-        .current_dir(repo_root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-
-    match status {
-        Ok(result) if result.success() => {}
-        Ok(result) => {
-            tracing::warn!(
-                repo_root = %repo_root.display(),
-                status = %result,
-                "best-effort MCP orphan cleanup returned non-success"
-            );
-        }
-        Err(error) => {
-            tracing::warn!(
-                repo_root = %repo_root.display(),
-                error = %error,
-                "best-effort MCP orphan cleanup failed to start"
-            );
-        }
-    }
-}
-
 fn command_in<const N: usize, S: AsRef<OsStr>>(
     repo_root: &Path,
     program: S,
@@ -2467,20 +3826,31 @@ struct ClientTarget {
     default_output: String,
     install_scope: String,
     priority: i64,
+    #[cfg(test)]
     #[serde(default)]
     tier: Option<u8>,
     detect_env_vars: Vec<String>,
     detect_workspace_markers: Vec<String>,
     detect_home_markers: Vec<String>,
     #[serde(default)]
+    output_path_env_var: Option<String>,
+    #[serde(default)]
+    output_directory_env_var: Option<String>,
+    #[serde(default)]
+    fallback_directory: Option<String>,
+    #[serde(default)]
+    fallback_launcher: Option<String>,
+    #[serde(default)]
     startup_instructions: Option<ClientStartupInstructions>,
 }
 
 impl ClientTarget {
+    #[cfg(test)]
     fn tier_or_default(&self) -> u8 {
         self.tier.unwrap_or(2)
     }
 
+    #[cfg(test)]
     fn auto_start_ready(&self) -> bool {
         self.startup_instructions
             .as_ref()
@@ -2565,12 +3935,27 @@ fn load_client_targets_manifest(repo_root: &Path) -> Result<ClientTargetsManifes
     toml::from_str(&content).context("failed to parse config/client_targets.toml")
 }
 
+#[cfg(test)]
 fn resolve_client_target(
     repo_root: &Path,
     requested_client: &str,
     allow_interactive_choice: bool,
 ) -> Result<ClientResolution> {
-    let manifest = load_client_targets_manifest(repo_root)?;
+    resolve_client_target_with_roots(
+        repo_root,
+        repo_root,
+        requested_client,
+        allow_interactive_choice,
+    )
+}
+
+fn resolve_client_target_with_roots(
+    manifest_root: &Path,
+    detection_root: &Path,
+    requested_client: &str,
+    allow_interactive_choice: bool,
+) -> Result<ClientResolution> {
+    let manifest = load_client_targets_manifest(manifest_root)?;
     let requested_key = requested_client.trim().to_ascii_lowercase();
     if requested_key != "auto" {
         let target = manifest
@@ -2594,8 +3979,8 @@ fn resolve_client_target(
     let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
     let mut detected = Vec::new();
     for (client_key, target) in &manifest.clients {
-        if let Some(score) = detection_score(repo_root, &home, target) {
-            let reason = detection_reason(repo_root, &home, target)
+        if let Some(score) = detection_score(detection_root, &home, target) {
+            let reason = detection_reason(detection_root, &home, target)
                 .unwrap_or_else(|| "auto_detected".to_string());
             detected.push((client_key.clone(), target.clone(), score, reason));
         }
@@ -2686,6 +4071,7 @@ fn interactive_prompt_allowed() -> bool {
         || (io::stdin().is_terminal() && io::stdout().is_terminal())
 }
 
+#[cfg(test)]
 pub(crate) fn describe_client_surface(
     repo_root: &Path,
     requested_client: Option<&str>,
@@ -2764,11 +4150,68 @@ fn resolve_output_path(
     }
 
     let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
+    if let Some(env_key) = target.output_path_env_var.as_deref()
+        && let Some(value) = env::var_os(env_key).filter(|value| !value.is_empty())
+    {
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            bail!("client config path override {env_key} must be an absolute path");
+        }
+        return Ok(path);
+    }
+    if let Some(env_key) = target.output_directory_env_var.as_deref()
+        && let Some(value) = env::var_os(env_key).filter(|value| !value.is_empty())
+    {
+        let directory = PathBuf::from(value);
+        if !directory.is_absolute() {
+            bail!("client config directory override {env_key} must be an absolute path");
+        }
+        if directory.exists() && !directory.is_dir() {
+            bail!(
+                "client config directory override {env_key} is not a directory: {}",
+                directory.display()
+            );
+        }
+        return Ok(directory.join("config.toml"));
+    }
+    if let Some(fallback) = target.fallback_directory.as_deref() {
+        let fallback = expand_target_template(fallback, repo_root, &home);
+        let launcher = target
+            .fallback_launcher
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| path.is_absolute());
+        let snap_current = fallback.join("current");
+        if snap_current.is_symlink()
+            && snap_current.is_dir()
+            && launcher.is_some_and(is_executable_file)
+        {
+            return Ok(snap_current.join("config.toml"));
+        }
+    }
     Ok(expand_target_template(
         &target.default_output,
         repo_root,
         &home,
     ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return metadata.permissions().mode() & 0o111 != 0;
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn expand_target_template(template: &str, repo_root: &Path, home: &Path) -> PathBuf {
@@ -2784,6 +4227,7 @@ const STARTUP_INSTRUCTIONS_END_MARKER: &str = "<!-- /AMAI MANAGED STARTUP INSTRU
 const LEGACY_STARTUP_INSTRUCTIONS_MARKER: &str = "<!-- AMAI MANAGED STARTUP INSTRUCTIONS v1 -->";
 const LEGACY_STARTUP_INSTRUCTIONS_END_MARKER: &str =
     "<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v1 -->";
+
 const STARTUP_INSTRUCTIONS_MARKER_GENERATIONS: [(&str, &str); 2] = [
     (STARTUP_INSTRUCTIONS_MARKER, STARTUP_INSTRUCTIONS_END_MARKER),
     (
@@ -2821,7 +4265,7 @@ fn render_generic_system_prompt_body() -> String {
 }
 
 fn contains_managed_startup_marker(content: &str) -> Result<bool> {
-    Ok(managed_startup_block_bounds(content)?.is_some())
+    Ok(!managed_startup_blocks(content)?.is_empty())
 }
 
 fn managed_startup_block_bounds(content: &str) -> Result<Option<(usize, usize)>> {
@@ -2854,6 +4298,7 @@ fn managed_startup_block_bounds(content: &str) -> Result<Option<(usize, usize)>>
     Ok(found_bounds)
 }
 
+#[cfg(test)]
 fn merge_managed_startup_block(existing: &str, block: &str) -> Result<String> {
     let block = block.trim();
     if block.is_empty() {
@@ -2876,6 +4321,7 @@ fn merge_managed_startup_block(existing: &str, block: &str) -> Result<String> {
     }
 }
 
+#[cfg(test)]
 fn strip_managed_startup_block(existing: &str) -> Result<Option<String>> {
     let Some((start, end)) = managed_startup_block_bounds(existing)? else {
         return Ok(None);
@@ -2889,6 +4335,454 @@ fn strip_managed_startup_block(existing: &str) -> Result<Option<String>> {
         (false, false) => format!("{prefix}\n\n{suffix}\n"),
     };
     Ok(Some(stripped))
+}
+
+const CLIENT_STARTUP_MARKER_PREFIX: &str =
+    "<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=";
+const CLIENT_STARTUP_END_MARKER_PREFIX: &str =
+    "<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=";
+// Read compatibility for early v3 blocks whose end marker did not carry the client key.
+const CLIENT_STARTUP_END_MARKER: &str = "<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 -->";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientManagedStartupBlock {
+    client_key: Option<String>,
+    generation: u8,
+    start: usize,
+    end: usize,
+}
+
+fn normalize_legacy_client_startup_end_marker(block_text: &str, client_key: &str) -> String {
+    block_text.replace(
+        CLIENT_STARTUP_END_MARKER,
+        &format!("{CLIENT_STARTUP_END_MARKER_PREFIX}{client_key} -->"),
+    )
+}
+
+fn client_managed_startup_block_matches(
+    existing_block: &str,
+    expected_block: &str,
+    client_key: &str,
+) -> bool {
+    let normalize_line_endings = |content: &str| content.replace("\r\n", "\n");
+    let existing_block = normalize_line_endings(existing_block);
+    let expected_block = normalize_line_endings(expected_block);
+    let existing_block = existing_block.trim();
+    existing_block == expected_block.trim()
+        || normalize_line_endings(&normalize_legacy_client_startup_end_marker(
+            existing_block,
+            client_key,
+        ))
+        .trim()
+            == expected_block.trim()
+}
+
+fn managed_startup_blocks(content: &str) -> Result<Vec<ClientManagedStartupBlock>> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(u8, Option<String>, usize)> = None;
+    let mut offset = 0usize;
+
+    for line in content.split_inclusive('\n') {
+        let without_lf = line.strip_suffix('\n').unwrap_or(line);
+        let marker_line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        let marker = marker_line.trim();
+
+        let start_marker = if marker == STARTUP_INSTRUCTIONS_MARKER {
+            Some((2u8, None))
+        } else if marker == LEGACY_STARTUP_INSTRUCTIONS_MARKER {
+            Some((1u8, None))
+        } else if let Some(rest) = marker.strip_prefix(CLIENT_STARTUP_MARKER_PREFIX) {
+            let Some(client_key) = rest.strip_suffix(" -->") else {
+                bail!("malformed client-keyed startup marker; preserve file and reconcile manually");
+            };
+            if client_key.is_empty()
+                || !client_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                bail!("invalid client key in startup marker; preserve file and reconcile manually");
+            }
+            Some((3u8, Some(client_key.to_string())))
+        } else {
+            None
+        };
+
+        let end_marker = if marker == STARTUP_INSTRUCTIONS_END_MARKER {
+            Some((2u8, None))
+        } else if marker == LEGACY_STARTUP_INSTRUCTIONS_END_MARKER {
+            Some((1u8, None))
+        } else if marker == CLIENT_STARTUP_END_MARKER {
+            Some((3u8, None))
+        } else if let Some(rest) = marker.strip_prefix(CLIENT_STARTUP_END_MARKER_PREFIX) {
+            let Some(client_key) = rest.strip_suffix(" -->") else {
+                bail!("malformed client-keyed startup end marker; preserve file and reconcile manually");
+            };
+            if client_key.is_empty()
+                || !client_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                bail!("invalid client key in startup end marker; preserve file and reconcile manually");
+            }
+            Some((3u8, Some(client_key.to_string())))
+        } else {
+            None
+        };
+
+        if start_marker.is_none()
+            && end_marker.is_none()
+            && (marker.contains("AMAI MANAGED STARTUP INSTRUCTIONS v1")
+                || marker.contains("AMAI MANAGED STARTUP INSTRUCTIONS v2")
+                || marker.contains("AMAI MANAGED STARTUP INSTRUCTIONS v3"))
+        {
+            bail!("malformed startup ownership marker; preserve file and reconcile manually");
+        }
+
+        if let Some((generation, client_key)) = start_marker {
+            if open.is_some() {
+                bail!("nested or overlapping startup blocks; preserve file and reconcile manually");
+            }
+            open = Some((generation, client_key, offset));
+        } else if let Some((generation, end_client_key)) = end_marker {
+            let Some((open_generation, client_key, start)) = open.take() else {
+                bail!("startup end marker has no matching start marker; preserve file and reconcile manually");
+            };
+            if open_generation != generation
+                || end_client_key
+                    .as_deref()
+                    .is_some_and(|end_key| Some(end_key) != client_key.as_deref())
+            {
+                bail!("startup marker generations do not match; preserve file and reconcile manually");
+            }
+            blocks.push(ClientManagedStartupBlock {
+                client_key,
+                generation,
+                start,
+                // Exclude both bytes of CRLF (or the LF byte) from the managed span.
+                // The line ending belongs to the surrounding document so a splice can
+                // preserve CRLF exactly and still preserve no-final-newline files.
+                end: offset + marker_line.len(),
+            });
+        }
+
+        offset += line.len();
+    }
+
+    if open.is_some() {
+        bail!("managed startup block is malformed: expected both start and end markers");
+    }
+
+    let legacy_count = blocks.iter().filter(|block| block.generation < 3).count();
+    if legacy_count > 1 {
+        bail!("multiple legacy startup blocks are ambiguous; preserve file and reconcile manually");
+    }
+    let mut seen_clients = std::collections::HashSet::new();
+    for block in blocks.iter().filter(|block| block.generation == 3) {
+        let client_key = block.client_key.as_deref().unwrap_or_default();
+        if !seen_clients.insert(client_key) {
+            bail!("duplicate client-keyed startup block for {client_key}; preserve file and reconcile manually");
+        }
+    }
+    Ok(blocks)
+}
+
+fn normalize_legacy_startup_markers(block: &str) -> String {
+    block
+        .replace(LEGACY_STARTUP_INSTRUCTIONS_MARKER, STARTUP_INSTRUCTIONS_MARKER)
+        .replace(
+            LEGACY_STARTUP_INSTRUCTIONS_END_MARKER,
+            STARTUP_INSTRUCTIONS_END_MARKER,
+        )
+}
+
+const STARTUP_CONTRACT_SHA_PIN_PREFIX: &str = "startup_contract_sha256 = \"";
+// Exact tail retained in the previously materialized Codex block but removed from
+// the canonical startup renderer. This is a narrowly versioned legacy difference,
+// not a general allowance for edited instructions.
+const LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL: &str =
+    " Huge-chat rebase via removed `компакт_чат` command is no longer supported; follow `startup_next_action` from the current continuity runtime state for rotate/restore guidance and materialize a proper `continuity_handoff` when switching worklines.";
+const LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_ANCHOR: &str =
+    "Пример exact chat-команды: `экономия_50%`.";
+
+fn normalize_known_legacy_startup_body_drift(block: &str, client_key: &str) -> String {
+    if client_key != "codex" {
+        return block.to_string();
+    }
+    let legacy_sequence = format!(
+        "{LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_ANCHOR}{LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL}"
+    );
+    if block.matches(&legacy_sequence).count() != 1
+        || block
+            .matches(LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL)
+            .count()
+            != 1
+    {
+        return block.to_string();
+    }
+    block.replacen(
+        &legacy_sequence,
+        LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_ANCHOR,
+        1,
+    )
+}
+
+fn startup_contract_sha_pin(block: &str) -> Option<&str> {
+    if block.matches(STARTUP_CONTRACT_SHA_PIN_PREFIX).count() != 1 {
+        return None;
+    }
+    let value = block.split_once(STARTUP_CONTRACT_SHA_PIN_PREFIX)?.1;
+    let hash = value.split_once('\"')?.0;
+    (hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(hash)
+}
+
+fn normalize_startup_contract_sha_pin(block: &str) -> Option<String> {
+    let hash = startup_contract_sha_pin(block)?;
+    let needle = format!("{STARTUP_CONTRACT_SHA_PIN_PREFIX}{hash}\"");
+    (block.matches(&needle).count() == 1).then(|| {
+        block.replacen(
+            &needle,
+            &format!("{STARTUP_CONTRACT_SHA_PIN_PREFIX}<verified-contract-sha>\""),
+            1,
+        )
+    })
+}
+
+fn render_client_managed_append_block(
+    workspace_root: &Path,
+    helper_repo_root: &Path,
+    client_resolution: &ClientResolution,
+) -> Result<String> {
+    let startup = client_resolution.target.startup_instructions.as_ref()
+        .ok_or_else(|| anyhow!("client has no startup-instruction target"))?;
+    if startup.mode != "managed_append_block" {
+        bail!("client {} does not use managed_append_block", client_resolution.client_key);
+    }
+    let rendered = render_startup_instructions(
+        workspace_root,
+        helper_repo_root,
+        &client_resolution.target.display_name,
+        &client_resolution.client_key,
+        &startup.format,
+    )?;
+    if rendered.matches(STARTUP_INSTRUCTIONS_MARKER).count() != 1
+        || rendered.matches(STARTUP_INSTRUCTIONS_END_MARKER).count() != 1
+    {
+        bail!("startup renderer returned ambiguous legacy markers for {}", client_resolution.client_key);
+    }
+    Ok(rendered
+        .replacen(
+            STARTUP_INSTRUCTIONS_MARKER,
+            &format!("{CLIENT_STARTUP_MARKER_PREFIX}{} -->", client_resolution.client_key),
+            1,
+        )
+        .replacen(
+            STARTUP_INSTRUCTIONS_END_MARKER,
+            &format!("{CLIENT_STARTUP_END_MARKER_PREFIX}{} -->", client_resolution.client_key),
+            1,
+        ))
+}
+
+fn legacy_startup_block_owner(
+    block_text: &str,
+    workspace_root: &Path,
+    helper_repo_root: &Path,
+    output_path: &Path,
+) -> Result<String> {
+    let normalized = normalize_legacy_startup_markers(block_text).replace("\r\n", "\n");
+    let manifest = load_client_targets_manifest(helper_repo_root)?;
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
+    let mut matches = Vec::new();
+
+    for (client_key, target) in &manifest.clients {
+        let Some(startup) = target.startup_instructions.as_ref() else { continue };
+        if startup.mode != "managed_append_block" {
+            continue;
+        }
+        let candidate_path = expand_target_template(&startup.default_output, workspace_root, &home);
+        if candidate_path != output_path {
+            continue;
+        }
+        let candidate = render_startup_instructions(
+            workspace_root,
+            helper_repo_root,
+            &target.display_name,
+            client_key,
+            &startup.format,
+        )?;
+        let candidate = candidate.replace("\r\n", "\n");
+        let candidate_block = candidate.trim_end_matches(|character| {
+            character == '\r' || character == '\n'
+        });
+        if candidate_block == normalized {
+            matches.push(client_key.clone());
+            continue;
+        }
+
+        // A legacy block may differ from the current renderer only because its pinned
+        // contract hash was generated before a source-contract metadata change. Do not
+        // compare the old pin with the materialized workspace artifact here: onboarding
+        // refreshes that artifact before this function is called a second time. Instead,
+        // permit only the single SHA value to differ; all other bytes must match exactly.
+        // Only the SHA-drift fallback may normalize the one known legacy Codex tail.
+        // This guarantees an exact legacy tail is accepted only when the pin really is
+        // stale, not merely because the obsolete sentence happens to be present.
+        let normalized_for_candidate =
+            normalize_known_legacy_startup_body_drift(&normalized, client_key);
+        let Some(existing_pin) = startup_contract_sha_pin(&normalized_for_candidate) else {
+            continue;
+        };
+        let Some(candidate_pin) = startup_contract_sha_pin(candidate_block) else {
+            continue;
+        };
+        if existing_pin == candidate_pin
+            || normalize_startup_contract_sha_pin(&normalized_for_candidate)
+                != normalize_startup_contract_sha_pin(candidate_block)
+        {
+            continue;
+        }
+        matches.push(client_key.clone());
+    }
+
+    if matches.len() != 1 {
+        bail!(
+            "legacy startup block ownership is not uniquely provable in {}; preserve file and reconcile manually",
+            output_path.display()
+        );
+    }
+    Ok(matches.remove(0))
+}
+
+fn validate_client_managed_append_content(
+    content: &str,
+    workspace_root: &Path,
+    helper_repo_root: &Path,
+    output_path: &Path,
+) -> Result<Vec<ClientManagedStartupBlock>> {
+    let blocks = managed_startup_blocks(content)?;
+    let manifest = load_client_targets_manifest(helper_repo_root)?;
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
+
+    for block in &blocks {
+        let block_text = &content[block.start..block.end];
+        if block.generation < 3 {
+            let owner = legacy_startup_block_owner(
+                block_text,
+                workspace_root,
+                helper_repo_root,
+                output_path,
+            )?;
+            if owner.is_empty() {
+                bail!("legacy startup block has no client owner");
+            }
+            if blocks.iter().any(|candidate| {
+                candidate.generation == 3
+                    && candidate.client_key.as_deref() == Some(owner.as_str())
+            }) {
+                bail!(
+                    "ambiguous startup rules: client {owner} has both a legacy and client-keyed Amai block; preserve file and reconcile manually"
+                );
+            }
+            continue;
+        }
+
+        let owner_key = block.client_key.as_deref().unwrap_or_default();
+        let owner = manifest.clients.get(owner_key).ok_or_else(|| {
+            anyhow!("startup block references unknown client {owner_key}; preserve file and reconcile manually")
+        })?;
+        let Some(startup) = owner.startup_instructions.as_ref() else {
+            bail!("startup block owner {owner_key} has no startup-instruction target");
+        };
+        if startup.mode != "managed_append_block"
+            || expand_target_template(&startup.default_output, workspace_root, &home) != output_path
+        {
+            bail!("startup block for {owner_key} is bound to a different target path; preserve file and reconcile manually");
+        }
+        let expected = render_startup_instructions(
+            workspace_root,
+            helper_repo_root,
+            &owner.display_name,
+            owner_key,
+            &startup.format,
+        )?;
+        let expected = expected
+            .replacen(
+                STARTUP_INSTRUCTIONS_MARKER,
+                &format!("{CLIENT_STARTUP_MARKER_PREFIX}{owner_key} -->"),
+                1,
+            )
+            .replacen(
+                STARTUP_INSTRUCTIONS_END_MARKER,
+                &format!("{CLIENT_STARTUP_END_MARKER_PREFIX}{owner_key} -->"),
+                1,
+            );
+        if !client_managed_startup_block_matches(block_text, &expected, owner_key) {
+            bail!("managed startup block for {owner_key} was edited after installation; preserve file and reconcile manually");
+        }
+    }
+    Ok(blocks)
+}
+
+fn preflight_startup_instructions(
+    workspace_root: &Path,
+    helper_repo_root: &Path,
+    client_resolution: &ClientResolution,
+) -> Result<()> {
+    let Some(startup) = client_resolution.target.startup_instructions.as_ref() else {
+        return Ok(());
+    };
+    if startup.mode != "managed_append_block" {
+        return Ok(());
+    }
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
+    let output_path = expand_target_template(&startup.default_output, workspace_root, &home);
+    if output_path.is_symlink() {
+        bail!("refusing symlink startup rules file {}; preserve it and reconcile manually", output_path.display());
+    }
+    let existing = if output_path.is_file() {
+        fs::read_to_string(&output_path)
+            .with_context(|| format!("failed to read {}", output_path.display()))?
+    } else {
+        String::new()
+    };
+    validate_client_managed_append_content(&existing, workspace_root, helper_repo_root, &output_path)?;
+    Ok(())
+}
+
+fn splice_managed_startup_block(
+    content: &str,
+    start: usize,
+    end: usize,
+    replacement: Option<&str>,
+) -> String {
+    let mut result = String::with_capacity(content.len() + replacement.map_or(0, str::len));
+    result.push_str(&content[..start]);
+    if let Some(replacement) = replacement {
+        result.push_str(replacement.trim_end_matches(|character| {
+            character == '\r' || character == '\n'
+        }));
+    }
+    result.push_str(&content[end..]);
+    result
+}
+
+fn append_managed_startup_block(content: &str, block: &str) -> String {
+    if content.is_empty() {
+        return format!("{}\n", block.trim_end_matches('\n'));
+    }
+    let mut result = content.to_string();
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    if !result.ends_with("\n\n") {
+        result.push('\n');
+    }
+    result.push_str(block.trim_end_matches('\n'));
+    result.push('\n');
+    result
 }
 
 fn install_startup_instructions(
@@ -2911,39 +4805,68 @@ fn install_startup_instructions(
 
     match startup.mode.as_str() {
         "managed_workspace_file" => {
-            if let Some(parent) = output_path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            if output_path.is_symlink() {
+                bail!(
+                    "refusing symlink managed startup file {}; preserve it and reconcile manually",
+                    output_path.display()
+                );
             }
             if output_path.is_file() {
                 let existing = fs::read_to_string(&output_path)
                     .with_context(|| format!("failed to read {}", output_path.display()))?;
-                if !contains_managed_startup_marker(&existing)? && existing.trim() != content.trim()
-                {
-                    let fallback = workspace_root.join("tmp/onboarding").join(format!(
-                        "{}-amai-startup-manual.md",
-                        client_resolution.client_key
-                    ));
-                    if let Some(parent) = fallback.parent() {
-                        fs::create_dir_all(parent)
-                            .with_context(|| format!("failed to create {}", parent.display()))?;
+                if existing.trim() != content.trim() {
+                    if contains_managed_startup_marker(&existing)? {
+                        let (start, end) =
+                            managed_startup_block_bounds(&existing)?.ok_or_else(|| {
+                                anyhow!(
+                                    "managed startup marker disappeared in {}",
+                                    output_path.display()
+                                )
+                            })?;
+                        if !existing[..start].trim().is_empty()
+                            || !existing[end..].trim().is_empty()
+                        {
+                            bail!(
+                                "managed workspace file {} contains user content outside the managed block; preserve it and reconcile manually",
+                                output_path.display()
+                            );
+                        }
+                        if !existing.contains(LEGACY_STARTUP_INSTRUCTIONS_MARKER) {
+                            bail!(
+                                "managed workspace file {} was edited after installation; preserve it and reconcile manually",
+                                output_path.display()
+                            );
+                        }
+                    } else {
+                        let fallback = workspace_root.join("tmp/onboarding").join(format!(
+                            "{}-amai-startup-manual.md",
+                            client_resolution.client_key
+                        ));
+                        atomic_replace_file_scoped(
+                            &fallback,
+                            content.as_bytes(),
+                            0o644,
+                            Some(workspace_root),
+                        )?;
+                        return Ok(Some(StartupInstructionsInstallSummary {
+                            status: "managed_target_conflict_manual_snippet_generated".to_string(),
+                            output_path: fallback,
+                            install_scope: "manual_generated".to_string(),
+                            auto_start_ready: false,
+                            reason: format!(
+                                "existing unmanaged startup instruction file left in place: {}",
+                                output_path.display()
+                            ),
+                        }));
                     }
-                    fs::write(&fallback, content.as_bytes())
-                        .with_context(|| format!("failed to write {}", fallback.display()))?;
-                    return Ok(Some(StartupInstructionsInstallSummary {
-                        status: "managed_target_conflict_manual_snippet_generated".to_string(),
-                        output_path: fallback,
-                        install_scope: "manual_generated".to_string(),
-                        auto_start_ready: false,
-                        reason: format!(
-                            "existing unmanaged startup instruction file left in place: {}",
-                            output_path.display()
-                        ),
-                    }));
                 }
             }
-            fs::write(&output_path, content.as_bytes())
-                .with_context(|| format!("failed to write {}", output_path.display()))?;
+            atomic_replace_file_scoped(
+                &output_path,
+                content.as_bytes(),
+                0o644,
+                Some(workspace_root),
+            )?;
             Ok(Some(StartupInstructionsInstallSummary {
                 status: "managed_workspace_instruction_installed".to_string(),
                 output_path,
@@ -2954,9 +4877,11 @@ fn install_startup_instructions(
             }))
         }
         "managed_append_block" => {
-            if let Some(parent) = output_path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            if output_path.is_symlink() {
+                bail!(
+                    "refusing symlink startup rules file {}; preserve it and reconcile manually",
+                    output_path.display()
+                );
             }
             let existing = if output_path.is_file() {
                 fs::read_to_string(&output_path)
@@ -2964,25 +4889,126 @@ fn install_startup_instructions(
             } else {
                 String::new()
             };
-            let merged = merge_managed_startup_block(&existing, &content)?;
-            fs::write(&output_path, merged.as_bytes())
-                .with_context(|| format!("failed to write {}", output_path.display()))?;
+            let blocks = validate_client_managed_append_content(
+                &existing,
+                workspace_root,
+                helper_repo_root,
+                &output_path,
+            )?;
+            let client_block = render_client_managed_append_block(
+                workspace_root,
+                helper_repo_root,
+                client_resolution,
+            )?;
+
+            // Migrate a single provably-owned legacy block before installing/updating the
+            // requested client. This refreshes every old contract-SHA pin in the shared
+            // AGENTS.md before the workspace contract artifact is regenerated later in
+            // the connect transaction. Offsets are from `existing`, so replacements run
+            // in reverse order (the parser currently rejects multiple legacy blocks).
+            let mut merged = existing.clone();
+            for block in blocks.iter().filter(|block| block.generation < 3).rev() {
+                let owner = legacy_startup_block_owner(
+                    &existing[block.start..block.end],
+                    workspace_root,
+                    helper_repo_root,
+                    &output_path,
+                )?;
+                let owner_resolution = resolve_client_target_with_roots(
+                    helper_repo_root,
+                    workspace_root,
+                    &owner,
+                    false,
+                )?;
+                let owner_block = render_client_managed_append_block(
+                    workspace_root,
+                    helper_repo_root,
+                    &owner_resolution,
+                )?;
+                merged = splice_managed_startup_block(
+                    &merged,
+                    block.start,
+                    block.end,
+                    Some(&owner_block),
+                );
+            }
+
+            let migrated_blocks = validate_client_managed_append_content(
+                &merged,
+                workspace_root,
+                helper_repo_root,
+                &output_path,
+            )?;
+            merged = if let Some(block) = migrated_blocks.iter().find(|block| {
+                block.generation == 3
+                    && block.client_key.as_deref() == Some(client_resolution.client_key.as_str())
+            }) {
+                let current = merged[block.start..block.end].trim();
+                if current != client_block.trim() {
+                    if client_managed_startup_block_matches(
+                        current,
+                        &client_block,
+                        &client_resolution.client_key,
+                    ) {
+                        splice_managed_startup_block(
+                            &merged,
+                            block.start,
+                            block.end,
+                            Some(&client_block),
+                        )
+                    } else {
+                        bail!(
+                            "managed startup block for {} was edited after installation; preserve file and reconcile manually",
+                            client_resolution.client_key
+                        );
+                    }
+                } else {
+                    merged.clone()
+                }
+            } else {
+                append_managed_startup_block(&merged, &client_block)
+            };
+
+            if merged != existing {
+                atomic_replace_file_scoped(
+                    &output_path,
+                    merged.as_bytes(),
+                    0o644,
+                    Some(workspace_root),
+                )?;
+            }
             Ok(Some(StartupInstructionsInstallSummary {
                 status: "managed_append_instruction_installed".to_string(),
                 output_path,
                 install_scope: startup.install_scope.clone(),
                 auto_start_ready: true,
-                reason: "client-native startup block is now embedded in the project rule file"
+                reason: "client-keyed startup block is installed without replacing other client or user rules"
                     .to_string(),
             }))
         }
         "manual_snippet_only" => {
-            if let Some(parent) = output_path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            if output_path.is_symlink() {
+                bail!(
+                    "refusing symlink manual startup snippet {}; preserve it and reconcile manually",
+                    output_path.display()
+                );
             }
-            fs::write(&output_path, content.as_bytes())
-                .with_context(|| format!("failed to write {}", output_path.display()))?;
+            if output_path.is_file() {
+                let existing = fs::read_to_string(&output_path)
+                    .with_context(|| format!("failed to read {}", output_path.display()))?;
+                if existing.trim() != content.trim() {
+                    bail!(
+                        "manual startup snippet {} already exists with different content; preserve it and reconcile manually",
+                        output_path.display()
+                    );
+                }
+            }
+            atomic_replace_file_scoped(
+                &output_path,
+                content.as_bytes(),
+                0o644,
+                Some(workspace_root),
+            )?;
             Ok(Some(StartupInstructionsInstallSummary {
                 status: "manual_startup_snippet_generated".to_string(),
                 output_path,
@@ -3000,25 +5026,38 @@ fn install_startup_instructions(
 }
 
 fn install_client_runtime_artifacts(
-    repo_root: &Path,
+    workspace_root: &Path,
+    helper_repo_root: &Path,
     client_config_path: &Path,
     client_resolution: &ClientResolution,
     startup_summary: Option<&mut StartupInstructionsInstallSummary>,
 ) -> Result<Option<ClientRuntimeInstallSummary>> {
     if client_resolution.client_key == "opencode" {
-        let workspace_root = client_config_path
-            .parent()
-            .ok_or_else(|| anyhow!("OpenCode config path has no parent workspace directory"))?;
         let plugin_path = workspace_root.join(".opencode/plugins/amai-continuity.js");
-        if let Some(parent) = plugin_path.parent() {
+        let rendered = render_opencode_continuity_plugin(workspace_root, helper_repo_root);
+        if plugin_path.is_symlink() {
+            bail!(
+                "refusing symlink OpenCode plugin {}; preserve it and reconcile manually",
+                plugin_path.display()
+            );
+        }
+        if plugin_path.exists() {
+            let existing = fs::read_to_string(&plugin_path)
+                .with_context(|| format!("failed to read {}", plugin_path.display()))?;
+            validate_opencode_managed_plugin(&existing, &rendered)?.ok_or_else(|| anyhow!(
+                "refusing to overwrite unowned OpenCode plugin {}; move it aside or reconcile it manually",
+                plugin_path.display()
+            ))?;
+        } else if let Some(parent) = plugin_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        fs::write(
+        atomic_replace_file_scoped(
             &plugin_path,
-            render_opencode_continuity_plugin(workspace_root, repo_root).as_bytes(),
-        )
-        .with_context(|| format!("failed to write {}", plugin_path.display()))?;
+            rendered.as_bytes(),
+            0o644,
+            Some(workspace_root),
+        )?;
         if let Some(startup_summary) = startup_summary {
             startup_summary.status = "managed_opencode_session_hook_installed".to_string();
             startup_summary.auto_start_ready = true;
@@ -3032,26 +5071,6 @@ fn install_client_runtime_artifacts(
         }));
     }
 
-    if client_resolution.client_key == "kimi-code" {
-        let workspace_root = client_config_path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| anyhow!("Kimi Code config path has no parent workspace directory"))?;
-        let script_path = write_kimi_code_session_hook_script(workspace_root, repo_root)?;
-        let config_path = ensure_kimi_code_session_hook(repo_root, &script_path)?;
-        if let Some(startup_summary) = startup_summary {
-            startup_summary.status = "managed_kimi_code_session_hook_installed".to_string();
-            startup_summary.auto_start_ready = true;
-            startup_summary.reason = "Kimi Code SessionStart hook in ~/.kimi-code/config.toml runs canonical Amai startup with the exact Kimi session ID whenever a session starts in this workspace".to_string();
-        }
-        return Ok(Some(ClientRuntimeInstallSummary {
-            status: "managed_kimi_code_session_hook_installed".to_string(),
-            output_path: config_path,
-            install_scope: "user_global".to_string(),
-            reason: "Kimi Code SessionStart hook binds each new session to continuity_startup.sh before the first model turn".to_string(),
-        }));
-    }
-
     if client_resolution.client_key == "hermes" {
         let Some(startup_summary) = startup_summary else {
             return Ok(None);
@@ -3060,7 +5079,7 @@ fn install_client_runtime_artifacts(
             return Ok(None);
         }
         let summary = ensure_hermes_project_profile(
-            repo_root,
+            helper_repo_root,
             client_config_path,
             &startup_summary.output_path,
         )?;
@@ -3080,7 +5099,7 @@ fn install_client_runtime_artifacts(
     }
 
     if client_resolution.client_key == "generic" {
-        let path = generic_system_prompt_path(repo_root);
+        let path = generic_system_prompt_path(workspace_root);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -3113,7 +5132,7 @@ fn install_client_runtime_artifacts(
             .to_string();
         return Ok(Some(ClientRuntimeInstallSummary {
             status: "managed_openclaw_agent_registration_skipped".to_string(),
-            output_path: repo_root.join(".openclaw"),
+            output_path: workspace_root.join(".openclaw"),
             install_scope: "workspace_local".to_string(),
             reason: "OpenClaw CLI missing from PATH and standard ~/.openclaw/tools install locations; skipped automatic agent registration".to_string(),
         }));
@@ -3125,7 +5144,7 @@ fn install_client_runtime_artifacts(
     let workspace_root = workspace_root.to_path_buf();
     fs::create_dir_all(&workspace_root)
         .with_context(|| format!("failed to create {}", workspace_root.display()))?;
-    let agent_id = openclaw_agent_id(repo_root);
+    let agent_id = openclaw_agent_id(helper_repo_root);
     let agent = ensure_openclaw_project_agent(client_config_path, &agent_id, &workspace_root)?;
     startup_summary.status = "managed_openclaw_agent_workspace_installed".to_string();
     startup_summary.auto_start_ready = true;
@@ -3142,21 +5161,40 @@ fn install_client_runtime_artifacts(
     }))
 }
 
+fn atomic_replace_file(path: &Path, bytes: &[u8], default_mode: u32) -> Result<()> {
+    atomic_replace_file_scoped(path, bytes, default_mode, None)
+}
+
+fn atomic_replace_file_scoped<B: AsRef<[u8]>>(
+    path: &Path,
+    bytes: B,
+    default_mode: u32,
+    allowed_root: Option<&Path>,
+) -> Result<()> {
+    crate::atomic_file::replace(path, bytes.as_ref(), default_mode, allowed_root)
+}
+
+const OPENCODE_PLUGIN_MARKER_PREFIX: &str = "// AMAI MANAGED OPENCODE CONTINUITY v1 sha256=";
+const OPENCODE_PLUGIN_END_MARKER: &str = "// /AMAI MANAGED OPENCODE CONTINUITY v1";
+
 fn render_opencode_continuity_plugin(workspace_root: &Path, amai_root: &Path) -> String {
     let workspace_root = serde_json::to_string(&workspace_root.display().to_string())
         .expect("workspace root JSON string must serialize");
     let amai_root = serde_json::to_string(&amai_root.display().to_string())
         .expect("Amai root JSON string must serialize");
-    format!(
+    let payload = format!(
         r#"import {{ spawn }} from "node:child_process";
+import {{ existsSync }} from "node:fs";
 
 const workspaceRoot = {workspace_root};
 const amaiRoot = {amai_root};
 const startup = `${{amaiRoot}}/scripts/continuity_startup.sh`;
+const disabledMarker = `${{workspaceRoot}}/.opencode/plugins/amai-continuity.disabled`;
+const inProgressMarker = `${{workspaceRoot}}/.opencode/plugins/amai-continuity.in-progress`;
 
 function runStartup(sessionID) {{
   return new Promise((resolve, reject) => {{
-    const child = spawn(startup, ["--repo-root", workspaceRoot, "--namespace", "continuity", "--json"], {{
+    const child = spawn(startup, ["--repo-root", workspaceRoot, "--namespace", "continuity", "--token-source-kind", "live_continuity_startup", "--json"], {{
       cwd: workspaceRoot,
       env: {{ ...process.env, AMAI_PLATFORM_THREAD_ID: sessionID }},
       stdio: ["ignore", "ignore", "pipe"],
@@ -3173,118 +5211,464 @@ function runStartup(sessionID) {{
 export const AmaiContinuity = async () => ({{
   event: async ({{ event }}) => {{
     if (event.type === "session.created") {{
-      await runStartup(event.properties.sessionID);
+      if (existsSync(disabledMarker) || existsSync(inProgressMarker)) return;
+      const sessionID = event.properties?.sessionID;
+      if (typeof sessionID !== "string" || !/^[A-Za-z0-9._:-]{{1,200}}$/.test(sessionID)) return;
+      await runStartup(sessionID);
     }}
   }},
 }});
 "#
-    )
+    );
+    let digest = hex_sha256(payload.as_bytes());
+    format!("{OPENCODE_PLUGIN_MARKER_PREFIX}{digest}\n{payload}{OPENCODE_PLUGIN_END_MARKER}\n")
 }
 
-fn write_kimi_code_session_hook_script(workspace_root: &Path, amai_root: &Path) -> Result<PathBuf> {
-    let script_dir = amai_root.join("scripts");
-    fs::create_dir_all(&script_dir)
-        .with_context(|| format!("failed to create {}", script_dir.display()))?;
-    let script_path = script_dir.join("kimi_code_session_start_hook.sh");
-    let workspace = workspace_root.display().to_string();
-    let startup = format!("{}/scripts/continuity_startup.sh", amai_root.display());
-    let content = format!(
-        r#"#!/usr/bin/env bash
-# Amai managed Kimi Code SessionStart hook.
-# Reads the Kimi Code hook event JSON from stdin and runs the canonical Amai
-# continuity startup bound to the exact Kimi session ID. Observation-only by
-# contract: this script always exits 0 so a broken startup can never block the
-# user's session (Kimi Code hooks are fail-open by design).
-set -u
+fn render_previous_opencode_plugin_without_live_source_kind(expected_rendering: &str) -> Option<String> {
+    let (_, rest) = expected_rendering.split_once('\n')?;
+    let (payload, trailing) = rest.split_once(OPENCODE_PLUGIN_END_MARKER)?;
+    const LIVE_SOURCE_KIND_ARGS: &str = ", \"--token-source-kind\", \"live_continuity_startup\"";
+    if payload.matches(LIVE_SOURCE_KIND_ARGS).count() != 1 {
+        return None;
+    }
+    let legacy_payload = payload.replacen(LIVE_SOURCE_KIND_ARGS, "", 1);
+    let digest = hex_sha256(legacy_payload.as_bytes());
+    Some(format!(
+        "{OPENCODE_PLUGIN_MARKER_PREFIX}{digest}\n{legacy_payload}{OPENCODE_PLUGIN_END_MARKER}{trailing}"
+    ))
+}
 
-payload="$(cat)"
-session_id="$(printf '%s' "${{payload}}" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-if [ -z "${{session_id}}" ]; then
-  exit 0
-fi
-if [ -d "{workspace}" ]; then
-  AMAI_PLATFORM_THREAD_ID="${{session_id}}" "{startup}" \
-    --repo-root "{workspace}" \
-    --namespace continuity \
-    --json >/dev/null 2>&1 || true
-fi
-exit 0
-"#
-    );
-    fs::write(&script_path, content.as_bytes())
-        .with_context(|| format!("failed to write {}", script_path.display()))?;
-    #[cfg(unix)]
+fn validate_opencode_managed_plugin(
+    existing: &str,
+    expected_rendering: &str,
+) -> Result<Option<String>> {
+    let begin_count = existing.matches(OPENCODE_PLUGIN_MARKER_PREFIX).count();
+    let end_count = existing.matches(OPENCODE_PLUGIN_END_MARKER).count();
+    if begin_count == 0 && end_count == 0 {
+        return Ok(None);
+    }
+    if begin_count != 1 || end_count != 1 {
+        bail!(
+            "ambiguous Amai OpenCode plugin ownership markers; preserve file and reconcile manually"
+        );
+    }
+    let (header, rest) = existing.split_once('\n').ok_or_else(|| {
+        anyhow!("malformed Amai OpenCode plugin marker; preserve file and reconcile manually")
+    })?;
+    let expected = header
+        .strip_prefix(OPENCODE_PLUGIN_MARKER_PREFIX)
+        .ok_or_else(|| {
+            anyhow!("malformed Amai OpenCode plugin marker; preserve file and reconcile manually")
+        })?;
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("malformed Amai OpenCode plugin checksum; preserve file and reconcile manually");
+    }
+    let (payload, trailing) = rest.split_once(OPENCODE_PLUGIN_END_MARKER).ok_or_else(|| {
+        anyhow!("missing Amai OpenCode plugin end marker; preserve file and reconcile manually")
+    })?;
+    if !trailing.trim().is_empty() {
+        bail!(
+            "unexpected bytes after Amai OpenCode plugin block; preserve file and reconcile manually"
+        );
+    }
+    if hex_sha256(payload.as_bytes()) != expected {
+        bail!("Amai OpenCode plugin checksum mismatch; preserve file and reconcile manually");
+    }
+    if existing != expected_rendering
+        && render_previous_opencode_plugin_without_live_source_kind(expected_rendering)
+            .as_deref()
+            != Some(existing)
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script_path)
-            .with_context(|| format!("failed to stat {}", script_path.display()))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script_path, perms)
-            .with_context(|| format!("failed to chmod {}", script_path.display()))?;
+        bail!(
+            "Amai OpenCode plugin does not match the expected renderer for this workspace; preserve file and reconcile manually"
+        );
+    }
+    Ok(Some(existing.to_string()))
+}
+
+fn resolve_kimi_code_session_hook_script(amai_root: &Path) -> Result<PathBuf> {
+    let script_path = amai_root.join("scripts/kimi_code_session_start_hook.sh");
+    if !script_path.is_file() || !is_executable_file(&script_path) {
+        bail!(
+            "tracked Kimi Code SessionStart dispatcher is missing or not executable: {}",
+            script_path.display()
+        );
+    }
+    let content = fs::read_to_string(&script_path)
+        .with_context(|| format!("failed to read {}", script_path.display()))?;
+    if content != include_str!("../scripts/kimi_code_session_start_hook.sh") {
+        bail!(
+            "tracked Kimi Code dispatcher {} differs from the source used to build this binary; preserve it and rebuild/reconcile manually",
+            script_path.display()
+        );
+    }
+    for required in [
+        "KIMI_CODE_HOME",
+        "amai-workspaces.json",
+        "amai-continuity.disabled",
+        "amai-continuity.in-progress",
+        "AMAI_PLATFORM_THREAD_ID",
+        "continuity_startup.sh",
+    ] {
+        if !content.contains(required) {
+            bail!(
+                "tracked Kimi Code dispatcher {} is missing required contract marker {required}",
+                script_path.display()
+            );
+        }
     }
     Ok(script_path)
 }
 
-fn ensure_kimi_code_session_hook(amai_root: &Path, script_path: &Path) -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
-    let kimi_home = std::env::var_os("KIMI_CODE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".kimi-code"));
-    ensure_kimi_code_session_hook_in(amai_root, script_path, &kimi_home)
+fn render_kimi_session_hook_block(script_path: &Path) -> String {
+    let script_value = toml::Value::String(script_path.display().to_string()).to_string();
+    let marker_begin = "# AMAI MANAGED KIMI SESSION HOOK v1";
+    let marker_end = "# /AMAI MANAGED KIMI SESSION HOOK v1";
+    [
+        marker_begin.to_string(),
+        "# Project-neutral Amai continuity dispatcher.".to_string(),
+        "[[hooks]]".to_string(),
+        format!(
+            "event = {}",
+            toml::Value::String("SessionStart".to_string())
+        ),
+        format!("command = {script_value}"),
+        "timeout = 30".to_string(),
+        marker_end.to_string(),
+    ]
+    .join("\n")
 }
 
-fn ensure_kimi_code_session_hook_in(
-    amai_root: &Path,
-    script_path: &Path,
-    kimi_home: &Path,
-) -> Result<PathBuf> {
-    fs::create_dir_all(kimi_home)
-        .with_context(|| format!("failed to create {}", kimi_home.display()))?;
+fn preflight_kimi_session_hook(script_path: &Path, kimi_home: &Path) -> Result<()> {
+    if kimi_home.exists() && kimi_home.is_symlink() {
+        bail!(
+            "refusing symlink Kimi home {}; preserve it and reconcile manually",
+            kimi_home.display()
+        );
+    }
+    let _lock = crate::atomic_file::lock_nonblocking(&kimi_global_lock_path(kimi_home))?;
     let config_path = kimi_home.join("config.toml");
+    if config_path.is_symlink() {
+        bail!(
+            "refusing symlink Kimi config {}; preserve it and reconcile manually",
+            config_path.display()
+        );
+    }
     let existing = if config_path.is_file() {
         fs::read_to_string(&config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?
     } else {
         String::new()
     };
-    let repo_root = amai_root.display().to_string();
-    let script_display = script_path.display().to_string();
+    if !existing.trim().is_empty() {
+        toml::from_str::<toml::Value>(&existing).with_context(|| {
+            format!(
+                "refusing malformed Kimi TOML {}; file preserved",
+                config_path.display()
+            )
+        })?;
+    }
+    let begin = "# AMAI MANAGED KIMI SESSION HOOK v1";
+    let end = "# /AMAI MANAGED KIMI SESSION HOOK v1";
+    let begin_count = existing.matches(begin).count();
+    let end_count = existing.matches(end).count();
+    if begin_count != end_count || begin_count > 1 {
+        bail!(
+            "ambiguous Amai Kimi hook markers in {}; file preserved for manual reconciliation",
+            config_path.display()
+        );
+    }
+    if begin_count == 1 {
+        let start = existing.find(begin).expect("count checked");
+        let end_start = existing.find(end).expect("count checked");
+        if end_start < start {
+            bail!(
+                "reversed Amai Kimi hook markers in {}; file preserved for manual reconciliation",
+                config_path.display()
+            );
+        }
+        let block = existing[start..end_start + end.len()].trim();
+        if block != render_kimi_session_hook_block(script_path).trim() {
+            bail!(
+                "managed Kimi hook block in {} differs from the expected Amai block; preserve it and reconcile manually",
+                config_path.display()
+            );
+        }
+    }
+    let registry_path = kimi_home.join("amai-workspaces.json");
+    if registry_path.is_symlink() {
+        bail!(
+            "refusing symlink Kimi workspace registry {}; preserve it for manual reconciliation",
+            registry_path.display()
+        );
+    }
+    if registry_path.is_file() {
+        let bytes = fs::read(&registry_path)
+            .with_context(|| format!("failed to read {}", registry_path.display()))?;
+        let registry: KimiWorkspaceRegistry =
+            serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "malformed Kimi workspace registry {}; preserve it for manual reconciliation",
+                    registry_path.display()
+                )
+            })?;
+        if registry.schema_version != 1 {
+            bail!(
+                "unsupported Kimi workspace registry version in {}",
+                registry_path.display()
+            );
+        }
+        let mut seen = BTreeSet::new();
+        for entry in registry.workspaces {
+            if !seen.insert(entry.workspace_root) {
+                bail!(
+                    "duplicate workspace in Kimi registry {}; preserve it for manual reconciliation",
+                    registry_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_workspace_managed_paths(workspace_root: &Path, client_key: &str) -> Result<()> {
+    for relative in [".amai", ".amai/onboarding", ".amai/continuity"] {
+        let path = workspace_root.join(relative);
+        if path.is_symlink() {
+            bail!(
+                "refusing symlink managed workspace directory {}; preserve it and reconcile manually",
+                path.display()
+            );
+        }
+        if path.exists() && !path.is_dir() {
+            bail!(
+                "managed workspace directory path is not a directory: {}",
+                path.display()
+            );
+        }
+    }
+    for relative in [
+        ".amai/onboarding/project-chat-startup-contract.json",
+        ".amai/onboarding/project-chat-startup-state.json",
+        ".amai/onboarding/project-agent-preflight-contract.json",
+        ".amai/onboarding/project-agent-preflight-state.json",
+    ] {
+        let path = workspace_root.join(relative);
+        if path.is_symlink() {
+            bail!(
+                "refusing symlink managed workspace artifact {}; preserve it and reconcile manually",
+                path.display()
+            );
+        }
+        if path.exists() && !path.is_file() {
+            bail!(
+                "managed workspace artifact path is not a file: {}",
+                path.display()
+            );
+        }
+    }
+    match client_key {
+        "opencode" => {
+            for relative in [".opencode", ".opencode/plugins"] {
+                let path = workspace_root.join(relative);
+                if path.is_symlink() {
+                    bail!(
+                        "refusing symlink OpenCode directory {}; preserve it and reconcile manually",
+                        path.display()
+                    );
+                }
+                if path.exists() && !path.is_dir() {
+                    bail!(
+                        "OpenCode directory path is not a directory: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        "kimi-code" => {
+            let path = workspace_root.join(".kimi-code");
+            if path.is_symlink() {
+                bail!(
+                    "refusing symlink Kimi workspace directory {}; preserve it and reconcile manually",
+                    path.display()
+                );
+            }
+            if path.exists() && !path.is_dir() {
+                bail!(
+                    "Kimi workspace config path is not a directory: {}",
+                    path.display()
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn preflight_workspace_config_symlink(
+    output: &Path,
+    workspace_root: &Path,
+    install_scope: &str,
+) -> Result<()> {
+    if install_scope == "workspace_local" && output.is_symlink() {
+        let target = fs::canonicalize(output).with_context(|| {
+            format!(
+                "refusing dangling workspace config symlink {}; file preserved",
+                output.display()
+            )
+        })?;
+        if !target.starts_with(workspace_root) {
+            bail!(
+                "workspace config symlink {} resolves outside workspace {}; file preserved",
+                output.display(),
+                workspace_root.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn preflight_client_runtime_artifacts(
+    workspace_root: &Path,
+    helper_repo_root: &Path,
+    client_key: &str,
+) -> Result<()> {
+    match client_key {
+        "opencode" => {
+            let plugin = workspace_root.join(".opencode/plugins/amai-continuity.js");
+            if plugin.is_symlink() {
+                bail!(
+                    "refusing symlink OpenCode plugin {}; preserve it and reconcile manually",
+                    plugin.display()
+                );
+            }
+            if plugin.is_file() {
+                let existing = fs::read_to_string(&plugin)
+                    .with_context(|| format!("failed to read {}", plugin.display()))?;
+                let expected = render_opencode_continuity_plugin(workspace_root, helper_repo_root);
+                validate_opencode_managed_plugin(&existing, &expected)?.ok_or_else(|| anyhow!(
+                    "refusing to overwrite unowned OpenCode plugin {}; move it aside or reconcile it manually",
+                    plugin.display()
+                ))?;
+            }
+            validate_workspace_marker(
+                workspace_root,
+                ".opencode/plugins/amai-continuity.disabled",
+                "disabled",
+            )?;
+            validate_workspace_marker(
+                workspace_root,
+                ".opencode/plugins/amai-continuity.in-progress",
+                "in-progress",
+            )?;
+        }
+        "kimi-code" => {
+            let script = resolve_kimi_code_session_hook_script(helper_repo_root)?;
+            let kimi_home = kimi_home_dir()?;
+            preflight_kimi_session_hook(&script, &kimi_home)?;
+            validate_workspace_marker(
+                workspace_root,
+                ".kimi-code/amai-continuity.disabled",
+                "disabled",
+            )?;
+            validate_workspace_marker(
+                workspace_root,
+                ".kimi-code/amai-continuity.in-progress",
+                "in-progress",
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn ensure_kimi_code_session_hook(script_path: &Path) -> Result<PathBuf> {
+    let kimi_home = kimi_home_dir()?;
+    ensure_kimi_code_session_hook_in(script_path, &kimi_home)
+}
+
+fn ensure_kimi_code_session_hook_in(script_path: &Path, kimi_home: &Path) -> Result<PathBuf> {
+    if kimi_home.is_symlink() {
+        bail!(
+            "refusing symlink Kimi home {}; preserve it and reconcile manually",
+            kimi_home.display()
+        );
+    }
+    fs::create_dir_all(kimi_home)
+        .with_context(|| format!("failed to create {}", kimi_home.display()))?;
+    ensure_private_state_dir(&kimi_home.join(".amai-locks"))?;
+    let _lock = crate::atomic_file::lock_nonblocking(&kimi_global_lock_path(kimi_home))?;
+    let config_path = kimi_home.join("config.toml");
+    if config_path.is_symlink() {
+        bail!(
+            "refusing symlink Kimi config {}; preserve it and reconcile manually",
+            config_path.display()
+        );
+    }
+    let existing = if config_path.is_file() {
+        fs::read_to_string(&config_path)
+            .with_context(|| format!("failed to read {}", config_path.display()))?
+    } else {
+        String::new()
+    };
+    if !existing.trim().is_empty() {
+        toml::from_str::<toml::Value>(&existing).with_context(|| {
+            format!(
+                "refusing malformed Kimi TOML {}; file preserved",
+                config_path.display()
+            )
+        })?;
+    }
     let marker_begin = "# AMAI MANAGED KIMI SESSION HOOK v1";
     let marker_end = "# /AMAI MANAGED KIMI SESSION HOOK v1";
-    let block = format!(
-        "{marker_begin}\n# Repo-bound Amai continuity startup for {repo_root}.\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"{script_display}\"\ntimeout = 30\n{marker_end}"
-    );
-    let merged = if existing.contains(marker_begin) && existing.contains(marker_end) {
-        let mut out = String::with_capacity(existing.len() + block.len());
-        let mut rest = existing.as_str();
-        loop {
-            let Some(begin) = rest.find(marker_begin) else {
-                out.push_str(rest);
-                break;
-            };
-            let Some(end_rel) = rest[begin..].find(marker_end) else {
-                out.push_str(rest);
-                break;
-            };
-            let end = begin + end_rel + marker_end.len();
-            out.push_str(&rest[..begin]);
-            out.push_str(&block);
-            rest = &rest[end..];
+    let block = render_kimi_session_hook_block(script_path);
+    let begin_count = existing.matches(marker_begin).count();
+    let end_count = existing.matches(marker_end).count();
+    let merged = if begin_count != end_count || begin_count > 1 {
+        bail!(
+            "ambiguous Amai Kimi hook markers in {}; file preserved for manual reconciliation",
+            config_path.display()
+        );
+    } else if begin_count == 1 {
+        let begin = existing.find(marker_begin).expect("count checked");
+        let end_start = existing.find(marker_end).expect("count checked");
+        if end_start < begin {
+            bail!(
+                "reversed Amai Kimi hook markers in {}; file preserved for manual reconciliation",
+                config_path.display()
+            );
         }
+        let end = end_start + marker_end.len();
+        if existing[begin..end].trim() != block.trim() {
+            bail!(
+                "managed Kimi hook block in {} was edited or points to a different dispatcher; preserve it and reconcile manually",
+                config_path.display()
+            );
+        }
+        let mut out = String::with_capacity(existing.len() + block.len());
+        out.push_str(&existing[..begin]);
+        out.push_str(&block);
+        out.push_str(&existing[end..]);
         out
     } else {
         let mut out = existing.clone();
-        if !out.ends_with('\n') && !out.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push('\n');
+        if !out.is_empty() {
+            out.push('\n');
+        }
         out.push_str(&block);
         out.push('\n');
         out
     };
-    fs::write(&config_path, merged.as_bytes())
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
+    toml::from_str::<toml::Value>(&merged).with_context(|| {
+        format!(
+            "refusing to write invalid merged Kimi TOML {}; file preserved",
+            config_path.display()
+        )
+    })?;
+    atomic_replace_file_scoped(&config_path, merged.as_bytes(), 0o600, Some(kimi_home))?;
     Ok(config_path)
 }
 
@@ -3300,10 +5684,20 @@ fn install_startup_contract_artifact(
     }
     let (content, sha256) = render_startup_contract_artifact(workspace_root, helper_repo_root)?;
     let agent_content = render_startup_agent_contract_artifact(workspace_root, helper_repo_root)?;
-    fs::write(&output_path, content.as_bytes())
-        .with_context(|| format!("failed to write {}", output_path.display()))?;
-    fs::write(&agent_output_path, agent_content.as_bytes())
-        .with_context(|| format!("failed to write {}", agent_output_path.display()))?;
+    atomic_replace_file_scoped(
+        &output_path,
+        content.as_bytes(),
+        0o600,
+        Some(workspace_root),
+    )
+    .with_context(|| format!("failed to write {}", output_path.display()))?;
+    atomic_replace_file_scoped(
+        &agent_output_path,
+        agent_content.as_bytes(),
+        0o600,
+        Some(workspace_root),
+    )
+    .with_context(|| format!("failed to write {}", agent_output_path.display()))?;
     Ok(Some(StartupContractInstallSummary {
         status: "workspace_startup_contract_materialized".to_string(),
         output_path,
@@ -3738,12 +6132,11 @@ fn render_agent_preflight_state_artifact(
             .and_then(|value| value["label"].as_str())
             .map(str::to_owned),
         declared_next_stage.clone(),
-    ) {
-        if expected != declared {
-            bail!(
-                "implementation status drift detected: first unchecked stage is `{expected}`, but declared next stage is `{declared}`"
-            );
-        }
+    ) && expected != declared
+    {
+        bail!(
+            "implementation status drift detected: first unchecked stage is `{expected}`, but declared next stage is `{declared}`"
+        );
     }
 
     let next_stage_ready_mechanisms = if let Some(stage) = &next_required_stage {
@@ -3811,12 +6204,27 @@ fn install_agent_preflight_artifacts(
     let agent_text =
         render_agent_preflight_agent_contract_artifact(workspace_root, helper_repo_root)?;
     let state_text = render_agent_preflight_state_artifact(workspace_root, helper_repo_root)?;
-    fs::write(&contract_output_path, contract_text.as_bytes())
-        .with_context(|| format!("failed to write {}", contract_output_path.display()))?;
-    fs::write(&agent_output_path, agent_text.as_bytes())
-        .with_context(|| format!("failed to write {}", agent_output_path.display()))?;
-    fs::write(&state_output_path, state_text.as_bytes())
-        .with_context(|| format!("failed to write {}", state_output_path.display()))?;
+    atomic_replace_file_scoped(
+        &contract_output_path,
+        contract_text.as_bytes(),
+        0o600,
+        Some(workspace_root),
+    )
+    .with_context(|| format!("failed to write {}", contract_output_path.display()))?;
+    atomic_replace_file_scoped(
+        &agent_output_path,
+        agent_text.as_bytes(),
+        0o600,
+        Some(workspace_root),
+    )
+    .with_context(|| format!("failed to write {}", agent_output_path.display()))?;
+    atomic_replace_file_scoped(
+        &state_output_path,
+        state_text.as_bytes(),
+        0o600,
+        Some(workspace_root),
+    )
+    .with_context(|| format!("failed to write {}", state_output_path.display()))?;
     Ok(Some(AgentPreflightInstallSummary {
         status: "workspace_agent_preflight_materialized".to_string(),
         contract_output_path,
@@ -3832,55 +6240,156 @@ fn install_agent_preflight_artifacts(
 }
 
 fn remove_startup_instructions(
-    repo_root: &Path,
+    workspace_root: &Path,
+    helper_repo_root: &Path,
+    client_key: &str,
     target: &ClientTarget,
 ) -> Result<Option<StartupInstructionsInstallSummary>> {
     let Some(startup) = &target.startup_instructions else {
         return Ok(None);
     };
     let home = dirs::home_dir().ok_or_else(|| anyhow!("failed to resolve user home directory"))?;
-    let output_path = expand_target_template(&startup.default_output, repo_root, &home);
-    if !output_path.is_file() {
+    let output_path = expand_target_template(&startup.default_output, workspace_root, &home);
+    if !output_path.exists() && !output_path.is_symlink() {
         return Ok(None);
     }
-
+    if output_path.is_symlink() {
+        bail!(
+            "refusing to remove symlink startup artifact {}; preserve it and reconcile manually",
+            output_path.display()
+        );
+    }
+    if !output_path.is_file() {
+        bail!(
+            "refusing to remove non-regular startup artifact {}",
+            output_path.display()
+        );
+    }
     let existing = fs::read_to_string(&output_path)
         .with_context(|| format!("failed to read {}", output_path.display()))?;
+    let expected = render_startup_instructions(
+        workspace_root,
+        helper_repo_root,
+        &target.display_name,
+        client_key,
+        &startup.format,
+    )?;
     match startup.mode.as_str() {
-        "managed_workspace_file" | "manual_snippet_only" => {
-            let removable = startup.mode == "manual_snippet_only"
-                || contains_managed_startup_marker(&existing)?;
-            if !removable {
+        "managed_workspace_file" => {
+            let Some((start, end)) = managed_startup_block_bounds(&existing)? else {
                 return Ok(None);
+            };
+            // Some native rule formats (notably Continue) place required frontmatter
+            // outside the managed comment block. Delete the dedicated file only when
+            // its complete contents match the exact expected renderer, or when it is
+            // a recognized legacy Amai-only file with no surrounding user content.
+            let exact_managed_file = existing.trim() == expected.trim();
+            let legacy_ama_only_file = existing.contains(LEGACY_STARTUP_INSTRUCTIONS_MARKER)
+                && existing[..start].trim().is_empty()
+                && existing[end..].trim().is_empty();
+            if !exact_managed_file && !legacy_ama_only_file {
+                bail!(
+                    "managed workspace file {} contains user edits or content outside the expected Amai file; preserve it and reconcile manually",
+                    output_path.display()
+                );
             }
-
-            fs::remove_file(&output_path)
-                .with_context(|| format!("failed to remove {}", output_path.display()))?;
+            crate::atomic_file::remove(&output_path, Some(workspace_root))?;
             Ok(Some(StartupInstructionsInstallSummary {
                 status: "startup_instructions_removed".to_string(),
                 output_path,
                 install_scope: startup.install_scope.clone(),
                 auto_start_ready: false,
-                reason: "Amai-managed startup instructions removed".to_string(),
+                reason: "verified Amai-managed startup instructions removed".to_string(),
+            }))
+        }
+        "manual_snippet_only" => {
+            if existing.trim() != expected.trim() {
+                if contains_managed_startup_marker(&existing)? {
+                    bail!(
+                        "manual startup snippet {} was edited after installation; preserve it and reconcile manually",
+                        output_path.display()
+                    );
+                }
+                return Ok(None);
+            }
+            crate::atomic_file::remove(&output_path, Some(workspace_root))?;
+            Ok(Some(StartupInstructionsInstallSummary {
+                status: "startup_instructions_removed".to_string(),
+                output_path,
+                install_scope: startup.install_scope.clone(),
+                auto_start_ready: false,
+                reason: "verified Amai-generated manual startup snippet removed".to_string(),
             }))
         }
         "managed_append_block" => {
-            let Some(stripped) = strip_managed_startup_block(&existing)? else {
+            let blocks = validate_client_managed_append_content(
+                &existing,
+                workspace_root,
+                helper_repo_root,
+                &output_path,
+            )?;
+            let target_block = if let Some(block) = blocks.iter().find(|block| {
+                block.generation == 3
+                    && block.client_key.as_deref() == Some(client_key)
+            }) {
+                let expected_client_block = render_client_managed_append_block(
+                    workspace_root,
+                    helper_repo_root,
+                    &ClientResolution {
+                        client_key: client_key.to_string(),
+                        target: target.clone(),
+                        auto_selected: false,
+                        reason: "explicit_client".to_string(),
+                        other_detected_clients: Vec::new(),
+                    },
+                )?;
+                if !client_managed_startup_block_matches(
+                    &existing[block.start..block.end],
+                    &expected_client_block,
+                    client_key,
+                ) {
+                    bail!(
+                        "managed startup block for {client_key} was edited after installation; preserve file and reconcile manually"
+                    );
+                }
+                Some(block)
+            } else if let Some(block) = blocks.iter().find(|block| block.generation < 3) {
+                let owner = legacy_startup_block_owner(
+                    &existing[block.start..block.end],
+                    workspace_root,
+                    helper_repo_root,
+                    &output_path,
+                )?;
+                (owner == client_key).then_some(block)
+            } else {
+                None
+            };
+
+            let Some(block) = target_block else {
                 return Ok(None);
             };
+            let stripped = splice_managed_startup_block(
+                &existing,
+                block.start,
+                block.end,
+                None,
+            );
             if stripped.trim().is_empty() {
-                fs::remove_file(&output_path)
-                    .with_context(|| format!("failed to remove {}", output_path.display()))?;
-            } else {
-                fs::write(&output_path, stripped.as_bytes())
-                    .with_context(|| format!("failed to write {}", output_path.display()))?;
+                crate::atomic_file::remove(&output_path, Some(workspace_root))?;
+            } else if stripped != existing {
+                atomic_replace_file_scoped(
+                    &output_path,
+                    stripped.as_bytes(),
+                    0o644,
+                    Some(workspace_root),
+                )?;
             }
             Ok(Some(StartupInstructionsInstallSummary {
                 status: "startup_instructions_removed".to_string(),
                 output_path,
                 install_scope: startup.install_scope.clone(),
                 auto_start_ready: false,
-                reason: "Amai-managed startup block removed".to_string(),
+                reason: "verified client-owned Amai startup block removed while preserving other clients and user rules".to_string(),
             }))
         }
         other => Err(anyhow!(
@@ -3890,15 +6399,47 @@ fn remove_startup_instructions(
 }
 
 fn remove_client_runtime_artifacts(
-    repo_root: &Path,
+    workspace_root: &Path,
+    helper_repo_root: &Path,
     client_key: &str,
     client_config_path: &Path,
 ) -> Result<Option<ClientRuntimeInstallSummary>> {
     if client_key == "hermes" {
-        return remove_hermes_project_profile(repo_root);
+        return remove_hermes_project_profile(helper_repo_root);
+    }
+    if client_key == "opencode" {
+        let path = workspace_root.join(".opencode/plugins/amai-continuity.js");
+        if path.is_symlink() {
+            bail!(
+                "refusing symlink OpenCode plugin {}; preserve it and reconcile manually",
+                path.display()
+            );
+        }
+        if !path.exists() {
+            return Ok(None);
+        }
+        let existing = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let expected = render_opencode_continuity_plugin(workspace_root, helper_repo_root);
+        if validate_opencode_managed_plugin(&existing, &expected)?.is_none() {
+            return Ok(Some(ClientRuntimeInstallSummary {
+                status: "unowned_opencode_plugin_preserved".to_string(),
+                output_path: path,
+                install_scope: "workspace_local".to_string(),
+                reason: "plugin has no verifiable Amai ownership markers; file preserved while the Amai MCP entry is disconnected".to_string(),
+            }));
+        }
+        crate::atomic_file::remove(&path, Some(workspace_root))?;
+        return Ok(Some(ClientRuntimeInstallSummary {
+            status: "managed_opencode_session_hook_removed".to_string(),
+            output_path: path,
+            install_scope: "workspace_local".to_string(),
+            reason: "verified Amai-owned OpenCode plugin removed; unowned content preserved"
+                .to_string(),
+        }));
     }
     if client_key == "generic" {
-        let path = generic_system_prompt_path(repo_root);
+        let path = generic_system_prompt_path(workspace_root);
         if path.is_file() {
             fs::remove_file(&path)
                 .with_context(|| format!("failed to remove {}", path.display()))?;
@@ -3917,14 +6458,14 @@ fn remove_client_runtime_artifacts(
     if client_key != "openclaw" {
         return Ok(None);
     }
-    let agent_id = openclaw_agent_id(repo_root);
+    let agent_id = openclaw_agent_id(helper_repo_root);
     if !openclaw_agent_exists(client_config_path, &agent_id)? {
         return Ok(None);
     }
     delete_openclaw_project_agent(client_config_path, &agent_id)?;
     Ok(Some(ClientRuntimeInstallSummary {
         status: "openclaw_agent_removed".to_string(),
-        output_path: repo_root.join(".openclaw"),
+        output_path: workspace_root.join(".openclaw"),
         install_scope: "workspace_local".to_string(),
         reason: format!("OpenClaw agent `{agent_id}` removed from user config"),
     }))
@@ -3955,6 +6496,9 @@ fn render_startup_instructions(
         )),
         "hermes_compact_markdown" => Ok(format!(
             "{STARTUP_INSTRUCTIONS_MARKER}\n# Amai continuity startup ({client_display_name})\n\nЭтот managed startup должен оставаться compact contract-pointer, а не копией полного startup-law. Machine-readable startup contract остаётся source-of-truth.\n\n{body}\n{STARTUP_INSTRUCTIONS_END_MARKER}\n"
+        )),
+        "continue_rule_md" => Ok(format!(
+            "---\nname: Amai continuity startup\nalwaysApply: true\ndescription: Restore Amai continuity before substantive work in this workspace\n---\n\n{STARTUP_INSTRUCTIONS_MARKER}\n# Amai continuity startup ({client_display_name})\n\n{body}\n{STARTUP_INSTRUCTIONS_END_MARKER}\n"
         )),
         "generic_markdown" => Ok(format!(
             "{STARTUP_INSTRUCTIONS_MARKER}\n# Amai continuity startup ({client_display_name})\n\n{body}\n{STARTUP_INSTRUCTIONS_END_MARKER}\n"
@@ -5663,20 +8207,24 @@ mod tests {
         detection_score, ensure_hermes_project_profile, env_keys, expand_target_template,
         hermes_profile_id, inspect_startup_artifacts, install_memory_bridge, install_scope_status,
         install_startup_instructions, merge_managed_startup_block, remove_hermes_project_profile,
-        remove_startup_instructions, render_agent_preflight_contract_artifact,
+        remove_startup_instructions, install_startup_contract_artifact,
+        render_agent_preflight_contract_artifact,
         render_agent_preflight_state_artifact, render_generic_system_prompt_body,
         render_startup_agent_contract_artifact, render_startup_contract_artifact,
         render_startup_instructions, resolve_client_target, resolve_output_path,
         save_install_state, startup_agent_contract_artifact_path, startup_contract_artifact_path,
-        startup_contract_sha256, strip_managed_startup_block, working_state_reason_summary,
+        startup_contract_sha256, startup_contract_for_workspace, strip_managed_startup_block,
+        preflight_startup_instructions, resolve_client_target_with_roots,
+        working_state_reason_summary,
     };
     use crate::mcp;
     use crate::working_state;
     use serde_json::{Value, json};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::sync::Mutex;
     use uuid::Uuid;
 
     fn hermes_env_lock() -> &'static Mutex<()> {
@@ -5692,6 +8240,21 @@ mod tests {
         std::env::temp_dir().join(format!("amai-{label}-{nanos}"))
     }
 
+    #[test]
+    fn temporary_architect_diagnostic_dump_current_codex_startup_renderer() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rendered = render_startup_instructions(
+            repo,
+            repo,
+            "Codex",
+            "codex",
+            "codex_agents_snippet",
+        )
+        .expect("render current Codex managed block");
+        fs::write("/tmp/amai-current-codex-startup-render.md", rendered)
+            .expect("write temporary renderer diagnostic outside the workspace");
+    }
+
     fn legacy_startup_block(text: &str) -> String {
         text.replace(
             STARTUP_INSTRUCTIONS_MARKER,
@@ -5701,6 +8264,50 @@ mod tests {
             STARTUP_INSTRUCTIONS_END_MARKER,
             LEGACY_STARTUP_INSTRUCTIONS_END_MARKER,
         )
+    }
+
+    fn stale_legacy_codex_block_fixture(workspace: &Path, repo: &Path) -> (String, String, String) {
+        let (current_contract, current_sha) =
+            startup_contract_for_workspace(workspace, repo).expect("render current contract");
+        let mut stale_contract = current_contract.clone();
+        let removed = stale_contract["startup_execution_gate_enforcement"]
+            .as_object_mut()
+            .expect("startup execution gate enforcement object")
+            .remove("required_task_set_nonempty_when_resume_required");
+        assert_eq!(removed, Some(json!(true)));
+        let stale_sha = startup_contract_sha256(&stale_contract).expect("hash stale contract");
+
+        let artifact_path = startup_contract_artifact_path(workspace);
+        fs::create_dir_all(artifact_path.parent().expect("artifact parent"))
+            .expect("create contract directory");
+        fs::write(
+            &artifact_path,
+            serde_json::to_vec(&json!({
+                "artifact_version": "workspace-startup-contract-v1",
+                "repo_root": workspace.display().to_string(),
+                "startup_contract_sha256_scope": "startup_contract object only",
+                "startup_contract_sha256": stale_sha,
+                "startup_contract": stale_contract
+            }))
+            .expect("serialize stale contract artifact"),
+        )
+        .expect("write stale contract artifact");
+
+        let rendered = render_startup_instructions(
+            workspace,
+            repo,
+            "Codex",
+            "codex",
+            "codex_agents_snippet",
+        )
+        .expect("render current Codex startup block")
+        .replacen(
+            &format!("startup_contract_sha256 = \"{current_sha}\""),
+            &format!("startup_contract_sha256 = \"{stale_sha}\""),
+            1,
+        );
+        assert!(rendered.contains(&format!("startup_contract_sha256 = \"{stale_sha}\"")));
+        (rendered, stale_sha, current_sha)
     }
 
     #[cfg(unix)]
@@ -5769,9 +8376,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
 
     #[test]
     fn install_memory_bridge_skips_when_release_binary_is_absent() {
-        let _guard = hermes_env_lock()
-            .lock()
-            .expect("home env lock must be available");
+        let _guard = hermes_env_lock().blocking_lock();
         let repo_root = unique_test_dir("memory-bridge-skip-repo");
         let home_root = unique_test_dir("memory-bridge-skip-home");
         fs::create_dir_all(repo_root.join("target")).expect("repo target dir");
@@ -5835,6 +8440,155 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         assert_eq!(openclaw.default_output, "${home}/.openclaw/openclaw.json");
         assert_eq!(openclaw_startup.mode, "managed_workspace_file");
         assert_eq!(openclaw_startup.install_scope, "workspace_local");
+
+        let continue_target =
+            resolve_client_target(repo, "continue", false).expect("Continue target must exist");
+        assert_eq!(continue_target.target.tier_or_default(), 2);
+        assert_eq!(
+            continue_target.target.default_output,
+            "${repo_root}/.continue/mcpServers/amai.json"
+        );
+        assert_eq!(
+            continue_target
+                .target
+                .startup_instructions
+                .as_ref()
+                .unwrap()
+                .default_output,
+            "${repo_root}/.continue/rules/amai-continuity-startup.md"
+        );
+        assert_eq!(
+            continue_target
+                .target
+                .startup_instructions
+                .as_ref()
+                .unwrap()
+                .format,
+            "continue_rule_md"
+        );
+
+        let cline_target =
+            resolve_client_target(repo, "cline", false).expect("Cline target must exist");
+        assert_eq!(cline_target.target.tier_or_default(), 2);
+        assert_eq!(
+            cline_target.target.default_output,
+            "${home}/.cline/data/settings/cline_mcp_settings.json"
+        );
+        assert_eq!(
+            cline_target.target.output_path_env_var.as_deref(),
+            Some("CLINE_MCP_SETTINGS_PATH")
+        );
+        assert_eq!(
+            cline_target
+                .target
+                .startup_instructions
+                .as_ref()
+                .unwrap()
+                .default_output,
+            "${repo_root}/.clinerules/amai-continuity-startup.md"
+        );
+    }
+
+    #[test]
+    fn cline_config_path_override_must_be_absolute() {
+        let _guard = hermes_env_lock().blocking_lock();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let target = resolve_client_target(repo, "cline", false)
+            .expect("Cline target must exist")
+            .target;
+        let previous = std::env::var_os("CLINE_MCP_SETTINGS_PATH");
+        unsafe {
+            std::env::set_var(
+                "CLINE_MCP_SETTINGS_PATH",
+                "/tmp/cline-override/settings.json",
+            );
+        }
+        let resolved =
+            resolve_output_path(repo, &target, None).expect("absolute override accepted");
+        assert_eq!(resolved, PathBuf::from("/tmp/cline-override/settings.json"));
+
+        unsafe {
+            std::env::set_var("CLINE_MCP_SETTINGS_PATH", "relative/config.json");
+        }
+        let result = resolve_output_path(repo, &target, None);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("CLINE_MCP_SETTINGS_PATH", value),
+                None => std::env::remove_var("CLINE_MCP_SETTINGS_PATH"),
+            }
+        }
+        assert!(
+            result
+                .expect_err("relative override must fail closed")
+                .to_string()
+                .contains("must be an absolute path")
+        );
+    }
+
+    #[test]
+    fn installs_and_removes_continue_and_cline_rules_without_touching_sibling_rules() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("continue-cline-startup-lifecycle");
+        fs::create_dir_all(workspace.join(".continue/rules")).expect("Continue rules dir");
+        fs::create_dir_all(workspace.join(".clinerules")).expect("Cline rules dir");
+        let continue_custom = workspace.join(".continue/rules/custom.md");
+        let cline_custom = workspace.join(".clinerules/custom.md");
+        fs::write(&continue_custom, "keep Continue rule\n").expect("write Continue custom rule");
+        fs::write(&cline_custom, "keep Cline rule\n").expect("write Cline custom rule");
+
+        for (client, relative_path) in [
+            ("continue", ".continue/rules/amai-continuity-startup.md"),
+            ("cline", ".clinerules/amai-continuity-startup.md"),
+        ] {
+            let resolution = resolve_client_target(repo, client, false)
+                .unwrap_or_else(|error| panic!("{client} target must resolve: {error}"));
+            let summary = install_startup_instructions(&workspace, repo, &resolution)
+                .expect("startup rule install must succeed")
+                .expect("startup rule summary must exist");
+            assert!(
+                summary.auto_start_ready,
+                "{client} should be instruction-backed"
+            );
+            let installed_path = workspace.join(relative_path);
+            let installed = fs::read_to_string(&installed_path).expect("read managed rule");
+            assert!(installed.contains(STARTUP_INSTRUCTIONS_MARKER));
+            assert!(installed.contains("amai_continuity_startup"));
+            if client == "continue" {
+                assert!(installed.contains("alwaysApply: true"));
+            }
+            remove_startup_instructions(&workspace, repo, client, &resolution.target)
+                .expect("startup rule removal must succeed");
+            assert!(
+                !installed_path.exists(),
+                "{client} managed rule should be removed"
+            );
+        }
+
+        assert_eq!(
+            fs::read_to_string(continue_custom).unwrap(),
+            "keep Continue rule\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cline_custom).unwrap(),
+            "keep Cline rule\n"
+        );
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn renders_continue_rule_as_always_apply() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let instructions =
+            render_startup_instructions(repo, repo, "Continue", "continue", "continue_rule_md")
+                .expect("Continue rule must render");
+        assert!(
+            instructions.starts_with("---\nname: Amai continuity startup\nalwaysApply: true\n")
+        );
+        assert!(instructions.contains("alwaysApply: true"));
+        assert!(instructions.contains("name: Amai continuity startup"));
+        assert!(instructions.contains("amai_continuity_startup"));
+        assert!(instructions.contains(STARTUP_INSTRUCTIONS_MARKER));
+        assert!(instructions.contains(STARTUP_INSTRUCTIONS_END_MARKER));
     }
 
     #[test]
@@ -5971,7 +8725,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
 
     #[test]
     fn hermes_runtime_profile_install_and_remove_manage_sticky_default() {
-        let _guard = hermes_env_lock().lock().expect("Hermes env lock poisoned");
+        let _guard = hermes_env_lock().blocking_lock();
         let previous_home = std::env::var_os("HOME");
         let home = unique_test_dir("hermes-runtime-profile");
         let repo_root = home.join("repo");
@@ -6041,7 +8795,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         assert!(managed_config.contains("mcp_servers:"));
         assert!(managed_config.contains("  amai:"));
         assert!(managed_config.contains("terminal:"));
-        assert!(managed_config.contains(&format!("  cwd: '{}'", repo_root.display().to_string())));
+        assert!(managed_config.contains(&format!("  cwd: '{}'", repo_root.display())));
         let managed_soul =
             fs::read_to_string(managed_profile_dir.join("SOUL.md")).expect("managed SOUL");
         assert!(managed_soul.contains("AMAI MANAGED HERMES PROFILE STARTUP v1"));
@@ -6092,6 +8846,65 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
     }
 
     #[test]
+    fn codex_home_is_a_config_directory_and_rejects_unsafe_values() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut target = resolve_client_target(repo, "codex", false).unwrap().target;
+        target.output_directory_env_var = Some("AMAI_TEST_CODEX_HOME_OVERRIDE".to_string());
+        target.fallback_directory = None;
+        let temp_root = std::env::temp_dir().join(format!("amai-codex-home-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).expect("create temporary CODEX_HOME");
+        unsafe { std::env::set_var("AMAI_TEST_CODEX_HOME_OVERRIDE", &temp_root) };
+        let resolved = super::resolve_output_path(repo, &target, None).expect("resolve CODEX_HOME");
+        assert_eq!(resolved, temp_root.join("config.toml"));
+        unsafe { std::env::set_var("AMAI_TEST_CODEX_HOME_OVERRIDE", "relative/codex") };
+        assert!(super::resolve_output_path(repo, &target, None).is_err());
+        let not_directory = temp_root.join("not-a-directory");
+        fs::write(&not_directory, "user data").expect("create non-directory override");
+        unsafe { std::env::set_var("AMAI_TEST_CODEX_HOME_OVERRIDE", &not_directory) };
+        assert!(super::resolve_output_path(repo, &target, None).is_err());
+        unsafe { std::env::remove_var("AMAI_TEST_CODEX_HOME_OVERRIDE") };
+        fs::remove_dir_all(&temp_root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_snap_fallback_requires_current_symlink_and_executable_launcher() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = std::env::temp_dir().join(format!("amai-codex-snap-{}", Uuid::new_v4()));
+        let snap = temp.join("snap/codex");
+        let version = snap.join("versions/1");
+        let launcher = temp.join("bin/codex");
+        fs::create_dir_all(&version).expect("create snap version directory");
+        fs::create_dir_all(launcher.parent().unwrap()).expect("create launcher directory");
+        symlink("versions/1", snap.join("current")).expect("create current symlink");
+        fs::write(&launcher, "#!/bin/sh\nexit 0\n").expect("write fake launcher");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644))
+            .expect("make launcher non-executable");
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut target = super::resolve_client_target(repo, "codex", false)
+            .unwrap()
+            .target;
+        target.output_path_env_var = None;
+        target.output_directory_env_var = None;
+        target.default_output = temp.join("default/config.toml").display().to_string();
+        target.fallback_directory = Some(snap.display().to_string());
+        target.fallback_launcher = Some(launcher.display().to_string());
+        assert_eq!(
+            super::resolve_output_path(repo, &target, None).unwrap(),
+            temp.join("default/config.toml")
+        );
+
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
+            .expect("make launcher executable");
+        assert_eq!(
+            super::resolve_output_path(repo, &target, None).unwrap(),
+            snap.join("current/config.toml")
+        );
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
     fn resolve_output_path_prefers_explicit_path() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         let target = resolve_client_target(repo, "vscode", false).unwrap().target;
@@ -6132,11 +8945,223 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
             detect_env_vars: Vec::new(),
             detect_workspace_markers: vec!["missing-marker".to_string()],
             detect_home_markers: Vec::new(),
+            output_path_env_var: None,
+            output_directory_env_var: None,
+            fallback_directory: None,
+            fallback_launcher: None,
             startup_instructions: None,
         };
         let repo = PathBuf::from("/tmp/amai-nonexistent");
         let home = PathBuf::from("/tmp/amai-home-nonexistent");
         assert!(detection_score(&repo, &home, &target).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_preflight_rejects_managed_directory_and_config_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let temp =
+            std::env::temp_dir().join(format!("amai-workspace-preflight-{}", Uuid::new_v4()));
+        let workspace = temp.join("workspace");
+        let outside = temp.join("outside");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&outside).expect("create outside directory");
+        symlink(&outside, workspace.join(".amai")).expect("create managed directory symlink");
+        assert!(super::preflight_workspace_managed_paths(&workspace, "opencode").is_err());
+        fs::remove_file(workspace.join(".amai")).expect("remove managed directory symlink");
+
+        let outside_config = outside.join("opencode.json");
+        fs::write(&outside_config, "{}\n").expect("create outside config");
+        symlink(&outside_config, workspace.join("opencode.json")).expect("create config symlink");
+        assert!(
+            super::preflight_workspace_config_symlink(
+                &workspace.join("opencode.json"),
+                &workspace,
+                "workspace_local"
+            )
+            .is_err()
+        );
+        assert!(
+            super::preflight_workspace_config_symlink(
+                &workspace.join("opencode.json"),
+                &workspace,
+                "user_global"
+            )
+            .is_ok()
+        );
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn opencode_plugin_ownership_validation_fails_closed_on_unowned_or_edited_files() {
+        let workspace = Path::new("/tmp/project");
+        let amai_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rendered = super::render_opencode_continuity_plugin(workspace, amai_root);
+        assert!(
+            super::validate_opencode_managed_plugin("export const userPlugin = true;", &rendered,)
+                .expect("unowned file is not owned by Amai")
+                .is_none()
+        );
+        assert!(
+            super::validate_opencode_managed_plugin(&rendered, &rendered)
+                .expect("valid managed block")
+                .is_some()
+        );
+
+        let previous = super::render_previous_opencode_plugin_without_live_source_kind(&rendered)
+            .expect("current renderer should derive the one known previous version");
+        assert!(!previous.contains("--token-source-kind"));
+        assert!(previous.contains("\nconst startup = `"));
+        assert!(!previous.contains("\n    const startup = `"));
+        assert!(
+            super::validate_opencode_managed_plugin(&previous, &rendered)
+                .expect("exact previous Amai rendering is migratable")
+                .is_some()
+        );
+
+        let previous_edited = previous.replace("session.created", "session.deleted");
+        let (_, previous_rest) = previous_edited.split_once('\n').expect("previous header");
+        let (previous_payload, previous_trailing) = previous_rest
+            .split_once("// /AMAI MANAGED OPENCODE CONTINUITY v1")
+            .expect("previous end marker");
+        let previous_edited_with_valid_hash = format!(
+            "{}{}\n{}{}{}",
+            super::OPENCODE_PLUGIN_MARKER_PREFIX,
+            super::hex_sha256(previous_payload.as_bytes()),
+            previous_payload,
+            super::OPENCODE_PLUGIN_END_MARKER,
+            previous_trailing
+        );
+        let previous_edit_error = super::validate_opencode_managed_plugin(
+            &previous_edited_with_valid_hash,
+            &rendered,
+        )
+        .expect_err("prior plugin with any non-source-kind edit is not migratable");
+        assert!(previous_edit_error.to_string().contains("expected renderer"));
+
+        let edited = rendered.replace("session.created", "session.deleted");
+        let error = super::validate_opencode_managed_plugin(&edited, &rendered)
+            .expect_err("edited managed plugin must be rejected");
+        assert!(error.to_string().contains("checksum mismatch"));
+
+        let duplicated = format!("{rendered}{rendered}");
+        assert!(super::validate_opencode_managed_plugin(&duplicated, &rendered).is_err());
+
+        let forged = rendered.replace("session.created", "session.deleted");
+        let forged_payload = forged
+            .split_once('\n')
+            .expect("managed header")
+            .1
+            .split_once("// /AMAI MANAGED OPENCODE CONTINUITY v1")
+            .expect("managed end marker")
+            .0;
+        let forged_with_matching_hash = format!(
+            "// AMAI MANAGED OPENCODE CONTINUITY v1 sha256={}\n{}// /AMAI MANAGED OPENCODE CONTINUITY v1\n",
+            super::hex_sha256(forged_payload.as_bytes()),
+            forged_payload
+        );
+        let error = super::validate_opencode_managed_plugin(&forged_with_matching_hash, &rendered)
+            .expect_err("self-consistent but unexpected payload must be rejected");
+        assert!(error.to_string().contains("expected renderer"));
+
+        let malformed = rendered.replace(
+            "// /AMAI MANAGED OPENCODE CONTINUITY v1",
+            "// wrong end marker",
+        );
+        assert!(super::validate_opencode_managed_plugin(&malformed, &rendered).is_err());
+    }
+
+    #[test]
+    fn client_lifecycle_journal_resumes_same_operation_and_rejects_conflicting_operation() {
+        let temp =
+            std::env::temp_dir().join(format!("amai-lifecycle-journal-test-{}", Uuid::new_v4()));
+        let state_root = temp.join("state");
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let output = workspace.join("config.json");
+
+        let mut first = super::ClientLifecycleTxn::begin_at(
+            &state_root,
+            "opencode",
+            &workspace,
+            &output,
+            "connect",
+        )
+        .expect("begin connect transaction");
+        let transaction_id = first.transaction_id().to_string();
+        first
+            .set_phase("client_config_written")
+            .expect("persist phase");
+
+        let mut resumed = super::ClientLifecycleTxn::begin_at(
+            &state_root,
+            "opencode",
+            &workspace,
+            &output,
+            "connect",
+        )
+        .expect("resume same connect transaction");
+        assert_eq!(resumed.transaction_id(), transaction_id);
+        assert_eq!(resumed.record.phase, "client_config_written");
+        assert!(
+            super::ClientLifecycleTxn::begin_at(
+                &state_root,
+                "opencode",
+                &workspace,
+                &output,
+                "disconnect",
+            )
+            .is_err(),
+            "opposite operation must not overtake an unfinished transaction"
+        );
+
+        resumed
+            .set_phase("ready_to_commit")
+            .expect("mark resumed transaction ready to commit");
+        resumed.commit().expect("commit resumed transaction");
+        let mut disconnect = super::ClientLifecycleTxn::begin_at(
+            &state_root,
+            "opencode",
+            &workspace,
+            &output,
+            "disconnect",
+        )
+        .expect("begin disconnect after prior transaction committed");
+        disconnect
+            .set_phase("ready_to_commit")
+            .expect("mark disconnect transaction ready to commit");
+        disconnect.commit().expect("commit disconnect transaction");
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn kimi_hook_dispatcher_is_generic_and_config_merge_fails_closed() {
+        let temp_root = std::env::temp_dir().join(format!("amai-kimi-dispatch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).expect("create temp root");
+        let amai_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = super::resolve_kimi_code_session_hook_script(amai_root)
+            .expect("tracked dispatcher must be present and valid");
+        let script_text = fs::read_to_string(&script).expect("read dispatcher");
+        assert!(script_text.contains("jq -er '.cwd"));
+        assert!(script_text.contains("[ -e \"$probe/.git\" ]"));
+        assert!(script_text.contains("mcpServers.amai"));
+        assert!(!script_text.contains("/tmp/project"));
+
+        let kimi_home = temp_root.join("kimi");
+        fs::create_dir_all(&kimi_home).expect("create Kimi home");
+        let config = kimi_home.join("config.toml");
+        let malformed = "default_model = \"x\"\n# AMAI MANAGED KIMI SESSION HOOK v1\n";
+        fs::write(&config, malformed).expect("write malformed config");
+        let before = fs::read(&config).expect("read original config");
+        let error = super::ensure_kimi_code_session_hook_in(&script, &kimi_home)
+            .expect_err("unmatched marker must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("ambiguous Amai Kimi hook markers")
+        );
+        assert_eq!(fs::read(&config).expect("read preserved config"), before);
+        fs::remove_dir_all(&temp_root).ok();
     }
 
     #[test]
@@ -6147,31 +9172,49 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         );
         assert!(plugin.contains("event.type === \"session.created\""));
         assert!(plugin.contains("AMAI_PLATFORM_THREAD_ID: sessionID"));
-        assert!(plugin.contains("await runStartup(event.properties.sessionID)"));
+        assert!(plugin.contains("await runStartup(sessionID)"));
+        assert!(plugin.contains("existsSync(disabledMarker)"));
+        assert!(plugin.contains("existsSync(inProgressMarker)"));
         assert!(plugin.contains("const workspaceRoot = \"/tmp/project\""));
         assert!(plugin.contains("const amaiRoot = \"/tmp/amai\""));
         assert!(plugin.contains("`${amaiRoot}/scripts/continuity_startup.sh`"));
+        assert!(plugin.contains("\"--token-source-kind\", \"live_continuity_startup\""));
         assert!(plugin.contains("reject(new Error"));
     }
 
     #[test]
     fn renders_kimi_code_session_hook_script_with_exact_thread_binding() {
-        let temp_root =
-            std::env::temp_dir().join(format!("amai-kimi-hook-test-{}", Uuid::new_v4()));
-        let workspace = temp_root.join("project");
-        let amai_root = temp_root.join("amai");
-        fs::create_dir_all(&workspace).expect("create temp workspace");
-        let script_path = super::write_kimi_code_session_hook_script(&workspace, &amai_root)
-            .expect("hook script must render");
+        let script_path =
+            super::resolve_kimi_code_session_hook_script(Path::new(env!("CARGO_MANIFEST_DIR")))
+                .expect("tracked hook script must be available without mutation");
         let script = fs::read_to_string(&script_path).expect("read hook script");
-        assert!(script.contains("AMAI_PLATFORM_THREAD_ID=\"${session_id}\""));
+        assert!(script.contains("AMAI_PLATFORM_THREAD_ID=\"$session_id\""));
         assert!(script.contains("continuity_startup.sh"));
         assert!(script.contains("--namespace continuity"));
+        assert!(script.contains("--token-source-kind live_continuity_startup"));
         assert!(script.contains("exit 0"));
         assert!(script.contains("session_id"));
-        let workspace_display = workspace.display().to_string();
-        assert!(script.contains(&workspace_display));
-        fs::remove_dir_all(&temp_root).ok();
+        assert!(script.contains("KIMI_CODE_HOME"));
+        assert!(script.contains("amai-workspaces.json"));
+        assert!(script.contains("amai-continuity.disabled"));
+        assert!(script.contains("amai-continuity.in-progress"));
+        assert!(script.contains("mcpServers.amai"));
+        assert!(!script.contains("/tmp/project"));
+    }
+
+    #[test]
+    fn canonical_kimi_dispatcher_is_read_only_and_matches_embedded_source() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = super::resolve_kimi_code_session_hook_script(repo)
+            .expect("canonical dispatcher must resolve without mutation");
+        let contents = fs::read_to_string(&script).expect("read tracked dispatcher");
+        assert_eq!(
+            contents,
+            include_str!("../scripts/kimi_code_session_start_hook.sh")
+        );
+        assert!(contents.contains("amai-workspaces.json"));
+        assert!(contents.contains("amai-continuity.disabled"));
+        assert!(contents.contains("amai-continuity.in-progress"));
     }
 
     #[test]
@@ -6181,9 +9224,8 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         fs::create_dir_all(&kimi_home).expect("create kimi home");
         let config_path = kimi_home.join("config.toml");
         fs::write(&config_path, "default_model = \"kimi-code/k3\"\n").expect("seed config");
-        let amai_root = Path::new("/tmp/amai");
         let script_path = Path::new("/tmp/amai/scripts/kimi_code_session_start_hook.sh");
-        let written = super::ensure_kimi_code_session_hook_in(amai_root, script_path, &kimi_home)
+        let written = super::ensure_kimi_code_session_hook_in(script_path, &kimi_home)
             .expect("hook config must merge");
         let content = fs::read_to_string(&written).expect("read merged config");
         assert!(content.contains("default_model = \"kimi-code/k3\""));
@@ -6192,7 +9234,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         assert!(content.contains("event = \"SessionStart\""));
         assert!(content.contains("kimi_code_session_start_hook.sh"));
         // Re-run must replace the managed block, not duplicate it.
-        super::ensure_kimi_code_session_hook_in(amai_root, script_path, &kimi_home)
+        super::ensure_kimi_code_session_hook_in(script_path, &kimi_home)
             .expect("second merge must succeed");
         let content2 = fs::read_to_string(&written).expect("read re-merged config");
         assert_eq!(
@@ -6379,6 +9421,11 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         assert_eq!(payload["repo_root"], json!("/tmp/amai"));
         assert_eq!(payload["startup_contract_sha256"], json!(sha256));
         assert_eq!(
+            payload["startup_contract_sha256"],
+            json!(startup_contract_sha256(&payload["startup_contract"]).expect("recompute contract SHA")),
+            "the declared SHA must be over the compact serialized contract object, not the envelope"
+        );
+        assert_eq!(
             payload["startup_contract"]["artifact_enforcement"]["workspace_contract_relative_path"],
             json!(".amai/onboarding/project-chat-startup-contract.json")
         );
@@ -6443,6 +9490,10 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         assert_eq!(
             payload["startup_contract"]["resume_enforcement"]["required_action_kind_when_resume_required"],
             json!("resume_required_return_task")
+        );
+        assert_eq!(
+            payload["startup_contract"]["startup_execution_gate_enforcement"]["required_task_set_nonempty_when_resume_required"],
+            json!(true)
         );
         assert_eq!(
             payload["startup_contract"]["live_client_budget_enforcement"]["blocking_reply_contract_field"],
@@ -7447,7 +10498,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
 
     #[tokio::test]
     async fn remove_vscode_bridge_install_removes_bundle_and_registry_entries() {
-        let _guard = hermes_env_lock().lock().expect("home env lock");
+        let _guard = hermes_env_lock().lock().await;
         let unique = format!(
             "amai-vscode-bridge-remove-{}",
             std::time::SystemTime::now()
@@ -7534,7 +10585,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
 
     #[tokio::test]
     async fn remove_vscode_bridge_install_tolerates_empty_registry_file() {
-        let _guard = hermes_env_lock().lock().expect("home env lock");
+        let _guard = hermes_env_lock().lock().await;
         let unique = format!(
             "amai-vscode-bridge-remove-empty-{}",
             std::time::SystemTime::now()
@@ -7583,6 +10634,686 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         assert!(merged.contains("AMAI MANAGED STARTUP INSTRUCTIONS v2"));
         assert!(merged.contains("/AMAI MANAGED STARTUP INSTRUCTIONS v2"));
         assert!(merged.contains("project `AGENTS.md`"));
+    }
+
+    #[test]
+    fn client_keyed_startup_blocks_coexist_idempotently_and_disconnect_independently() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("client-keyed-startup-blocks");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let opencode = super::resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        let codex_block = render_startup_instructions(
+            &workspace,
+            repo,
+            "Codex",
+            "codex",
+            "codex_agents_snippet",
+        )
+        .expect("render Codex legacy block");
+        let rules_path = workspace.join("AGENTS.md");
+        let initial = format!("# User header\n\n{codex_block}\n## User-owned rules\n");
+        fs::write(&rules_path, &initial).expect("write existing Codex rules");
+
+        super::preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect("OpenCode preflight must recognize and preserve the foreign Codex block");
+        install_startup_instructions(&workspace, repo, &opencode)
+            .expect("install the client-keyed OpenCode block");
+        let installed = fs::read_to_string(&rules_path).expect("read merged rules");
+        assert!(!installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v2 -->"));
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->"));
+        assert!(installed.contains("<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->"));
+        assert!(installed.contains("<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+        assert!(installed.contains("# User header"));
+        assert!(installed.contains("## User-owned rules"));
+
+        install_startup_instructions(&workspace, repo, &opencode)
+            .expect("rerunning install must be idempotent");
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read idempotent rules"),
+            installed,
+            "same client install must not rewrite or duplicate blocks"
+        );
+
+        super::remove_startup_instructions(&workspace, repo, "opencode", &opencode.target)
+            .expect("disconnect only OpenCode instructions");
+        let after_disconnect = fs::read_to_string(&rules_path).expect("read rules after disconnect");
+        assert!(!after_disconnect.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v2 -->"));
+        assert!(after_disconnect.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+        assert!(!after_disconnect.contains("client=opencode"));
+        assert!(!after_disconnect.contains("/v3 client=opencode"));
+        assert!(after_disconnect.contains("# User header"));
+        assert!(after_disconnect.contains("## User-owned rules"));
+
+        fs::remove_dir_all(&workspace).expect("cleanup test workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_migrates_codex_block_before_installing_opencode() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-migration");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, stale_sha, current_sha) = stale_legacy_codex_block_fixture(&workspace, repo);
+        assert_ne!(stale_sha, current_sha);
+
+        let rules_path = workspace.join("AGENTS.md");
+        let original = format!("# User header\n\n{legacy}\n\n# User footer\n");
+        fs::write(&rules_path, &original).expect("write stale Codex startup block");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect("hash-only change with matching old artifact must prove legacy ownership");
+
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("connect path refreshes the stale contract before writing startup instructions");
+        let refreshed_artifact: Value = serde_json::from_slice(
+            &fs::read(startup_contract_artifact_path(&workspace)).expect("read refreshed artifact"),
+        )
+        .expect("parse refreshed artifact");
+        assert_eq!(
+            refreshed_artifact["startup_contract"]["startup_execution_gate_enforcement"]["required_task_set_nonempty_when_resume_required"],
+            json!(true)
+        );
+        assert_eq!(
+            refreshed_artifact["startup_contract_sha256"],
+            json!(startup_contract_sha256(&refreshed_artifact["startup_contract"]).expect("recompute refreshed contract SHA"))
+        );
+
+        install_startup_instructions(&workspace, repo, &opencode)
+            .expect("post-refresh validation must still migrate stale Codex pin and add OpenCode block");
+        let installed = fs::read_to_string(&rules_path).expect("read migrated AGENTS.md");
+        assert!(installed.starts_with("# User header\n"));
+        assert!(installed.contains("# User footer"));
+        assert!(!installed.contains(LEGACY_STARTUP_INSTRUCTIONS_MARKER));
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->"));
+        assert!(installed.contains(&format!("startup_contract_sha256 = \"{current_sha}\"")));
+        assert!(!installed.contains(&format!("startup_contract_sha256 = \"{stale_sha}\"")));
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn legacy_codex_block_with_exact_removed_advisory_tail_migrates_to_current_v3() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("legacy-codex-removed-advisory-tail");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, stale_sha, current_sha) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let anchor = super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_ANCHOR;
+        assert_eq!(legacy.matches(anchor).count(), 1, "fixture anchor must be unique");
+        let legacy_with_old_tail = legacy.replacen(
+            anchor,
+            &format!("{anchor}{}", super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL),
+            1,
+        );
+        assert!(legacy_with_old_tail.contains(&format!("startup_contract_sha256 = \"{stale_sha}\"")));
+        let prefix = "# User header\n\n";
+        let suffix = "# User footer\n";
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(
+            &rules_path,
+            format!("{prefix}{legacy_with_old_tail}{suffix}"),
+        )
+        .expect("write recognized legacy Codex block");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+
+        preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect("exact known legacy Codex tail plus stale pin must prove ownership");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("refresh current contract before second validation");
+        install_startup_instructions(&workspace, repo, &opencode)
+            .expect("migrate legacy Codex block and install OpenCode v3");
+
+        let installed = fs::read_to_string(&rules_path).expect("read migrated document");
+        assert!(installed.starts_with(prefix));
+        assert_eq!(installed.matches(suffix).count(), 1, "user footer must be retained exactly once");
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->"));
+        assert!(
+            installed.find(suffix).expect("footer remains")
+                < installed.find("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->")
+                    .expect("OpenCode block appended after user footer"),
+            "new OpenCode block must be appended after all pre-existing user content"
+        );
+        assert!(!installed.contains(super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL));
+        assert_eq!(
+            installed.matches(&format!("startup_contract_sha256 = \"{current_sha}\"")).count(),
+            2,
+            "both managed client blocks must pin the current contract"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn legacy_codex_block_rejects_near_miss_of_removed_advisory_tail() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("legacy-codex-removed-advisory-tail-near-miss");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let anchor = super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_ANCHOR;
+        let altered_tail = super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL.replace(
+            "follow `startup_next_action`",
+            "follow `altered_startup_next_action`",
+        );
+        assert_ne!(altered_tail, super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL);
+        let legacy_with_near_miss = legacy.replacen(anchor, &format!("{anchor}{altered_tail}"), 1);
+        let original = format!("# User header\n\n{legacy_with_near_miss}\n# User footer\n");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write altered legacy tail");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+
+        let error = preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect_err("a near-miss body difference must not be normalized");
+        assert!(error.to_string().contains("ownership is not uniquely provable"));
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read unchanged file"),
+            original,
+            "failed preflight must preserve the original file bytes"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn legacy_codex_block_rejects_exact_removed_advisory_tail_at_wrong_location() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("legacy-codex-removed-advisory-tail-wrong-location");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let legacy_with_misplaced_tail = legacy.replacen(
+            STARTUP_INSTRUCTIONS_END_MARKER,
+            &format!(
+                "{}\n{}",
+                super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL.trim_start(),
+                STARTUP_INSTRUCTIONS_END_MARKER
+            ),
+            1,
+        );
+        assert!(legacy_with_misplaced_tail.contains(super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL.trim_start()));
+        let original = format!("# User header\n\n{legacy_with_misplaced_tail}\n# User footer\n");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write misplaced legacy tail");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+
+        let error = preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect_err("exact tail at the wrong location must not be normalized");
+        assert!(error.to_string().contains("ownership is not uniquely provable"));
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read unchanged file"),
+            original,
+            "failed preflight must preserve the entire source file"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn legacy_codex_block_with_removed_advisory_tail_and_current_sha_is_rejected() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("legacy-codex-removed-tail-current-sha");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, stale_sha, current_sha) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let anchor = super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_ANCHOR;
+        let assignment = format!("startup_contract_sha256 = \"{stale_sha}\"");
+        let with_tail = legacy.replacen(
+            anchor,
+            &format!("{anchor}{}", super::LEGACY_CODEX_REMOVED_COMPACT_CHAT_ADVISORY_TAIL),
+            1,
+        );
+        let current_pinned = with_tail.replacen(
+            &assignment,
+            &format!("startup_contract_sha256 = \"{current_sha}\""),
+            1,
+        );
+        assert!(!current_pinned.contains(&assignment));
+        assert!(current_pinned.contains(&format!("startup_contract_sha256 = \"{current_sha}\"")));
+        let original = format!("# User header\n\n{current_pinned}\n# User footer\n");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write legacy tail with current SHA");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+
+        let error = preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect_err("body drift must not be accepted when SHA already matches current renderer");
+        assert!(error.to_string().contains("ownership is not uniquely provable"));
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read unchanged file"),
+            original,
+            "failed preflight must leave original bytes unchanged"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_migration_rejects_any_other_body_edit() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-edited-body");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let edited = legacy.replace(
+            "project `AGENTS.md`, а не в global config.",
+            "project `AGENTS.md`, а не в altered config.",
+        );
+        assert_ne!(edited, legacy, "fixture edit must change the body");
+        let rules_path = workspace.join("AGENTS.md");
+        let original = format!("# User header\n\n{edited}\n\n# User footer\n");
+        fs::write(&rules_path, &original).expect("write edited legacy block");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+
+        let error = preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect_err("non-hash edit must not pass legacy ownership migration");
+        assert!(error.to_string().contains("ownership is not uniquely provable"));
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read unchanged edited file"),
+            original,
+            "failed preflight must not rewrite user or managed content"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_migration_rejects_malformed_or_duplicate_sha_pins() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-invalid-pin");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, stale_sha, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let assignment = format!("startup_contract_sha256 = \"{stale_sha}\"");
+        let short_pin = legacy.replacen(
+            &assignment,
+            &format!("startup_contract_sha256 = \"{}\"", &stale_sha[..63]),
+            1,
+        );
+        let long_pin = legacy.replacen(
+            &assignment,
+            &format!("startup_contract_sha256 = \"{stale_sha}0\""),
+            1,
+        );
+        let uppercase_pin = legacy.replacen(
+            &assignment,
+            &format!("startup_contract_sha256 = \"{}\"", stale_sha.to_uppercase()),
+            1,
+        );
+        let non_hex_pin = legacy.replacen(
+            &assignment,
+            &format!("startup_contract_sha256 = \"{}g\"", &stale_sha[..63]),
+            1,
+        );
+        let empty_pin = legacy.replacen(&assignment, "startup_contract_sha256 = \"\"", 1);
+        let missing_pin = legacy.replacen(&assignment, "", 1);
+        let duplicate_pin = legacy.replacen(&assignment, &format!("{assignment} {assignment}"), 1);
+        let candidates = [
+            short_pin,
+            long_pin,
+            uppercase_pin,
+            non_hex_pin,
+            empty_pin,
+            missing_pin,
+            duplicate_pin,
+        ];
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        let rules_path = workspace.join("AGENTS.md");
+
+        for edited in candidates {
+            let original = format!("# User header\n\n{edited}\n\n# User footer\n");
+            fs::write(&rules_path, &original).expect("write malformed SHA pin");
+            let error = preflight_startup_instructions(&workspace, repo, &opencode)
+                .expect_err("malformed/ambiguous SHA pin must not prove legacy ownership");
+            assert!(error.to_string().contains("ownership is not uniquely provable"));
+            assert_eq!(
+                fs::read_to_string(&rules_path).expect("read unchanged file"),
+                original,
+                "failed preflight must preserve user content"
+            );
+        }
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_migration_rejects_marker_whitespace_edits() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-marker-whitespace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let leading_space = legacy.replacen(
+            STARTUP_INSTRUCTIONS_MARKER,
+            &format!("  {STARTUP_INSTRUCTIONS_MARKER}"),
+            1,
+        );
+        let trailing_space = legacy.replacen(
+            STARTUP_INSTRUCTIONS_END_MARKER,
+            &format!("{STARTUP_INSTRUCTIONS_END_MARKER}  "),
+            1,
+        );
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        let rules_path = workspace.join("AGENTS.md");
+
+        for edited in [leading_space, trailing_space] {
+            let original = format!("# User header\n\n{edited}\n\n# User footer\n");
+            fs::write(&rules_path, &original).expect("write marker-whitespace edit");
+            let error = preflight_startup_instructions(&workspace, repo, &opencode)
+                .expect_err("marker-line whitespace edits must not be hidden by trimming");
+            assert!(error.to_string().contains("ownership is not uniquely provable"));
+            assert_eq!(
+                fs::read_to_string(&rules_path).expect("read unchanged file"),
+                original,
+                "failed preflight must preserve all user bytes"
+            );
+        }
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn crlf_legacy_startup_migration_preserves_user_prefix_and_suffix_line_endings() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("crlf-legacy-startup-migration");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let legacy_crlf = legacy.replace('\n', "\r\n");
+        let prefix = "# User header\r\n\r\n";
+        let suffix = "# User footer\r\n";
+        let rules_path = workspace.join("AGENTS.md");
+        let original = format!("{prefix}{legacy_crlf}{suffix}");
+        fs::write(&rules_path, &original).expect("write CRLF managed document");
+
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect("CRLF legacy block should remain recognizable");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("refresh contract as the common onboarding path does");
+        install_startup_instructions(&workspace, repo, &opencode)
+            .expect("migrate CRLF Codex block and install OpenCode block");
+
+        let installed = fs::read_to_string(&rules_path).expect("read migrated document");
+        assert!(installed.starts_with(prefix), "user prefix bytes must be preserved");
+        assert_eq!(installed.matches(suffix).count(), 1, "user suffix and CRLF must be preserved exactly once");
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->"));
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn legacy_startup_migration_preserves_no_final_newline() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("legacy-startup-no-final-newline");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let legacy_without_final_newline = legacy.trim_end_matches('\n');
+        let original = format!("# User header\n\n{legacy_without_final_newline}");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write document without final newline");
+
+        let codex = resolve_client_target_with_roots(repo, &workspace, "codex", false)
+            .expect("resolve Codex client");
+        preflight_startup_instructions(&workspace, repo, &codex)
+            .expect("legacy no-final-newline block should be recognized");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("refresh contract before startup instructions");
+        install_startup_instructions(&workspace, repo, &codex)
+            .expect("migrate the existing Codex block in place");
+
+        let installed = fs::read_to_string(&rules_path).expect("read migrated document");
+        assert!(installed.starts_with("# User header\n\n"));
+        assert!(!installed.ends_with('\n'), "a no-final-newline source must stay without a final newline");
+        assert!(installed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->"));
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_disconnect_removes_only_owned_block_after_artifact_refresh() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-disconnect");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, current_sha) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let prefix = "# User header\n\n";
+        let suffix = "# User footer\n";
+        let original = format!("{prefix}{legacy}{suffix}");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write stale legacy block");
+        let codex = resolve_client_target_with_roots(repo, &workspace, "codex", false)
+            .expect("resolve Codex client");
+        preflight_startup_instructions(&workspace, repo, &codex)
+            .expect("preflight should identify the hash-only stale block");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("simulate the artifact refresh preceding a later disconnect");
+        let refreshed_artifact: Value = serde_json::from_slice(
+            &fs::read(startup_contract_artifact_path(&workspace)).expect("read refreshed artifact"),
+        )
+        .expect("parse refreshed artifact");
+        assert_eq!(
+            refreshed_artifact["startup_contract"]["startup_execution_gate_enforcement"]["required_task_set_nonempty_when_resume_required"],
+            json!(true)
+        );
+        assert_eq!(
+            refreshed_artifact["startup_contract_sha256"],
+            json!(startup_contract_sha256(&refreshed_artifact["startup_contract"]).expect("recompute refreshed contract SHA"))
+        );
+        assert_eq!(
+            refreshed_artifact["startup_contract_sha256"],
+            json!(current_sha),
+            "the materialized contract must be current, not merely self-consistent"
+        );
+
+        remove_startup_instructions(&workspace, repo, "codex", &codex.target)
+            .expect("disconnect should recognize and remove only the legacy Codex block");
+        let removed = fs::read_to_string(&rules_path).expect("read document after disconnect");
+        assert_eq!(
+            removed,
+            format!("{prefix}\n{suffix}"),
+            "disconnect keeps exact user bytes; the managed closing-line separator intentionally remains"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_disconnect_preserves_crlf_user_bytes_exactly() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-disconnect-crlf");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let prefix = "# User header\r\n\r\n";
+        let suffix = "# User footer\r\n";
+        let original = format!("{prefix}{}{suffix}", legacy.replace('\n', "\r\n"));
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write CRLF legacy block");
+        let codex = resolve_client_target_with_roots(repo, &workspace, "codex", false)
+            .expect("resolve Codex client");
+        preflight_startup_instructions(&workspace, repo, &codex)
+            .expect("CRLF legacy ownership must be recognized before disconnect");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("refresh contract before disconnect revalidation");
+
+        remove_startup_instructions(&workspace, repo, "codex", &codex.target)
+            .expect("disconnect must remove the owned CRLF block");
+        let removed = fs::read_to_string(&rules_path).expect("read CRLF file after disconnect");
+        assert_eq!(removed, format!("{prefix}\r\n{suffix}"));
+        assert!(!removed.contains("AMAI MANAGED STARTUP INSTRUCTIONS"));
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_contract_hash_disconnect_preserves_exact_user_prefix_at_eof() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-contract-hash-disconnect-eof");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let prefix = "# User header\n\n";
+        let original = format!("{prefix}{}", legacy.trim_end_matches('\n'));
+        assert!(!original.ends_with('\n'), "fixture must have no final newline");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write EOF legacy block");
+        let codex = resolve_client_target_with_roots(repo, &workspace, "codex", false)
+            .expect("resolve Codex client");
+        preflight_startup_instructions(&workspace, repo, &codex)
+            .expect("EOF legacy block must be recognized");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("refresh contract before disconnect revalidation");
+
+        remove_startup_instructions(&workspace, repo, "codex", &codex.target)
+            .expect("disconnect must remove only the managed EOF block");
+        let removed = fs::read_to_string(&rules_path).expect("read file after EOF disconnect");
+        assert_eq!(
+            removed, prefix,
+            "EOF removal preserves the user's byte-exact prefix, including its existing newline"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn stale_legacy_codex_disconnect_preserves_foreign_opencode_v3_block() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("stale-legacy-codex-disconnect-foreign-opencode");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (legacy, _, _) = stale_legacy_codex_block_fixture(&workspace, repo);
+        let codex = resolve_client_target_with_roots(repo, &workspace, "codex", false)
+            .expect("resolve Codex client");
+        let opencode = resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        let opencode_block = super::render_client_managed_append_block(&workspace, repo, &opencode)
+            .expect("render foreign OpenCode block");
+        let prefix = "# User header\n\n";
+        let suffix = "# User footer\n";
+        let original = format!("{prefix}{legacy}{opencode_block}{suffix}");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write mixed-client legacy/v3 blocks");
+        preflight_startup_instructions(&workspace, repo, &codex)
+            .expect("different-owner legacy/v3 blocks are allowed");
+        install_startup_contract_artifact(&workspace, repo)
+            .expect("refresh contract before disconnect revalidation");
+
+        remove_startup_instructions(&workspace, repo, "codex", &codex.target)
+            .expect("disconnect must remove only legacy Codex block");
+        let removed = fs::read_to_string(&rules_path).expect("read mixed-client file after disconnect");
+        assert_eq!(removed, format!("{prefix}\n{opencode_block}{suffix}"));
+        assert!(!removed.contains("AMAI MANAGED STARTUP INSTRUCTIONS v2"));
+        assert!(removed.contains("<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=opencode -->"));
+        assert!(removed.contains("# User header"));
+        assert!(removed.contains("# User footer"));
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn startup_block_splice_does_not_duplicate_crlf_at_replacement_boundary() {
+        let existing =
+            "# Before\r\n<!-- AMAI MANAGED STARTUP INSTRUCTIONS v2 -->\r\nold body\r\n<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v2 -->\r\n# After\r\n";
+        let marker = "<!-- AMAI MANAGED STARTUP INSTRUCTIONS v2 -->";
+        let start = existing.find(marker).expect("managed block start");
+        let end_marker = "<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v2 -->";
+        let end = existing.find(end_marker).expect("managed block end") + end_marker.len();
+        let replacement =
+            "<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->\r\nnew body\r\n<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->\r\n";
+
+        let spliced = super::splice_managed_startup_block(
+            existing,
+            start,
+            end,
+            Some(replacement),
+        );
+
+        assert_eq!(
+            spliced,
+            "# Before\r\n<!-- AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->\r\nnew body\r\n<!-- /AMAI MANAGED STARTUP INSTRUCTIONS v3 client=codex -->\r\n# After\r\n"
+        );
+        assert!(!spliced.contains("\r\r\n"));
+    }
+
+
+    #[test]
+    fn client_keyed_startup_markers_require_matching_client_identity() {
+        let malformed = format!(
+            "{}opencode -->\n# Amai continuity startup (OpenCode)\n{}codex -->\n",
+            super::CLIENT_STARTUP_MARKER_PREFIX,
+            super::CLIENT_STARTUP_END_MARKER_PREFIX,
+        );
+        let error = super::managed_startup_blocks(&malformed)
+            .expect_err("start/end client identity mismatch must fail closed");
+        assert!(error.to_string().contains("startup marker generations do not match"));
+
+        let valid = format!(
+            "{}opencode -->\n# Amai continuity startup (OpenCode)\n{}opencode -->\n",
+            super::CLIENT_STARTUP_MARKER_PREFIX,
+            super::CLIENT_STARTUP_END_MARKER_PREFIX,
+        );
+        let parsed = super::managed_startup_blocks(&valid).expect("matching client markers parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].client_key.as_deref(), Some("opencode"));
+        assert_eq!(parsed[0].generation, 3);
+    }
+
+    #[test]
+    fn duplicate_legacy_and_client_keyed_blocks_for_same_client_fail_preflight_without_changes() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("duplicate-legacy-and-client-keyed-startup");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let codex = super::resolve_client_target_with_roots(repo, &workspace, "codex", false)
+            .expect("resolve Codex client");
+        let legacy = render_startup_instructions(
+            &workspace,
+            repo,
+            "Codex",
+            "codex",
+            "codex_agents_snippet",
+        )
+        .expect("render legacy Codex block");
+        let client_keyed = super::render_client_managed_append_block(&workspace, repo, &codex)
+            .expect("render client-keyed Codex block");
+        let original = format!("# User header\n\n{legacy}\n\n{client_keyed}\n# User footer\n");
+        let rules_path = workspace.join("AGENTS.md");
+        fs::write(&rules_path, &original).expect("write duplicate owned blocks");
+
+        let error = super::preflight_startup_instructions(&workspace, repo, &codex)
+            .expect_err("duplicate legacy and client-keyed blocks must fail closed");
+        assert!(error.to_string().contains("both a legacy and client-keyed Amai block"));
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read unchanged rules"),
+            original,
+            "preflight must preserve the ambiguous source file"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup workspace");
+    }
+
+    #[test]
+    fn malformed_or_unowned_legacy_block_fails_preflight_without_file_changes() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = unique_test_dir("client-keyed-startup-preflight-reject");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let opencode = super::resolve_client_target_with_roots(repo, &workspace, "opencode", false)
+            .expect("resolve OpenCode client");
+        let rules_path = workspace.join("AGENTS.md");
+        let original = format!(
+            "# User-owned prefix\n\n{STARTUP_INSTRUCTIONS_MARKER}\nunknown edited content\n{STARTUP_INSTRUCTIONS_END_MARKER}\n# User-owned suffix\n"
+        );
+        fs::write(&rules_path, &original).expect("write unknown legacy block");
+
+        let error = super::preflight_startup_instructions(&workspace, repo, &opencode)
+            .expect_err("unknown legacy ownership must fail closed");
+        assert!(error.to_string().contains("ownership is not uniquely provable"));
+        assert_eq!(
+            fs::read_to_string(&rules_path).expect("read unchanged rules"),
+            original,
+            "preflight must reject before it changes any user or client content"
+        );
+
+        fs::remove_dir_all(&workspace).expect("cleanup test workspace");
     }
 
     #[test]
@@ -7767,7 +11498,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         let startup_path = workspace.join(".openclaw/AGENTS.md");
         fs::write(&startup_path, legacy_rendered).expect("write legacy startup instructions");
 
-        let summary = remove_startup_instructions(&workspace, &target)
+        let summary = remove_startup_instructions(&workspace, repo, "openclaw", &target)
             .expect("remove startup instructions")
             .expect("remove summary");
         assert_eq!(summary.status, "startup_instructions_removed");
@@ -7791,7 +11522,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         )
         .expect("write malformed startup instructions");
 
-        let err = remove_startup_instructions(&workspace, &target)
+        let err = remove_startup_instructions(&workspace, repo, "openclaw", &target)
             .expect_err("malformed managed startup file must fail closed");
         assert!(
             err.to_string().contains(

@@ -51,19 +51,37 @@ async fn connect_bootstrapped_admin(cfg: &AppConfig) -> Result<Client> {
     Ok(db)
 }
 
+pub(crate) struct HandoffPayloadPartsWithDbInput<'a> {
+    pub(crate) db: &'a mut Client,
+    pub(crate) cfg: &'a AppConfig,
+    pub(crate) project_code: &'a str,
+    pub(crate) namespace_code: &'a str,
+    pub(crate) headline: &'a str,
+    pub(crate) next_step: &'a str,
+    pub(crate) details: &'a str,
+    pub(crate) resolve_current_goal: bool,
+    pub(crate) resolved_headlines: &'a [String],
+    pub(crate) resolved_task_ids: &'a [String],
+    pub(crate) promote_active_workline: bool,
+}
+
 pub(crate) async fn handoff_payload_from_parts_with_db(
-    db: &mut Client,
-    cfg: &AppConfig,
-    project_code: &str,
-    namespace_code: &str,
-    headline: &str,
-    next_step: &str,
-    details: &str,
-    resolve_current_goal: bool,
-    resolved_headlines: &[String],
-    resolved_task_ids: &[String],
-    promote_active_workline: bool,
+    input: HandoffPayloadPartsWithDbInput<'_>,
 ) -> Result<Value> {
+    let HandoffPayloadPartsWithDbInput {
+        db,
+        cfg,
+        project_code,
+        namespace_code,
+        headline,
+        next_step,
+        details,
+        resolve_current_goal,
+        resolved_headlines,
+        resolved_task_ids,
+        promote_active_workline,
+    } = input;
+
     let project = postgres::get_project_by_code(db, project_code).await?;
     let namespace =
         match postgres::find_namespace_by_code(db, project.project_id, namespace_code).await? {
@@ -187,8 +205,19 @@ fn compact_project_task_tree_for_startup(tree: &Value) -> Value {
             "archive_candidates_count",
             "nodes_total_source",
             "nodes_preview_count",
+            "sql_nodes_preview_count",
+            "synthetic_nodes_count",
             "edges_preview_count",
+            "edges_total_source",
+            "sql_edges_total",
+            "all_sql_edges_total",
+            "persisted_task_node_edges_preview_count",
+            "sql_parent_edges_preview_count",
+            "projection_only_edges_count",
+            "edge_preview_limited",
+            "node_preview_limited",
             "preview_limited",
+            "edge_storage_lane",
             "validation",
         ],
     );
@@ -289,6 +318,12 @@ fn compact_project_task_ledger_for_startup(ledger: &Value) -> Value {
             "storage_lane",
             "sql_nodes_total",
             "sql_events_total",
+            "sql_edges_total",
+            "all_sql_edges_total",
+            "persisted_task_node_edges_preview_count",
+            "edge_preview_limited",
+            "node_preview_limited",
+            "edge_storage_lane",
             "entries_count_source",
             "entries_preview_count",
             "preview_limited",
@@ -405,11 +440,13 @@ fn normalized_optional_char_count_json(value: Option<&str>) -> Value {
         .unwrap_or(Value::Null)
 }
 
+#[cfg(test)]
 fn format_startup_surface_label(path: &str, mode: Option<&str>) -> String {
     let mode = optional_non_empty_text(mode).unwrap_or("ещё нет данных");
     format!("Startup surface: {path} ({mode})")
 }
 
+#[cfg(test)]
 fn format_compact_restore_prompt_text(prompt_text: Option<&str>) -> &str {
     optional_non_empty_text(prompt_text).unwrap_or("ещё нет данных")
 }
@@ -439,6 +476,7 @@ fn append_working_state_warning_to_message(base_message: &str, write_status: &Va
     }
 }
 
+#[cfg(test)]
 fn format_reply_prefix_for_human(reply_prefix: Option<&str>) -> String {
     optional_non_empty_text(reply_prefix)
         .unwrap_or("ещё нет данных")
@@ -594,15 +632,14 @@ pub(crate) fn compact_working_state_restore_for_startup_output(restore: &Value) 
     }
     if let Some(authoritative_event_id) =
         restore["state_lineage"]["authoritative_event_id"].as_str()
+        && !authoritative_event_id.is_empty()
     {
-        if !authoritative_event_id.is_empty() {
-            compact.insert(
-                "state_lineage".to_string(),
-                json!({
-                    "authoritative_event_id": authoritative_event_id,
-                }),
-            );
-        }
+        compact.insert(
+            "state_lineage".to_string(),
+            json!({
+                "authoritative_event_id": authoritative_event_id,
+            }),
+        );
     }
     Value::Object(compact)
 }
@@ -1094,7 +1131,7 @@ pub async fn print_startup(cfg: &AppConfig, args: &ContinuityStartupArgs) -> Res
     let db = connect_bootstrapped_admin(cfg).await?;
     let context = load_startup_context(&db, args).await?;
     if args.runtime_state_json {
-        let _ = startup_payload_with_context(&db, &context, args).await?;
+        let _ = startup_payload_with_context(&db, &context).await?;
         let repo_root = canonical_path(Path::new(&context.project.repo_root))?;
         let audit = inspect_startup_runtime_state(&repo_root)?;
         let artifact_payload = load_startup_runtime_state_artifact(&repo_root)?;
@@ -1108,7 +1145,7 @@ pub async fn print_startup(cfg: &AppConfig, args: &ContinuityStartupArgs) -> Res
         return Ok(());
     }
     if args.json {
-        let payload = startup_payload_with_context(&db, &context, args).await?;
+        let payload = startup_payload_with_context(&db, &context).await?;
         persist_startup_runtime_state_artifact(Path::new(&context.project.repo_root), &payload)?;
         if args.internal_raw_json {
             println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -1129,16 +1166,6 @@ pub async fn print_startup(cfg: &AppConfig, args: &ContinuityStartupArgs) -> Res
         &startup_handoff_summary,
         effective_restore.as_ref(),
     );
-    token_budget::record_continuity_restore_observed_event(
-        &db,
-        &context.project.code,
-        &context.namespace.code,
-        chat_start_restore["chat_start_restore"]["prompt_text"]
-            .as_str()
-            .unwrap_or_default(),
-        &args.token_source_kind,
-    )
-    .await?;
     let startup_payload = build_continuity_startup_payload(
         &startup_handoff_summary,
         &context,
@@ -1266,7 +1293,7 @@ pub async fn print_startup(cfg: &AppConfig, args: &ContinuityStartupArgs) -> Res
 pub async fn startup_payload(cfg: &AppConfig, args: &ContinuityStartupArgs) -> Result<Value> {
     let db = connect_bootstrapped_admin(cfg).await?;
     let context = load_startup_context(&db, args).await?;
-    startup_payload_with_context(&db, &context, args).await
+    startup_payload_with_context(&db, &context).await
 }
 
 pub(crate) async fn startup_payload_preview(
@@ -1278,54 +1305,11 @@ pub(crate) async fn startup_payload_preview(
     startup_runtime_audit_probe_payload_with_context(&db, &context, args).await
 }
 
-#[derive(Clone, Copy)]
-struct StartupPayloadBuildOptions {
-    refresh_same_thread_execctl_active_lease: bool,
-    record_restore_observed_event: bool,
-    persist_runtime_artifact: bool,
-}
-
-fn prepare_continuity_restore_observed_resources(
-    context: &ContinuityStartupContext,
-) -> Result<ContinuityRestoreObservedResources> {
-    prepare_continuity_restore_observed_resources_for_repo_root(Path::new(
-        &context.project.repo_root,
-    ))
-}
-
-fn prepare_continuity_restore_observed_resources_for_repo_root(
-    repo_root: &Path,
-) -> Result<ContinuityRestoreObservedResources> {
-    let repo_root = repo_root.to_path_buf();
-    let token_budget_config = token_budget::continuity_restore_observed_config(&repo_root)?;
-    let tokenizer_name = token_budget_config.measurement.tokenizer.clone();
-    let tokenizer_prewarm = tokio::task::spawn_blocking(move || {
-        token_budget::prewarm_shared_tokenizer(&tokenizer_name)
-    });
-    Ok(ContinuityRestoreObservedResources {
-        repo_root,
-        token_budget_config,
-        tokenizer_prewarm,
-    })
-}
-
 async fn startup_payload_with_context(
     db: &Client,
     context: &ContinuityStartupContext,
-    args: &ContinuityStartupArgs,
 ) -> Result<Value> {
-    startup_payload_with_context_and_resources(
-        db,
-        context,
-        args,
-        None,
-        StartupPayloadBuildOptions {
-            refresh_same_thread_execctl_active_lease: true,
-            record_restore_observed_event: true,
-            persist_runtime_artifact: true,
-        },
-    )
-    .await
+    startup_payload_with_context_and_options(db, context, true, true).await
 }
 
 const STARTUP_RUNTIME_AUDIT_PROBE_HEADLINE: &str = "startup_runtime_audit_probe";
@@ -1752,19 +1736,18 @@ async fn effective_startup_restore(
     }
 }
 
-async fn startup_payload_with_context_and_resources(
+async fn startup_payload_with_context_and_options(
     db: &Client,
     context: &ContinuityStartupContext,
-    args: &ContinuityStartupArgs,
-    resources: Option<ContinuityRestoreObservedResources>,
-    options: StartupPayloadBuildOptions,
+    refresh_same_thread_execctl_active_lease: bool,
+    persist_runtime_artifact: bool,
 ) -> Result<Value> {
     let total_started = Instant::now();
     let step_started = Instant::now();
     let (effective_restore, startup_handoff_summary) = reconcile_startup_working_contour(
         db,
         context,
-        options.refresh_same_thread_execctl_active_lease,
+        refresh_same_thread_execctl_active_lease,
     )
     .await?;
     continuity_profile_log(
@@ -1791,40 +1774,6 @@ async fn startup_payload_with_context_and_resources(
             context.project.code, context.namespace.code
         ),
     );
-    if options.record_restore_observed_event {
-        let ContinuityRestoreObservedResources {
-            repo_root,
-            token_budget_config,
-            tokenizer_prewarm,
-        } = match resources {
-            Some(resources) => resources,
-            None => prepare_continuity_restore_observed_resources(context)?,
-        };
-        let step_started = Instant::now();
-        tokenizer_prewarm
-            .await
-            .context("failed to join continuity restore tokenizer prewarm task")??;
-        token_budget::record_continuity_restore_observed_event_with_config(
-            db,
-            &context.project.code,
-            &context.namespace.code,
-            chat_start_restore["chat_start_restore"]["prompt_text"]
-                .as_str()
-                .unwrap_or_default(),
-            &args.token_source_kind,
-            &repo_root,
-            &token_budget_config,
-        )
-        .await?;
-        continuity_profile_log(
-            "startup_payload_with_context.record_continuity_restore_observed_event",
-            step_started.elapsed().as_millis(),
-            &format!(
-                "project={} namespace={}",
-                context.project.code, context.namespace.code
-            ),
-        );
-    }
     let step_started = Instant::now();
     let payload = build_continuity_startup_payload(
         &startup_handoff_summary,
@@ -1840,7 +1789,7 @@ async fn startup_payload_with_context_and_resources(
             context.project.code, context.namespace.code
         ),
     );
-    if options.persist_runtime_artifact {
+    if persist_runtime_artifact {
         let step_started = Instant::now();
         persist_startup_runtime_state_artifact(Path::new(&context.project.repo_root), &payload)?;
         continuity_profile_log(
@@ -1938,6 +1887,8 @@ fn compact_startup_runtime_startup_next_action(action: &Value) -> Value {
             "preserves_return_obligation",
             "required_task_set",
             "required_task_set_summary",
+            "required_task_refs",
+            "required_task_refs_integrity",
         ],
     );
     let action_bundle = compact_startup_runtime_startup_action_bundle(&action["action_bundle"]);
@@ -1961,6 +1912,12 @@ fn compact_startup_runtime_summary_startup_execution_gate(gate: &Value) -> Value
             "required_task_set_count",
             "required_task_set_present",
             "must_preserve_required_task_set",
+            "required_task_refs_count",
+            "required_task_refs_present",
+            "required_task_refs_integrity_status",
+            "required_task_refs_graph_validation_status",
+            "must_preserve_required_task_refs",
+            "required_return_worklist_nonempty",
             "lease_owner_state",
             "must_follow_startup_next_action",
             "unrelated_work_allowed",
@@ -1983,6 +1940,12 @@ fn compact_startup_state_cli_startup_execution_gate(gate: &Value) -> Value {
             "required_task_set_count",
             "required_task_set_present",
             "must_preserve_required_task_set",
+            "required_task_refs_count",
+            "required_task_refs_present",
+            "required_task_refs_integrity_status",
+            "required_task_refs_graph_validation_status",
+            "must_preserve_required_task_refs",
+            "required_return_worklist_nonempty",
             "must_follow_startup_next_action",
             "unrelated_work_allowed",
             "must_read_prompt_text_before_reply",
@@ -2021,6 +1984,9 @@ fn compact_startup_runtime_execctl_active_lease(
         &[
             "lease_version",
             "lease_owner_state",
+            "lease_owner_state_scope",
+            "lease_thread_binding_state",
+            "current_thread_id",
             "lease_state",
             "source_event_id",
             "source_kind",
@@ -2029,6 +1995,13 @@ fn compact_startup_runtime_execctl_active_lease(
             "storage_lane",
         ],
     );
+    // Preserve the distinction between an explicit SQL NULL and a field omitted by
+    // a compact serializer; these are needed to diagnose native-thread/lease binds.
+    for field in ["owner_session_id", "owner_thread_id", "agent_scope"] {
+        if let Some(value) = lease.get(field) {
+            compact.insert(field.to_string(), value.clone());
+        }
+    }
     if let Some(authoritative_event_id) = authoritative_event_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2259,7 +2232,7 @@ pub(crate) async fn restore_payload_with_db(
     db: &Client,
     args: &ContinuityStartupArgs,
 ) -> Result<Value> {
-    let context = load_startup_context(&db, args).await?;
+    let context = load_startup_context(db, args).await?;
     let (effective_restore, startup_handoff_summary) =
         reconcile_startup_working_contour(db, &context, true).await?;
     let restore = effective_restore.ok_or_else(|| {
@@ -2310,7 +2283,7 @@ fn build_continuity_startup_payload(
         .as_str()
         .and_then(normalize_next_step_value)
         .unwrap_or_else(|| "ещё нет данных".to_string());
-    let compact_start_headline = compact_prompt_fragment(&start_headline, 64);
+    let compact_start_headline = compact_prompt_fragment(start_headline, 64);
     let compact_start_next_step = compact_prompt_fragment(&start_next_step, 80);
     let continuity_source_mode = context.continuity["continuity_source_mode"].as_str();
     let continuity_source_namespace_code = context.continuity["continuity_source_namespace_code"]
@@ -2767,41 +2740,6 @@ pub async fn print_answer(cfg: &AppConfig, args: &ContinuityAnswerArgs) -> Resul
     } else {
         1
     };
-    if continuity_answer_requires_live_reply_gate(&args.startup.token_source_kind) {
-        let client_budget_guard =
-            token_budget::collect_live_current_session_budget_guard(&db, restore.as_ref()).await?;
-        if client_budget_guard_blocks_reply(&client_budget_guard) {
-            let blocking_reply_contract =
-                client_budget_guard["reply_execution_gate"]["blocking_reply_contract"].clone();
-            let blocked_reply_text = blocking_reply_contract["template"]
-                .as_str()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or(working_state::CLIENT_BUDGET_BLOCKING_REPLY_TEMPLATE)
-                .to_string();
-            if args.startup.json {
-                let payload = build_blocked_continuity_answer_payload(
-                    &project,
-                    &namespace,
-                    &handoff_summary,
-                    restore.as_ref(),
-                    &intent,
-                    args.question.as_deref(),
-                    chat_reference.as_deref(),
-                    at_time_rfc3339.as_deref(),
-                    messages_count,
-                    include_chat_messages,
-                    previous_chat_offset,
-                    &blocked_reply_text,
-                    &client_budget_guard,
-                    &args.startup.token_source_kind,
-                )?;
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                println!("{blocked_reply_text}");
-            }
-            return Ok(());
-        }
-    }
     let answer_text = render_direct_answer(
         &handoff_summary,
         restore.as_ref(),
@@ -2811,21 +2749,21 @@ pub async fn print_answer(cfg: &AppConfig, args: &ContinuityAnswerArgs) -> Resul
         previous_chat_offset,
     );
     if args.startup.json {
-        let payload = build_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff_summary,
-            restore.as_ref(),
-            chat_tail.as_ref(),
-            &intent,
-            args.question.as_deref(),
-            chat_reference.as_deref(),
-            at_time_rfc3339.as_deref(),
+        let payload = build_continuity_answer_payload(ContinuityAnswerPayloadInput {
+            project: &project,
+            namespace: &namespace,
+            handoff_summary: &handoff_summary,
+            restore: restore.as_ref(),
+            chat_tail: chat_tail.as_ref(),
+            intent: &intent,
+            question: args.question.as_deref(),
+            chat_reference: chat_reference.as_deref(),
+            at_time_rfc3339: at_time_rfc3339.as_deref(),
             messages_count,
             include_chat_messages,
             previous_chat_offset,
-            &answer_text,
-        )?;
+            answer_text: &answer_text,
+        })?;
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!("{answer_text}");
@@ -2841,36 +2779,36 @@ pub async fn capture_handoff(cfg: &AppConfig, args: &ContinuityHandoffArgs) -> R
 
 pub async fn handoff_payload(cfg: &AppConfig, args: &ContinuityHandoffArgs) -> Result<Value> {
     let details = read_optional_details_file(args.details_file.as_ref())?;
-    handoff_payload_from_parts(
+    handoff_payload_from_parts(HandoffPayloadPartsInput {
         cfg,
-        &args.project,
-        &args.namespace,
-        &args.headline,
-        &args.next_step,
-        &details,
-        args.resolve_current_goal,
-        &args.resolved_headlines,
-        &args.resolved_task_ids,
-        args.promote_active_workline,
-    )
+        project_code: &args.project,
+        namespace_code: &args.namespace,
+        headline: &args.headline,
+        next_step: &args.next_step,
+        details: &details,
+        resolve_current_goal: args.resolve_current_goal,
+        resolved_headlines: &args.resolved_headlines,
+        resolved_task_ids: &args.resolved_task_ids,
+        promote_active_workline: args.promote_active_workline,
+    })
     .await
 }
 
-pub async fn handoff_payload_from_parts(
-    cfg: &AppConfig,
-    project_code: &str,
-    namespace_code: &str,
-    headline: &str,
-    next_step: &str,
-    details: &str,
-    resolve_current_goal: bool,
-    resolved_headlines: &[String],
-    resolved_task_ids: &[String],
-    promote_active_workline: bool,
-) -> Result<Value> {
-    let mut db = connect_bootstrapped_admin(cfg).await?;
-    handoff_payload_from_parts_with_db(
-        &mut db,
+pub(crate) struct HandoffPayloadPartsInput<'a> {
+    pub(crate) cfg: &'a AppConfig,
+    pub(crate) project_code: &'a str,
+    pub(crate) namespace_code: &'a str,
+    pub(crate) headline: &'a str,
+    pub(crate) next_step: &'a str,
+    pub(crate) details: &'a str,
+    pub(crate) resolve_current_goal: bool,
+    pub(crate) resolved_headlines: &'a [String],
+    pub(crate) resolved_task_ids: &'a [String],
+    pub(crate) promote_active_workline: bool,
+}
+
+pub async fn handoff_payload_from_parts(input: HandoffPayloadPartsInput<'_>) -> Result<Value> {
+    let HandoffPayloadPartsInput {
         cfg,
         project_code,
         namespace_code,
@@ -2881,7 +2819,22 @@ pub async fn handoff_payload_from_parts(
         resolved_headlines,
         resolved_task_ids,
         promote_active_workline,
-    )
+    } = input;
+
+    let mut db = connect_bootstrapped_admin(cfg).await?;
+    handoff_payload_from_parts_with_db(HandoffPayloadPartsWithDbInput {
+        db: &mut db,
+        cfg,
+        project_code,
+        namespace_code,
+        headline,
+        next_step,
+        details,
+        resolve_current_goal,
+        resolved_headlines,
+        resolved_task_ids,
+        promote_active_workline,
+    })
     .await
 }
 
@@ -3081,10 +3034,9 @@ pub async fn client_budget_target(
     println!("Live client-budget guard: {status_label}");
     if let Some(reply_prefix) =
         payload["client_budget_target_update"]["client_budget_guard"]["reply_prefix"].as_str()
+        && !reply_prefix.trim().is_empty()
     {
-        if !reply_prefix.trim().is_empty() {
-            println!("Текущий reply prefix: {reply_prefix}");
-        }
+        println!("Текущий reply prefix: {reply_prefix}");
     }
     if let Some(exact_chat_command) =
         payload["client_budget_target_update"]["operator_notice"]["exact_chat_command"].as_str()
@@ -3164,6 +3116,7 @@ pub async fn rotate_chat(cfg: &AppConfig, args: &ContinuityRotateChatArgs) -> Re
                         "rendered_transcript_files": Value::Null,
                     }),
                     handoff_summary: handoff_summary.clone(),
+                    #[cfg(test)]
                     startup_handoff_summary: authoritative_startup_handoff_summary(
                         restore
                             .as_ref()
@@ -3188,7 +3141,7 @@ pub async fn rotate_chat(cfg: &AppConfig, args: &ContinuityRotateChatArgs) -> Re
         || client_budget_guard["should_rotate_chat_soon"].as_bool() == Some(true);
     if !should_rotate_chat && !args.force {
         let status_label = display_client_budget_status_label(&client_budget_guard)
-            .unwrap_or_else(|| Cow::Borrowed("guard не требует rotate"));
+            .unwrap_or(Cow::Borrowed("guard не требует rotate"));
         bail!(
             "client-budget rotate helper refused because guard is not active: {status_label}; pass --force only if you intentionally want to rotate despite clear guard"
         );
@@ -3606,7 +3559,6 @@ async fn capture_handoff_payload(
     let details = details.to_string();
     let resolved_headlines = resolved_headlines.to_vec();
     let resolved_task_ids = resolved_task_ids.to_vec();
-    let promote_active_workline = promote_active_workline;
     let acquire_error = format!(
         "failed to acquire continuity execctl advisory lock for {}:{}:{}",
         project.code, namespace.code, agent_scope
@@ -3778,7 +3730,7 @@ async fn capture_handoff_payload_locked(
     });
     let handoff_source_event_id =
         working_state::record_handoff_event_with_previous_restore_contract(
-            &db,
+            db,
             &project,
             &namespace,
             &headline,
@@ -3802,7 +3754,7 @@ async fn capture_handoff_payload_locked(
             "captured_at_epoch_ms": captured_at_epoch_ms,
         });
         let _ = postgres::insert_observability_snapshot(
-            &db,
+            db,
             "continuity_handoff",
             &observability_payload,
         )
@@ -3850,21 +3802,39 @@ async fn continuity_handoff_document_index_refresh_due(
     ))
 }
 
-fn build_continuity_answer_payload(
-    project: &ProjectRecord,
-    namespace: &NamespaceRecord,
-    handoff_summary: &Value,
-    restore: Option<&Value>,
-    chat_tail: Option<&codex_threads::ChatTail>,
-    intent: &str,
-    question: Option<&str>,
-    chat_reference: Option<&str>,
-    at_time_rfc3339: Option<&str>,
+struct ContinuityAnswerPayloadInput<'a> {
+    project: &'a ProjectRecord,
+    namespace: &'a NamespaceRecord,
+    handoff_summary: &'a Value,
+    restore: Option<&'a Value>,
+    chat_tail: Option<&'a codex_threads::ChatTail>,
+    intent: &'a str,
+    question: Option<&'a str>,
+    chat_reference: Option<&'a str>,
+    at_time_rfc3339: Option<&'a str>,
     messages_count: usize,
     include_chat_messages: bool,
     previous_chat_offset: usize,
-    answer_text: &str,
-) -> Result<Value> {
+    answer_text: &'a str,
+}
+
+fn build_continuity_answer_payload(input: ContinuityAnswerPayloadInput<'_>) -> Result<Value> {
+    let ContinuityAnswerPayloadInput {
+        project,
+        namespace,
+        handoff_summary,
+        restore,
+        chat_tail,
+        intent,
+        question,
+        chat_reference,
+        at_time_rfc3339,
+        messages_count,
+        include_chat_messages,
+        previous_chat_offset,
+        answer_text,
+    } = input;
+
     let probe = build_continuity_answer_probe(
         handoff_summary,
         chat_tail,
@@ -3944,22 +3914,43 @@ fn client_budget_guard_blocks_reply(guard: &Value) -> bool {
     working_state::client_budget_guard_blocks_reply(guard)
 }
 
-fn build_blocked_continuity_answer_payload(
-    project: &ProjectRecord,
-    namespace: &NamespaceRecord,
-    handoff_summary: &Value,
-    restore: Option<&Value>,
-    intent: &str,
-    question: Option<&str>,
-    chat_reference: Option<&str>,
-    at_time_rfc3339: Option<&str>,
+struct BlockedContinuityAnswerPayloadInput<'a> {
+    project: &'a ProjectRecord,
+    namespace: &'a NamespaceRecord,
+    handoff_summary: &'a Value,
+    restore: Option<&'a Value>,
+    intent: &'a str,
+    question: Option<&'a str>,
+    chat_reference: Option<&'a str>,
+    at_time_rfc3339: Option<&'a str>,
     messages_count: usize,
     include_chat_messages: bool,
     previous_chat_offset: usize,
-    answer_text: &str,
-    client_budget_guard: &Value,
-    token_source_kind: &str,
+    answer_text: &'a str,
+    client_budget_guard: &'a Value,
+    token_source_kind: &'a str,
+}
+
+fn build_blocked_continuity_answer_payload(
+    input: BlockedContinuityAnswerPayloadInput<'_>,
 ) -> Result<Value> {
+    let BlockedContinuityAnswerPayloadInput {
+        project,
+        namespace,
+        handoff_summary,
+        restore,
+        intent,
+        question,
+        chat_reference,
+        at_time_rfc3339,
+        messages_count,
+        include_chat_messages,
+        previous_chat_offset,
+        answer_text,
+        client_budget_guard,
+        token_source_kind,
+    } = input;
+
     let restore_node = restore.map(|value| &value["working_state_restore"]);
     let included_reasons_summary = restore_node.and_then(|value| {
         continuity_decision_trace_summary(Some(&value["latest_decision_trace"]), "included")
@@ -5264,31 +5255,32 @@ async fn load_startup_context_with_options(
             namespace.code
         ));
     }
-    let (handoff_summary, restore, startup_handoff_summary) = if materialize_startup_handoff_summary
-    {
-        let startup_handoff_summary = authoritative_startup_handoff_summary(
-            restore
-                .as_ref()
-                .map(|value| &value["working_state_restore"]),
-            &handoff_summary,
-        );
-        (handoff_summary, restore, startup_handoff_summary)
-    } else {
-        let sanitized_handoff_summary =
-            sanitize_handoff_summary_for_startup_audit_preview(&handoff_summary);
-        let sanitized_restore = sanitize_restore_for_startup_audit_preview(restore);
-        (
-            sanitized_handoff_summary.clone(),
-            sanitized_restore,
-            sanitized_handoff_summary,
-        )
-    };
+    let (handoff_summary, restore, _startup_handoff_summary) =
+        if materialize_startup_handoff_summary {
+            let startup_handoff_summary = authoritative_startup_handoff_summary(
+                restore
+                    .as_ref()
+                    .map(|value| &value["working_state_restore"]),
+                &handoff_summary,
+            );
+            (handoff_summary, restore, startup_handoff_summary)
+        } else {
+            let sanitized_handoff_summary =
+                sanitize_handoff_summary_for_startup_audit_preview(&handoff_summary);
+            let sanitized_restore = sanitize_restore_for_startup_audit_preview(restore);
+            (
+                sanitized_handoff_summary.clone(),
+                sanitized_restore,
+                sanitized_handoff_summary,
+            )
+        };
     Ok(ContinuityStartupContext {
         project,
         namespace,
         continuity,
         handoff_summary,
-        startup_handoff_summary,
+        #[cfg(test)]
+        startup_handoff_summary: _startup_handoff_summary,
         restore,
     })
 }
@@ -5533,6 +5525,12 @@ fn build_chat_start_restore(
     let required_task_set = restore_node
         .filter(|value| value["required_task_set"].is_array())
         .map(|value| value["required_task_set"].clone());
+    let required_task_refs = restore_node
+        .filter(|value| value["required_task_refs"].is_array())
+        .map(|value| value["required_task_refs"].clone());
+    let required_task_refs_integrity = restore_node
+        .filter(|value| value["required_task_refs_integrity"].is_object())
+        .map(|value| value["required_task_refs_integrity"].clone());
     let required_task_set_summary = restore_node
         .and_then(|value| value["required_task_set_summary"].as_str())
         .and_then(|value| optional_non_empty_text(Some(value)))
@@ -5594,6 +5592,8 @@ fn build_chat_start_restore(
             "required_return_task": required_return_task,
             "required_task_set": required_task_set,
             "required_task_set_summary": required_task_set_summary,
+            "required_task_refs": required_task_refs,
+            "required_task_refs_integrity": required_task_refs_integrity,
             "project_task_tree": project_task_tree,
             "project_task_tree_summary": project_task_tree_summary,
             "project_task_ledger": project_task_ledger,
@@ -5704,7 +5704,7 @@ fn default_startup_next_action(
         .as_str()
         .and_then(|value| optional_non_empty_text(Some(value)));
     let required_task_set_next_step = required_task_set
-        .get(0)
+        .first()
         .and_then(|item| item.as_str())
         .and_then(|value| optional_non_empty_text(Some(value)));
     let _ = project;
@@ -5765,13 +5765,12 @@ fn summarize_startup_next_action(value: &Value) -> Option<String> {
         .map(normalize_client_budget_advisory_text)
         .unwrap_or_else(|| "ещё нет данных".to_string());
     let mut summary = format!("{action_kind}: {headline} -> {next_step}");
-    if action_kind == "honor_required_task_set" {
-        if let Some(task_summary) = value["required_task_set_summary"]
+    if action_kind == "honor_required_task_set"
+        && let Some(task_summary) = value["required_task_set_summary"]
             .as_str()
             .and_then(|item| optional_non_empty_text(Some(item)))
-        {
-            summary.push_str(&format!(" ({})", compact_prompt_fragment(task_summary, 72)));
-        }
+    {
+        summary.push_str(&format!(" ({})", compact_prompt_fragment(task_summary, 72)));
     }
     Some(summary)
 }
@@ -6580,7 +6579,7 @@ fn continuity_handoff_promotion_contract_from_details(details: &str) -> Option<&
     })
 }
 
-fn continuity_handoff_promotion_contract<'a>(root: &'a Value) -> Option<&'a str> {
+fn continuity_handoff_promotion_contract(root: &Value) -> Option<&str> {
     root["promotion_contract"]
         .as_str()
         .map(str::trim)
@@ -6844,12 +6843,12 @@ fn parse_rendered_transcripts(text: &str) -> Vec<PathBuf> {
             }
         } else if let Some(end) = start {
             let start_index = prefix.len();
-            if line.len() > start_index && end > start_index {
-                if let Some(path) =
+            if line.len() > start_index
+                && end > start_index
+                && let Some(path) =
                     optional_non_empty_text(Some(&line.trim_start()[start_index..end]))
-                {
-                    paths.push(PathBuf::from(path));
-                }
+            {
+                paths.push(PathBuf::from(path));
             }
         }
     }
@@ -7029,19 +7028,13 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
-fn shell_join_command(args: &[&str]) -> String {
-    args.iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ContinuityStartupContext, StartupRuntimeStateAudit, authoritative_startup_handoff_summary,
-        build_blocked_continuity_answer_payload, build_chat_start_restore,
-        build_continuity_answer_payload, build_continuity_canonical_eval,
+        BlockedContinuityAnswerPayloadInput, ContinuityAnswerPayloadInput,
+        ContinuityStartupContext, HandoffPayloadPartsWithDbInput, StartupRuntimeStateAudit,
+        authoritative_startup_handoff_summary, build_blocked_continuity_answer_payload,
+        build_chat_start_restore, build_continuity_answer_payload, build_continuity_canonical_eval,
         build_continuity_restore_payload, build_continuity_startup_payload,
         build_startup_runtime_state_artifact, build_startup_runtime_state_cli_json,
         client_budget_guard_blocks_reply, compact_startup_runtime_execctl_resume_obligation,
@@ -7108,7 +7101,9 @@ mod tests {
                     // SAFETY: these integration-style tests load the local Amai
                     // database environment before opening a connection.
                     unsafe {
-                        std::env::set_var(key.trim(), value.trim_matches('"'));
+                        if std::env::var_os(key.trim()).is_none() {
+                            std::env::set_var(key.trim(), value.trim_matches('"'));
+                        }
                     }
                 }
             }
@@ -7659,19 +7654,19 @@ mod tests {
         postgres::bootstrap_schema(&handoff_db, &cfg)
             .await
             .expect("handoff schema");
-        super::handoff_payload_from_parts_with_db(
-            &mut handoff_db,
-            &cfg,
-            &project.code,
-            &namespace.code,
-            "Older line",
-            "Keep the stale restore around for the test.",
-            "Older startup line before a newer handoff lands.",
-            false,
-            &[],
-            &[],
-            false,
-        )
+        super::handoff_payload_from_parts_with_db(HandoffPayloadPartsWithDbInput {
+            db: &mut handoff_db,
+            cfg: &cfg,
+            project_code: &project.code,
+            namespace_code: &namespace.code,
+            headline: "Older line",
+            next_step: "Keep the stale restore around for the test.",
+            details: "Older startup line before a newer handoff lands.",
+            resolve_current_goal: false,
+            resolved_headlines: &[],
+            resolved_task_ids: &[],
+            promote_active_workline: false,
+        })
         .await
         .expect("older handoff");
 
@@ -7686,19 +7681,19 @@ mod tests {
             .expect("stale authoritative event id")
             .to_string();
 
-        super::handoff_payload_from_parts_with_db(
-            &mut handoff_db,
-            &cfg,
-            &project.code,
-            &namespace.code,
-            "Newer live line",
-            "Rebuild restore before startup prompt materializes.",
-            "Newer handoff that startup must see immediately.\npromotion_contract: operator_redirect",
-            false,
-            &[],
-            &[],
-            true,
-        )
+        super::handoff_payload_from_parts_with_db(HandoffPayloadPartsWithDbInput {
+        db: &mut handoff_db,
+        cfg: &cfg,
+        project_code: &project.code,
+        namespace_code: &namespace.code,
+        headline: "Newer live line",
+        next_step: "Rebuild restore before startup prompt materializes.",
+        details: "Newer handoff that startup must see immediately.\npromotion_contract: operator_redirect",
+        resolve_current_goal: false,
+        resolved_headlines: &[],
+        resolved_task_ids: &[],
+        promote_active_workline: true,
+    })
         .await
         .expect("newer handoff");
 
@@ -7822,19 +7817,19 @@ mod tests {
             .await
             .expect("handoff schema");
 
-        super::handoff_payload_from_parts_with_db(
-            &mut handoff_db,
-            &cfg,
-            &project.code,
-            &namespace.code,
-            "Same line",
-            "Same step",
-            "First handoff for same-text reconcile test.",
-            false,
-            &[],
-            &[],
-            false,
-        )
+        super::handoff_payload_from_parts_with_db(HandoffPayloadPartsWithDbInput {
+            db: &mut handoff_db,
+            cfg: &cfg,
+            project_code: &project.code,
+            namespace_code: &namespace.code,
+            headline: "Same line",
+            next_step: "Same step",
+            details: "First handoff for same-text reconcile test.",
+            resolve_current_goal: false,
+            resolved_headlines: &[],
+            resolved_task_ids: &[],
+            promote_active_workline: false,
+        })
         .await
         .expect("older handoff");
 
@@ -7849,19 +7844,19 @@ mod tests {
             .expect("stale authoritative event id")
             .to_string();
 
-        super::handoff_payload_from_parts_with_db(
-            &mut handoff_db,
-            &cfg,
-            &project.code,
-            &namespace.code,
-            "Same line",
-            "Same step",
-            "Second handoff with the same human text but a newer event identity.\npromotion_contract: operator_redirect",
-            false,
-            &[],
-            &[],
-            true,
-        )
+        super::handoff_payload_from_parts_with_db(HandoffPayloadPartsWithDbInput {
+        db: &mut handoff_db,
+        cfg: &cfg,
+        project_code: &project.code,
+        namespace_code: &namespace.code,
+        headline: "Same line",
+        next_step: "Same step",
+        details: "Second handoff with the same human text but a newer event identity.\npromotion_contract: operator_redirect",
+        resolve_current_goal: false,
+        resolved_headlines: &[],
+        resolved_task_ids: &[],
+        promote_active_workline: true,
+    })
         .await
         .expect("newer same-text handoff");
 
@@ -8046,21 +8041,21 @@ mod tests {
             }
         });
         let answer = render_direct_answer(&handoff, Some(&restore), None, "last_chat", None, 1);
-        let payload = build_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff,
-            Some(&restore),
-            None,
-            "last_chat",
-            Some("на чем остановились"),
-            None,
-            None,
-            2,
-            false,
-            1,
-            &answer,
-        )
+        let payload = build_continuity_answer_payload(ContinuityAnswerPayloadInput {
+            project: &project,
+            namespace: &namespace,
+            handoff_summary: &handoff,
+            restore: Some(&restore),
+            chat_tail: None,
+            intent: "last_chat",
+            question: Some("на чем остановились"),
+            chat_reference: None,
+            at_time_rfc3339: None,
+            messages_count: 2,
+            include_chat_messages: false,
+            previous_chat_offset: 1,
+            answer_text: &answer,
+        })
         .expect("payload");
         assert_eq!(
             payload["continuity_answer"]["canonical_eval"]["verdict_counts"]["recovered_useful"]
@@ -8116,21 +8111,21 @@ mod tests {
         };
         let answer =
             render_direct_answer(&handoff, None, Some(&chat_tail), "previous_chat", None, 1);
-        let payload = build_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff,
-            None,
-            Some(&chat_tail),
-            "previous_chat",
-            Some("что было в прошлом чате"),
-            Some("previous"),
-            None,
-            2,
-            true,
-            1,
-            &answer,
-        )
+        let payload = build_continuity_answer_payload(ContinuityAnswerPayloadInput {
+            project: &project,
+            namespace: &namespace,
+            handoff_summary: &handoff,
+            restore: None,
+            chat_tail: Some(&chat_tail),
+            intent: "previous_chat",
+            question: Some("что было в прошлом чате"),
+            chat_reference: Some("previous"),
+            at_time_rfc3339: None,
+            messages_count: 2,
+            include_chat_messages: true,
+            previous_chat_offset: 1,
+            answer_text: &answer,
+        })
         .expect("payload");
         assert_eq!(
             payload["continuity_answer"]["canonical_eval"]["verdict_counts"]["recovered_useful"]
@@ -8180,21 +8175,21 @@ mod tests {
             }],
         };
 
-        let payload = build_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff,
-            None,
-            Some(&chat_tail),
-            "previous_chat",
-            Some("что было в прошлом чате"),
-            Some("previous"),
-            None,
-            2,
-            true,
-            1,
-            "answer",
-        )
+        let payload = build_continuity_answer_payload(ContinuityAnswerPayloadInput {
+            project: &project,
+            namespace: &namespace,
+            handoff_summary: &handoff,
+            restore: None,
+            chat_tail: Some(&chat_tail),
+            intent: "previous_chat",
+            question: Some("что было в прошлом чате"),
+            chat_reference: Some("previous"),
+            at_time_rfc3339: None,
+            messages_count: 2,
+            include_chat_messages: true,
+            previous_chat_offset: 1,
+            answer_text: "answer",
+        })
         .expect("payload");
 
         assert_eq!(
@@ -8251,21 +8246,21 @@ mod tests {
             Some("2099-01-01T12:00:00Z"),
             1,
         );
-        let payload = build_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff,
-            None,
-            None,
-            "chat_at_time",
-            Some("что было в прошлую среду"),
-            None,
-            Some("2099-01-01T12:00:00Z"),
-            2,
-            true,
-            1,
-            &answer,
-        )
+        let payload = build_continuity_answer_payload(ContinuityAnswerPayloadInput {
+            project: &project,
+            namespace: &namespace,
+            handoff_summary: &handoff,
+            restore: None,
+            chat_tail: None,
+            intent: "chat_at_time",
+            question: Some("что было в прошлую среду"),
+            chat_reference: None,
+            at_time_rfc3339: Some("2099-01-01T12:00:00Z"),
+            messages_count: 2,
+            include_chat_messages: true,
+            previous_chat_offset: 1,
+            answer_text: &answer,
+        })
         .expect("payload");
         assert_eq!(
             payload["continuity_answer"]["canonical_eval"]["verdict_counts"]["hit_correct_target"]
@@ -8348,23 +8343,24 @@ mod tests {
 
         assert!(!client_budget_guard_blocks_reply(&client_budget_guard));
 
-        let payload = build_blocked_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff,
-            Some(&restore),
-            "last_chat",
-            Some("на чем остановились"),
-            None,
-            None,
-            2,
-            false,
-            1,
-            working_state::CLIENT_BUDGET_ROTATE_BLOCKING_REPLY_TEMPLATE,
-            &client_budget_guard,
-            "live_continuity_startup",
-        )
-        .expect("payload");
+        let payload =
+            build_blocked_continuity_answer_payload(BlockedContinuityAnswerPayloadInput {
+                project: &project,
+                namespace: &namespace,
+                handoff_summary: &handoff,
+                restore: Some(&restore),
+                intent: "last_chat",
+                question: Some("на чем остановились"),
+                chat_reference: None,
+                at_time_rfc3339: None,
+                messages_count: 2,
+                include_chat_messages: false,
+                previous_chat_offset: 1,
+                answer_text: working_state::CLIENT_BUDGET_ROTATE_BLOCKING_REPLY_TEMPLATE,
+                client_budget_guard: &client_budget_guard,
+                token_source_kind: "live_continuity_startup",
+            })
+            .expect("payload");
 
         assert_eq!(
             payload["continuity_answer"]["blocked_by_client_budget_guard"],
@@ -8413,23 +8409,24 @@ mod tests {
             }
         });
 
-        let payload = build_blocked_continuity_answer_payload(
-            &project,
-            &namespace,
-            &handoff,
-            None,
-            "last_chat",
-            Some("на чем остановились"),
-            None,
-            None,
-            2,
-            false,
-            1,
-            working_state::CLIENT_BUDGET_ROTATE_BLOCKING_REPLY_TEMPLATE,
-            &client_budget_guard,
-            "live_continuity_startup",
-        )
-        .expect("payload");
+        let payload =
+            build_blocked_continuity_answer_payload(BlockedContinuityAnswerPayloadInput {
+                project: &project,
+                namespace: &namespace,
+                handoff_summary: &handoff,
+                restore: None,
+                intent: "last_chat",
+                question: Some("на чем остановились"),
+                chat_reference: None,
+                at_time_rfc3339: None,
+                messages_count: 2,
+                include_chat_messages: false,
+                previous_chat_offset: 1,
+                answer_text: working_state::CLIENT_BUDGET_ROTATE_BLOCKING_REPLY_TEMPLATE,
+                client_budget_guard: &client_budget_guard,
+                token_source_kind: "live_continuity_startup",
+            })
+            .expect("payload");
 
         assert_eq!(
             payload["continuity_answer"]["handoff_summary"]["headline"],
@@ -8682,6 +8679,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: authoritative_startup_handoff_summary(
                 Some(&restore["working_state_restore"]),
                 &handoff,
@@ -8783,6 +8782,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: stale_handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: authoritative_startup_handoff_summary(
                 Some(&stale_restore["working_state_restore"]),
                 &stale_handoff,
@@ -11805,6 +11806,8 @@ mod tests {
             namespace: namespace.clone(),
             continuity: continuity.clone(),
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: authoritative_startup_handoff_summary(
                 Some(&restore["working_state_restore"]),
                 &handoff,
@@ -11907,6 +11910,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: normalized_handoff_summary_json(
                 handoff["headline"].as_str(),
                 handoff["next_step"].as_str(),
@@ -11944,6 +11949,8 @@ mod tests {
                 "documents_imported": 1
             }),
             handoff_summary: no_restore_context.handoff_summary.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: no_restore_context.startup_handoff_summary.clone(),
             restore: no_restore_context.restore.clone(),
         };
@@ -12187,6 +12194,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: authoritative_startup_handoff_summary(
                 Some(&restore["working_state_restore"]),
                 &handoff,
@@ -12276,6 +12285,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: authoritative_startup_handoff_summary(
                 Some(&restore["working_state_restore"]),
                 &handoff,
@@ -12906,6 +12917,8 @@ mod tests {
             required_task_set_count_consistent: Some(true),
             required_task_set_presence_consistent: Some(true),
             must_preserve_required_task_set_consistent: Some(true),
+            required_task_set_nonempty_when_resume_required: Some(true),
+            gate_action_kind_matches_summary: Some(true),
             required_action_kind_when_resume_required: Some(
                 "resume_required_return_task".to_string(),
             ),
@@ -13010,6 +13023,14 @@ mod tests {
         );
         assert_eq!(
             payload["startup_runtime_state_audit"]["required_task_set_count_consistent"],
+            json!(true)
+        );
+        assert_eq!(
+            payload["startup_runtime_state_audit"]["required_task_set_nonempty_when_resume_required"],
+            json!(true)
+        );
+        assert_eq!(
+            payload["startup_runtime_state_audit"]["gate_action_kind_matches_summary"],
             json!(true)
         );
     }
@@ -13868,6 +13889,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: authoritative_startup_handoff_summary(
                 Some(&restore["working_state_restore"]),
                 &handoff,
@@ -13952,6 +13975,8 @@ mod tests {
             namespace,
             continuity,
             handoff_summary: handoff.clone(),
+            #[cfg(test)]
+            #[cfg(test)]
             startup_handoff_summary: super::startup_handoff_summary_from_source(&handoff),
             restore: None,
         };

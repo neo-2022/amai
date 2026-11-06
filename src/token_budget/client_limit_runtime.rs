@@ -35,13 +35,13 @@ pub(crate) fn discover_local_codex_app_server_executable() -> Option<PathBuf> {
         })
         .map(|path| path.join(&relative_path))
         .filter(|path| path.is_file())
-        .filter_map(|path| {
+        .map(|path| {
             let modified = path
                 .metadata()
                 .ok()
                 .and_then(|metadata| metadata.modified().ok())
                 .unwrap_or(UNIX_EPOCH);
-            Some((modified, path))
+            (modified, path)
         })
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(modified, _)| *modified);
@@ -131,7 +131,7 @@ pub(crate) async fn query_codex_app_server_rate_limits(
                 }
                 let message: Value = serde_json::from_str(trimmed)
                     .context("failed to decode codex app-server JSON")?;
-                if message["id"] == Value::from("1")
+                if message["id"] == "1"
                     && message.get("result").is_some()
                     && !rate_limit_request_sent
                 {
@@ -159,7 +159,7 @@ pub(crate) async fn query_codex_app_server_rate_limits(
                     }
                     continue;
                 }
-                if message["id"] != Value::from("2") {
+                if message["id"] != "2" {
                     continue;
                 }
                 let Some(result) = message.get("result") else {
@@ -512,10 +512,8 @@ pub(crate) async fn collect_exact_client_limit_hourly_burn(
     max_live_age_seconds: u64,
     min_history_span_minutes: u64,
 ) -> Result<Value> {
-    if persist_exact_sample {
-        if let Some(observation) = exact_observation {
-            persist_exact_client_limit_sample(db, observation).await?;
-        }
+    if persist_exact_sample && let Some(observation) = exact_observation {
+        persist_exact_client_limit_sample(db, observation).await?;
     }
     // Hourly burn surface is defined by the latest exact primary-window sample only, so the
     // current-session/client-budget path should not pull the whole sample history.
@@ -529,12 +527,12 @@ pub(crate) async fn collect_exact_client_limit_hourly_burn(
         .iter()
         .filter_map(exact_client_limit_sample_from_snapshot)
         .collect::<Vec<_>>();
-    if let Some(observation) = exact_observation {
-        if let Some(sample) = exact_client_limit_sample_from_surface(
+    if let Some(observation) = exact_observation
+        && let Some(sample) = exact_client_limit_sample_from_surface(
             &build_status_bar_rate_limits_json(Some(observation)),
-        ) {
-            samples.push(sample);
-        }
+        )
+    {
+        samples.push(sample);
     }
     let samples = dedup_exact_client_limit_samples(samples);
     let now_epoch_ms = exact_observation
@@ -772,10 +770,10 @@ pub(crate) async fn collect_exact_client_limit_trend_analysis(
 ) -> Result<Value> {
     let exact_resolution = dashboard_exact_client_rate_limits_resolution().await?;
     let exact_observation = exact_resolution.observation;
-    if exact_resolution.source.should_persist_exact_sample() {
-        if let Some(observation) = exact_observation.as_ref() {
-            persist_exact_client_limit_sample(db, observation).await?;
-        }
+    if exact_resolution.source.should_persist_exact_sample()
+        && let Some(observation) = exact_observation.as_ref()
+    {
+        persist_exact_client_limit_sample(db, observation).await?;
     }
     let rows = postgres::list_observability_snapshots_by_kinds(
         db,
@@ -787,12 +785,12 @@ pub(crate) async fn collect_exact_client_limit_trend_analysis(
         .iter()
         .filter_map(exact_client_limit_sample_from_snapshot)
         .collect::<Vec<_>>();
-    if let Some(observation) = exact_observation.as_ref() {
-        if let Some(sample) = exact_client_limit_sample_from_surface(
+    if let Some(observation) = exact_observation.as_ref()
+        && let Some(sample) = exact_client_limit_sample_from_surface(
             &build_status_bar_rate_limits_json(Some(observation)),
-        ) {
-            samples.push(sample);
-        }
+        )
+    {
+        samples.push(sample);
     }
     let samples = dedup_exact_client_limit_samples(samples);
     let now_epoch_ms = exact_observation

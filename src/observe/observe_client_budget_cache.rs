@@ -399,12 +399,12 @@ pub(super) fn load_shared_compact_client_budget_gate(
     {
         return None;
     }
-    if let Some(thread_id) = expected_thread_id {
-        if load_shared_thread_bound_snapshot_invalidation(repo_root, thread_id).is_some_and(
+    if let Some(thread_id) = expected_thread_id
+        && load_shared_thread_bound_snapshot_invalidation(repo_root, thread_id).is_some_and(
             |invalidated_at_epoch_ms| invalidated_at_epoch_ms >= cached.fetched_at_epoch_ms,
-        ) {
-            return None;
-        }
+        )
+    {
+        return None;
     }
     if !compact_thread_bound_client_budget_gate_payload_is_consistent(
         expected_thread_id,
@@ -459,12 +459,12 @@ pub(super) fn load_shared_compact_client_budget_surfaces(
     {
         return None;
     }
-    if let Some(thread_id) = expected_thread_id {
-        if load_shared_thread_bound_snapshot_invalidation(repo_root, thread_id).is_some_and(
+    if let Some(thread_id) = expected_thread_id
+        && load_shared_thread_bound_snapshot_invalidation(repo_root, thread_id).is_some_and(
             |invalidated_at_epoch_ms| invalidated_at_epoch_ms >= cached.fetched_at_epoch_ms,
-        ) {
-            return None;
-        }
+        )
+    {
+        return None;
     }
     if !compact_thread_bound_client_budget_root_cause_payload_is_consistent(
         expected_thread_id,

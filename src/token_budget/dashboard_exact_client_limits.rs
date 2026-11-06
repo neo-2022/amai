@@ -94,9 +94,7 @@ pub(super) fn load_shared_dashboard_exact_client_limits_cache(
     {
         return None;
     }
-    if persisted.observation.is_none() {
-        return None;
-    }
+    persisted.observation.as_ref()?;
     Some(DashboardExactClientLimitsCache {
         fetched_at_epoch_ms: persisted.fetched_at_epoch_ms,
         observation: persisted.observation,
@@ -146,18 +144,18 @@ pub(super) async fn dashboard_exact_client_rate_limits_resolution()
             observation: entry.observation,
         });
     }
-    if let Some(path) = discovered_dashboard_exact_client_limits_shared_cache_path() {
-        if let Some(entry) = load_shared_dashboard_exact_client_limits_cache(&path, now_epoch_ms) {
-            set_dashboard_exact_client_limits_cache(entry.clone());
-            return Ok(DashboardExactClientLimitsResolution {
-                source: if entry.observation.is_some() {
-                    DashboardExactClientLimitsResolutionSource::SharedFileCache
-                } else {
-                    DashboardExactClientLimitsResolutionSource::Missing
-                },
-                observation: entry.observation,
-            });
-        }
+    if let Some(path) = discovered_dashboard_exact_client_limits_shared_cache_path()
+        && let Some(entry) = load_shared_dashboard_exact_client_limits_cache(&path, now_epoch_ms)
+    {
+        set_dashboard_exact_client_limits_cache(entry.clone());
+        return Ok(DashboardExactClientLimitsResolution {
+            source: if entry.observation.is_some() {
+                DashboardExactClientLimitsResolutionSource::SharedFileCache
+            } else {
+                DashboardExactClientLimitsResolutionSource::Missing
+            },
+            observation: entry.observation,
+        });
     }
     let _refresh_guard = dashboard_exact_client_limits_refresh_lock().lock().await;
     let now_epoch_ms = current_epoch_ms().unwrap_or_default() as u64;
@@ -171,18 +169,18 @@ pub(super) async fn dashboard_exact_client_rate_limits_resolution()
             observation: entry.observation,
         });
     }
-    if let Some(path) = discovered_dashboard_exact_client_limits_shared_cache_path() {
-        if let Some(entry) = load_shared_dashboard_exact_client_limits_cache(&path, now_epoch_ms) {
-            set_dashboard_exact_client_limits_cache(entry.clone());
-            return Ok(DashboardExactClientLimitsResolution {
-                source: if entry.observation.is_some() {
-                    DashboardExactClientLimitsResolutionSource::SharedFileCache
-                } else {
-                    DashboardExactClientLimitsResolutionSource::Missing
-                },
-                observation: entry.observation,
-            });
-        }
+    if let Some(path) = discovered_dashboard_exact_client_limits_shared_cache_path()
+        && let Some(entry) = load_shared_dashboard_exact_client_limits_cache(&path, now_epoch_ms)
+    {
+        set_dashboard_exact_client_limits_cache(entry.clone());
+        return Ok(DashboardExactClientLimitsResolution {
+            source: if entry.observation.is_some() {
+                DashboardExactClientLimitsResolutionSource::SharedFileCache
+            } else {
+                DashboardExactClientLimitsResolutionSource::Missing
+            },
+            observation: entry.observation,
+        });
     }
     let stale_cached_observation = cached_dashboard_exact_client_limits_observation();
     let live_query_result = if let Some(executable) = discover_local_codex_app_server_executable() {

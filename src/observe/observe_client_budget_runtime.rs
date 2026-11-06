@@ -401,8 +401,8 @@ pub(super) async fn collect_client_budget_snapshot_with_thread_hint(
     base_report_override: Option<&Value>,
     latest_repo_restore_override: Option<&Value>,
 ) -> Result<Value> {
-    if let Ok(db) = postgres::connect_app(cfg).await {
-        if let Ok(snapshot) = collect_client_budget_snapshot_from_db(
+    if let Ok(db) = postgres::connect_app(cfg).await
+        && let Ok(snapshot) = collect_client_budget_snapshot_from_db(
             &db,
             repo_root,
             thread_id_hint,
@@ -410,9 +410,8 @@ pub(super) async fn collect_client_budget_snapshot_with_thread_hint(
             latest_repo_restore_override,
         )
         .await
-        {
-            return Ok(snapshot);
-        }
+    {
+        return Ok(snapshot);
     }
 
     let db = postgres::connect_admin(cfg).await?;
@@ -436,7 +435,7 @@ pub(super) async fn collect_client_budget_snapshot_from_db(
 ) -> Result<Value> {
     let latest_repo_restore_raw = latest_repo_restore_override
         .cloned()
-        .or(super::latest_repo_working_state_restore_payload(&db, repo_root).await?);
+        .or(super::latest_repo_working_state_restore_payload(db, repo_root).await?);
     working_state::maintain_same_thread_execctl_active_lease_for_guard(
         db,
         latest_repo_restore_raw.as_ref(),
@@ -445,7 +444,7 @@ pub(super) async fn collect_client_budget_snapshot_from_db(
     .await?;
     let report =
         token_budget::collect_dashboard_current_session_budget_report_with_thread_hint_and_base(
-            &db,
+            db,
             base_report_override,
             thread_id_hint,
         )

@@ -1,4 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 pub(super) fn signed_kpi_classification(kpi_percent: f64) -> &'static str {
     if kpi_percent > 0.5 {
@@ -10,6 +12,7 @@ pub(super) fn signed_kpi_classification(kpi_percent: f64) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(super) fn reply_prefix_for_signed_kpi_percent(kpi_percent: f64) -> String {
     match signed_kpi_classification(kpi_percent) {
         "saving" => format!("Burn guard: экономия {kpi_percent:.2}%"),
@@ -50,7 +53,9 @@ pub(super) struct PreferredOnlineLimitSurface {
     pub(super) primary_remaining_percent: f64,
     pub(super) secondary_used_percent: f64,
     pub(super) secondary_remaining_percent: f64,
+    #[cfg(test)]
     pub(super) window_duration_minutes: u64,
+    #[cfg(test)]
     pub(super) primary_resets_at_epoch_seconds: Option<u64>,
     pub(super) source_label: &'static str,
     pub(super) source_kind: &'static str,
@@ -65,70 +70,80 @@ pub(super) fn preferred_online_limit_surface(
             .unwrap_or_else(|| {
                 client_live_meter["thread_binding_state"].as_str() == Some("current_thread_bound")
             })
-    {
-        if let (Some(observed_at_epoch_ms), Some(primary_used_percent)) = (
+        && let (Some(observed_at_epoch_ms), Some(primary_used_percent)) = (
             client_live_meter["observed_at_epoch_ms"]
                 .as_u64()
                 .or_else(|| client_live_meter["ended_at_epoch_ms"].as_u64()),
             percent_value(&client_live_meter["primary_limit_used_percent"]),
-        ) {
-            let primary_remaining_percent =
-                percent_value(&client_live_meter["primary_limit_remaining_percent"])
-                    .unwrap_or((100.0 - primary_used_percent).max(0.0));
-            let secondary_used_percent =
-                percent_value(&client_live_meter["secondary_limit_used_percent"]).unwrap_or(0.0);
-            let secondary_remaining_percent =
-                percent_value(&client_live_meter["secondary_limit_remaining_percent"])
-                    .unwrap_or((100.0 - secondary_used_percent).max(0.0));
-            return Some(PreferredOnlineLimitSurface {
-                observed_at_epoch_ms,
-                primary_used_percent,
-                primary_remaining_percent,
-                secondary_used_percent,
-                secondary_remaining_percent,
-                window_duration_minutes: client_live_meter["primary_window_duration_mins"]
-                    .as_u64()
-                    .unwrap_or(300)
-                    .max(1),
-                primary_resets_at_epoch_seconds:
-                    client_live_meter["primary_resets_at_epoch_seconds"].as_u64(),
-                source_label: "thread-local VS Code rollout token_count/rate_limits contour",
-                source_kind: "thread_local_rollout",
-            });
-        }
+        )
+    {
+        let primary_remaining_percent =
+            percent_value(&client_live_meter["primary_limit_remaining_percent"])
+                .unwrap_or((100.0 - primary_used_percent).max(0.0));
+        let secondary_used_percent =
+            percent_value(&client_live_meter["secondary_limit_used_percent"]).unwrap_or(0.0);
+        let secondary_remaining_percent =
+            percent_value(&client_live_meter["secondary_limit_remaining_percent"])
+                .unwrap_or((100.0 - secondary_used_percent).max(0.0));
+        return Some(PreferredOnlineLimitSurface {
+            observed_at_epoch_ms,
+            primary_used_percent,
+            primary_remaining_percent,
+            secondary_used_percent,
+            secondary_remaining_percent,
+            #[cfg(test)]
+            window_duration_minutes: client_live_meter["primary_window_duration_mins"]
+                .as_u64()
+                .unwrap_or(300)
+                .max(1),
+            #[cfg(test)]
+            primary_resets_at_epoch_seconds: client_live_meter["primary_resets_at_epoch_seconds"]
+                .as_u64(),
+            source_label: "thread-local VS Code rollout token_count/rate_limits contour",
+            source_kind: "thread_local_rollout",
+        });
     }
     let status_bar = &client_live_meter["status_bar_rate_limits"];
-    if status_bar["status"].as_str() == Some("observed") {
-        if let (Some(observed_at_epoch_ms), Some(primary_used_percent)) = (
+    if status_bar["status"].as_str() == Some("observed")
+        && let (Some(observed_at_epoch_ms), Some(primary_used_percent)) = (
             status_bar["observed_at_epoch_ms"]
                 .as_u64()
                 .or_else(|| status_bar["ended_at_epoch_ms"].as_u64()),
             percent_value(&status_bar["primary_limit_used_percent"]),
-        ) {
-            let primary_remaining_percent =
-                percent_value(&status_bar["primary_limit_remaining_percent"])
-                    .unwrap_or((100.0 - primary_used_percent).max(0.0));
-            let secondary_used_percent =
-                percent_value(&status_bar["secondary_limit_used_percent"]).unwrap_or(0.0);
-            let secondary_remaining_percent =
-                percent_value(&status_bar["secondary_limit_remaining_percent"])
-                    .unwrap_or((100.0 - secondary_used_percent).max(0.0));
-            return Some(PreferredOnlineLimitSurface {
-                observed_at_epoch_ms,
-                primary_used_percent,
-                primary_remaining_percent,
-                secondary_used_percent,
-                secondary_remaining_percent,
-                window_duration_minutes: status_bar["primary_window_duration_mins"]
-                    .as_u64()
-                    .unwrap_or(300)
-                    .max(1),
-                primary_resets_at_epoch_seconds: status_bar["primary_resets_at_epoch_seconds"]
-                    .as_u64(),
-                source_label: "codex app-server status-bar rateLimits/read contour",
-                source_kind: "status_bar_exact",
-            });
-        }
+        )
+    {
+        let primary_remaining_percent =
+            percent_value(&status_bar["primary_limit_remaining_percent"])
+                .unwrap_or((100.0 - primary_used_percent).max(0.0));
+        let secondary_used_percent =
+            percent_value(&status_bar["secondary_limit_used_percent"]).unwrap_or(0.0);
+        let secondary_remaining_percent =
+            percent_value(&status_bar["secondary_limit_remaining_percent"])
+                .unwrap_or((100.0 - secondary_used_percent).max(0.0));
+        return Some(PreferredOnlineLimitSurface {
+            observed_at_epoch_ms,
+            primary_used_percent,
+            primary_remaining_percent,
+            secondary_used_percent,
+            secondary_remaining_percent,
+            #[cfg(test)]
+            #[cfg(test)]
+            #[cfg(test)]
+            #[cfg(test)]
+            #[cfg(test)]
+            window_duration_minutes: status_bar["primary_window_duration_mins"]
+                .as_u64()
+                .unwrap_or(300)
+                .max(1),
+            #[cfg(test)]
+            #[cfg(test)]
+            #[cfg(test)]
+            #[cfg(test)]
+            #[cfg(test)]
+            primary_resets_at_epoch_seconds: status_bar["primary_resets_at_epoch_seconds"].as_u64(),
+            source_label: "codex app-server status-bar rateLimits/read contour",
+            source_kind: "status_bar_exact",
+        });
     }
     None
 }
@@ -137,41 +152,43 @@ pub(super) fn preferred_active_agent_limit_surface(
     client_live_meter: &Value,
 ) -> Option<PreferredOnlineLimitSurface> {
     let status_bar = &client_live_meter["status_bar_rate_limits"];
-    if status_bar["status"].as_str() == Some("observed") {
-        if let (Some(observed_at_epoch_ms), Some(primary_used_percent)) = (
+    if status_bar["status"].as_str() == Some("observed")
+        && let (Some(observed_at_epoch_ms), Some(primary_used_percent)) = (
             status_bar["observed_at_epoch_ms"]
                 .as_u64()
                 .or_else(|| status_bar["ended_at_epoch_ms"].as_u64()),
             percent_value(&status_bar["primary_limit_used_percent"]),
-        ) {
-            let primary_remaining_percent =
-                percent_value(&status_bar["primary_limit_remaining_percent"])
-                    .unwrap_or((100.0 - primary_used_percent).max(0.0));
-            let secondary_used_percent =
-                percent_value(&status_bar["secondary_limit_used_percent"]).unwrap_or(0.0);
-            let secondary_remaining_percent =
-                percent_value(&status_bar["secondary_limit_remaining_percent"])
-                    .unwrap_or((100.0 - secondary_used_percent).max(0.0));
-            return Some(PreferredOnlineLimitSurface {
-                observed_at_epoch_ms,
-                primary_used_percent,
-                primary_remaining_percent,
-                secondary_used_percent,
-                secondary_remaining_percent,
-                window_duration_minutes: status_bar["primary_window_duration_mins"]
-                    .as_u64()
-                    .unwrap_or(300)
-                    .max(1),
-                primary_resets_at_epoch_seconds: status_bar["primary_resets_at_epoch_seconds"]
-                    .as_u64(),
-                source_label: "codex app-server status-bar rateLimits/read contour",
-                source_kind: "status_bar_exact",
-            });
-        }
+        )
+    {
+        let primary_remaining_percent =
+            percent_value(&status_bar["primary_limit_remaining_percent"])
+                .unwrap_or((100.0 - primary_used_percent).max(0.0));
+        let secondary_used_percent =
+            percent_value(&status_bar["secondary_limit_used_percent"]).unwrap_or(0.0);
+        let secondary_remaining_percent =
+            percent_value(&status_bar["secondary_limit_remaining_percent"])
+                .unwrap_or((100.0 - secondary_used_percent).max(0.0));
+        return Some(PreferredOnlineLimitSurface {
+            observed_at_epoch_ms,
+            primary_used_percent,
+            primary_remaining_percent,
+            secondary_used_percent,
+            secondary_remaining_percent,
+            #[cfg(test)]
+            window_duration_minutes: status_bar["primary_window_duration_mins"]
+                .as_u64()
+                .unwrap_or(300)
+                .max(1),
+            #[cfg(test)]
+            primary_resets_at_epoch_seconds: status_bar["primary_resets_at_epoch_seconds"].as_u64(),
+            source_label: "codex app-server status-bar rateLimits/read contour",
+            source_kind: "status_bar_exact",
+        });
     }
     preferred_online_limit_surface(client_live_meter)
 }
 
+#[cfg(test)]
 pub(super) fn personal_agent_online_kpi_from_client_live_meter(
     client_live_meter: &Value,
     scope_kind: &str,

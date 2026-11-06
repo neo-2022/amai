@@ -1,6 +1,5 @@
 use crate::codex_threads;
 use crate::postgres::{NamespaceRecord, ProjectRecord};
-use crate::token_budget;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,14 +63,9 @@ pub(super) struct ContinuityStartupContext {
     pub(super) namespace: NamespaceRecord,
     pub(super) continuity: Value,
     pub(super) handoff_summary: Value,
+    #[cfg(test)]
     pub(super) startup_handoff_summary: Value,
     pub(super) restore: Option<Value>,
-}
-
-pub(super) struct ContinuityRestoreObservedResources {
-    pub(super) repo_root: PathBuf,
-    pub(super) token_budget_config: token_budget::TokenBudgetConfigFile,
-    pub(super) tokenizer_prewarm: tokio::task::JoinHandle<Result<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +104,8 @@ pub(crate) struct StartupRuntimeStateAudit {
     pub required_task_set_count_consistent: Option<bool>,
     pub required_task_set_presence_consistent: Option<bool>,
     pub must_preserve_required_task_set_consistent: Option<bool>,
+    pub required_task_set_nonempty_when_resume_required: Option<bool>,
+    pub gate_action_kind_matches_summary: Option<bool>,
     pub required_action_kind_when_resume_required: Option<String>,
     pub no_silent_drop: Option<bool>,
     pub artifact_gate_semantics_consistent_present: Option<bool>,

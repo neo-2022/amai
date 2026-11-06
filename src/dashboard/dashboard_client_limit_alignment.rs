@@ -523,15 +523,14 @@ pub(super) fn client_limit_alignment_tooltip(alignment: &Value) -> Option<String
         }
     } else if alignment["baseline_equivalence"]["state"].as_str()
         == Some("whole_cycle_components_incomplete")
-    {
-        if let Some(incomplete) = human_client_limit_components(
+        && let Some(incomplete) = human_client_limit_components(
             &alignment["baseline_equivalence"]["incomplete_components"],
-        ) {
-            tooltip.push('\n');
-            tooltip.push_str("- ");
-            tooltip.push_str("whole-cycle coverage ещё incomplete по: ");
-            tooltip.push_str(&incomplete);
-        }
+        )
+    {
+        tooltip.push('\n');
+        tooltip.push_str("- ");
+        tooltip.push_str("whole-cycle coverage ещё incomplete по: ");
+        tooltip.push_str(&incomplete);
     }
     for reason in reasons {
         tooltip.push('\n');

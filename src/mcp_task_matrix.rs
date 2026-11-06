@@ -443,10 +443,17 @@ async fn run_tool_catalog_task(session: &mut mcp::McpProofSession) -> Result<Val
         "amai_context_pack".to_string(),
         "amai_list_namespaces".to_string(),
         "amai_list_projects".to_string(),
+        "amai_memory_forget".to_string(),
         "amai_memory_matrix".to_string(),
+        "amai_memory_recall".to_string(),
+        "amai_memory_remember".to_string(),
         "amai_observe_snapshot".to_string(),
         "amai_observe_whole_cycle".to_string(),
         "amai_observe_whole_cycle_turn".to_string(),
+        "amai_skill_record_outcome".to_string(),
+        "amai_skill_record_trigger".to_string(),
+        "amai_skill_review".to_string(),
+        "amai_skill_search".to_string(),
         "amai_stack_preflight".to_string(),
         "amai_token_benchmark".to_string(),
         "amai_token_report".to_string(),
@@ -611,16 +618,77 @@ async fn run_context_related_scope_routing_task(
     }))
 }
 
+fn observe_snapshot_has_only_transient_deadlock_critical(
+    response: &Value,
+    critical: u64,
+    unknown: u64,
+) -> bool {
+    if critical != 1 || unknown != 0 {
+        return false;
+    }
+    let Some(checks) = response["snapshot"]["sla"]["checks"].as_array() else {
+        return false;
+    };
+    let critical_checks: Vec<_> = checks
+        .iter()
+        .filter(|check| check["status"].as_str() == Some("critical"))
+        .collect();
+    critical_checks.len() == 1
+        && critical_checks[0]["metric"].as_str() == Some("postgres.deadlocks_delta")
+        && critical_checks[0]["value"]
+            .as_f64()
+            .is_some_and(|value| value > 0.0)
+}
+
 async fn run_observe_snapshot_green_task(session: &mut mcp::McpProofSession) -> Result<Value> {
-    let response = session
+    let mut response = session
         .tool_call("amai_observe_snapshot", json!({}))
         .await?;
+    let initial_summary = &response["snapshot"]["sla"]["summary"];
+    let initial_critical = initial_summary["critical"].as_u64().unwrap_or_default();
+    let initial_unknown = initial_summary["unknown"].as_u64().unwrap_or_default();
+    let mut snapshot_retry_count = 0_u64;
+    let snapshot_retry_reason: Option<&str>;
+    if initial_critical != 0 || initial_unknown != 0 {
+        if !observe_snapshot_has_only_transient_deadlock_critical(
+            &response,
+            initial_critical,
+            initial_unknown,
+        ) {
+            return Err(anyhow!(
+                "observe snapshot not green: critical={initial_critical}, unknown={initial_unknown}"
+            ));
+        }
+        // Other agents may run isolated proofs against the same test database. A single
+        // new PostgreSQL deadlock is a real critical signal, not something to suppress;
+        // take exactly one immediate follow-up snapshot and accept only if the delta has
+        // cleared. Any repeated deadlock, any other critical metric, or any unknown stays
+        // fail-closed.
+        let retry_response = session
+            .tool_call("amai_observe_snapshot", json!({}))
+            .await?;
+        let retry_summary = &retry_response["snapshot"]["sla"]["summary"];
+        let retry_critical = retry_summary["critical"].as_u64().unwrap_or_default();
+        let retry_unknown = retry_summary["unknown"].as_u64().unwrap_or_default();
+        if retry_critical != 0 || retry_unknown != 0 {
+            return Err(anyhow!(
+                "observe snapshot remains non-green after one transient-deadlock retry: initial critical={initial_critical} unknown={initial_unknown}, retry critical={retry_critical} unknown={retry_unknown}"
+            ));
+        }
+        response = retry_response;
+        snapshot_retry_count = 1;
+        snapshot_retry_reason = Some(
+            "single postgres.deadlocks_delta critical cleared on immediate follow-up snapshot",
+        );
+    } else {
+        snapshot_retry_reason = None;
+    }
     let summary = &response["snapshot"]["sla"]["summary"];
     let critical = summary["critical"].as_u64().unwrap_or_default();
     let unknown = summary["unknown"].as_u64().unwrap_or_default();
     if critical != 0 || unknown != 0 {
         return Err(anyhow!(
-            "observe snapshot not green: critical={critical}, unknown={unknown}"
+            "observe snapshot not green after stabilization: critical={critical}, unknown={unknown}"
         ));
     }
     let observe_refresh_total_ms = response["snapshot"]["observe_refresh"]["total_ms"]
@@ -658,6 +726,8 @@ async fn run_observe_snapshot_green_task(session: &mut mcp::McpProofSession) -> 
         "alert": summary["alert"].as_u64().unwrap_or_default(),
         "critical": critical,
         "unknown": unknown,
+        "snapshot_retry_count": snapshot_retry_count,
+        "snapshot_retry_reason": snapshot_retry_reason,
         "observe_refresh_total_ms": observe_refresh_total_ms,
         "observe_refresh_slowest_stage": observe_refresh_slowest_stage,
         "observe_refresh_slowest_stage_ms": observe_refresh_slowest_stage_ms,
@@ -667,6 +737,76 @@ async fn run_observe_snapshot_green_task(session: &mut mcp::McpProofSession) -> 
         "token_budget_dashboard_precache_slowest_stage_ms":
             token_budget_dashboard_precache_slowest_stage_ms,
     }))
+}
+
+fn classify_token_report_headline(
+    headline: &Value,
+    headline_events_count: u64,
+    headline_counted_events: u64,
+) -> Result<bool> {
+    let metric_code = headline["metric_code"]
+        .as_str()
+        .ok_or_else(|| anyhow!("token_report headline.metric_code is missing"))?;
+    match metric_code {
+        "amai_savings_token_pair" => {
+            let projection = &headline["public_savings_projection"];
+            let projection_status = projection["status"].as_str().unwrap_or_default();
+            let projection_events_count = projection["events_count"].as_u64();
+            let projection_counted_events = projection["counted_events"].as_u64();
+            if projection_events_count != Some(headline_events_count)
+                || projection_counted_events != Some(headline_counted_events)
+            {
+                return Err(anyhow!(
+                    "token report headline/projection event-count drift: headline=({headline_events_count},{headline_counted_events}) projection=({projection_events_count:?},{projection_counted_events:?})"
+                ));
+            }
+            match projection_status {
+                "missing" => {
+                    if projection["pair_source"].as_str() != Some("missing")
+                        || !projection["without_amai_tokens"].is_null()
+                        || !projection["with_amai_tokens"].is_null()
+                    {
+                        return Err(anyhow!(
+                            "token report missing projection contains a partial savings pair"
+                        ));
+                    }
+                    // An empty state means no live events and no materialized savings pair.
+                    Ok(headline_events_count == 0 && headline_counted_events == 0)
+                }
+                "observed" | "preliminary" => {
+                    let has_materialized_pair =
+                        projection["without_amai_tokens"].as_u64().is_some()
+                            && projection["with_amai_tokens"].as_u64().is_some()
+                            && projection["pair_source"]
+                                .as_str()
+                                .is_some_and(|source| source != "missing");
+                    if !has_materialized_pair {
+                        return Err(anyhow!(
+                            "token report {projection_status} projection lacks a materialized token pair"
+                        ));
+                    }
+                    // Observed exact-meter and preliminary summary pairs are valid evidence
+                    // even when the quality-gated counted-event lane is still empty.
+                    Ok(false)
+                }
+                _ => Err(anyhow!(
+                    "unexpected token savings projection status: {projection_status:?}"
+                )),
+            }
+        }
+        "no_live_events" => {
+            if headline_events_count != 0 || headline_counted_events != 0 {
+                return Err(anyhow!(
+                    "token report returned no_live_events despite headline events_count={headline_events_count} counted_events={headline_counted_events}"
+                ));
+            }
+            Ok(true)
+        }
+        _ => Err(anyhow!(
+            "unexpected token headline metric: {:?}",
+            headline["metric_code"]
+        )),
+    }
 }
 
 async fn run_token_report_live_task(
@@ -700,30 +840,8 @@ async fn run_token_report_live_task(
     let events_total = response["token_budget_report"]["current_session"]["events_total"]
         .as_u64()
         .ok_or_else(|| anyhow!("token_report current_session.events_total is missing"))?;
-    let honest_empty_state = match metric_code {
-        "amai_savings_token_pair" => {
-            if headline_events_count == 0 || headline_counted_events == 0 {
-                return Err(anyhow!(
-                    "token report returned amai_savings_token_pair without counted headline events"
-                ));
-            }
-            false
-        }
-        "no_live_events" => {
-            if headline_events_count != 0 || headline_counted_events != 0 {
-                return Err(anyhow!(
-                    "token report returned no_live_events despite headline events_count={headline_events_count} counted_events={headline_counted_events}"
-                ));
-            }
-            true
-        }
-        _ => {
-            return Err(anyhow!(
-                "unexpected token headline metric: {:?}",
-                headline["metric_code"]
-            ));
-        }
-    };
+    let honest_empty_state =
+        classify_token_report_headline(headline, headline_events_count, headline_counted_events)?;
     Ok(json!({
         "budget_profile": budget_profile,
         "metric_code": metric_code,
@@ -852,7 +970,22 @@ async fn run_continuity_restore_task(task: &MatrixTask, expect_success: bool) ->
         .namespace
         .as_deref()
         .ok_or_else(|| anyhow!("continuity restore task requires namespace"))?;
-    ensure_continuity_seed(task, project, namespace).await?;
+
+    // Synthetic proof handoffs must never reuse the operator's default continuity
+    // scope. Give each run a private scope so stale leases from a previous proof (or
+    // a live user session) cannot be rebound or overwritten by test setup.
+    let run_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let agent_scope = format!("mcp::continuity::matrix::restore-{run_suffix}");
+    let seed_agent_scope = if expect_success {
+        agent_scope.clone()
+    } else {
+        format!("mcp::continuity::matrix::seed-{run_suffix}")
+    };
+    let mut scoped_task = task.clone();
+    scoped_task.agent_scope = Some(agent_scope.clone());
+    scoped_task.seed_agent_scope = Some(seed_agent_scope);
+    ensure_continuity_seed(&scoped_task, project, namespace).await?;
+
     let exe = std::env::current_exe().context("failed to resolve current amai executable")?;
     let mut command = ProcessCommand::new(exe);
     command
@@ -861,10 +994,8 @@ async fn run_continuity_restore_task(task: &MatrixTask, expect_success: bool) ->
         .arg("--project")
         .arg(project)
         .arg("--namespace")
-        .arg(namespace);
-    if let Some(agent_scope) = &task.agent_scope {
-        command.env("AMAI_AGENT_SCOPE", agent_scope);
-    }
+        .arg(namespace)
+        .env("AMAI_AGENT_SCOPE", &agent_scope);
     let output = command
         .output()
         .await
@@ -890,7 +1021,7 @@ async fn run_continuity_restore_task(task: &MatrixTask, expect_success: bool) ->
         return Ok(json!({
             "project": project,
             "namespace": namespace,
-            "agent_scope": task.agent_scope,
+            "agent_scope": agent_scope,
             "status": "success",
         }));
     }
@@ -913,7 +1044,7 @@ async fn run_continuity_restore_task(task: &MatrixTask, expect_success: bool) ->
     Ok(json!({
         "project": project,
         "namespace": namespace,
-        "agent_scope": task.agent_scope,
+        "agent_scope": agent_scope,
         "status": "fail_closed",
         "stderr": stderr.trim(),
     }))
@@ -979,6 +1110,9 @@ async fn ensure_continuity_seed(task: &MatrixTask, project: &str, namespace: &st
     fs::write(&handoff_path, format!("{}\n", handoff_lines.join("\n")))
         .with_context(|| format!("failed to write {}", handoff_path.display()))?;
     let mut handoff = ProcessCommand::new(std::env::current_exe()?);
+    // The synthetic continuity fixture is isolated under the temporary project root;
+    // do not materialize its local handoff artifact inside the operator worktree.
+    handoff.current_dir(&repo_root);
     handoff
         .arg("continuity")
         .arg("handoff")
@@ -1116,11 +1250,134 @@ impl TaskResult {
 #[cfg(test)]
 mod tests {
     use super::{
-        MatrixTask, MatrixTaskClass, MatrixTaskKind, derive_task_eval, gate_failures_from_payload,
-        load_registry, matrix_gate_failures,
+        MatrixTask, MatrixTaskClass, MatrixTaskKind, classify_token_report_headline,
+        derive_task_eval, gate_failures_from_payload, load_registry, matrix_gate_failures,
+        observe_snapshot_has_only_transient_deadlock_critical,
     };
     use crate::eval_verdict::EvalPattern;
     use serde_json::json;
+
+    #[test]
+    fn observe_snapshot_retry_is_limited_to_one_postgres_deadlock_delta() {
+        let deadlock_only = json!({
+            "snapshot": {"sla": {"checks": [
+                {"metric": "postgres.deadlocks_delta", "status": "critical", "value": 1.0}
+            ]}}
+        });
+        assert!(observe_snapshot_has_only_transient_deadlock_critical(
+            &deadlock_only,
+            1,
+            0
+        ));
+
+        let other_critical = json!({
+            "snapshot": {"sla": {"checks": [
+                {"metric": "accuracy.cross_project_leakage", "status": "critical", "value": 1.0}
+            ]}}
+        });
+        assert!(!observe_snapshot_has_only_transient_deadlock_critical(
+            &other_critical,
+            1,
+            0
+        ));
+        assert!(!observe_snapshot_has_only_transient_deadlock_critical(
+            &deadlock_only,
+            1,
+            1
+        ));
+        assert!(!observe_snapshot_has_only_transient_deadlock_critical(
+            &deadlock_only,
+            2,
+            0
+        ));
+        assert!(!observe_snapshot_has_only_transient_deadlock_critical(
+            &deadlock_only,
+            0,
+            0
+        ));
+    }
+
+    #[test]
+    fn token_report_accepts_missing_projection_as_an_honest_empty_state() {
+        let headline = json!({
+            "metric_code": "amai_savings_token_pair",
+            "events_count": 0,
+            "counted_events": 0,
+            "public_savings_projection": {
+                "status": "missing",
+                "events_count": 0,
+                "counted_events": 0,
+                "pair_source": "missing",
+                "without_amai_tokens": null,
+                "with_amai_tokens": null,
+                "same_meter_correlated": false,
+                "confidence": "missing"
+            }
+        });
+        assert!(classify_token_report_headline(&headline, 0, 0).expect("honest empty state"));
+    }
+
+    #[test]
+    fn token_report_accepts_exact_same_meter_pair_without_quality_gated_events() {
+        let headline = json!({
+            "metric_code": "amai_savings_token_pair",
+            "events_count": 0,
+            "counted_events": 0,
+            "public_savings_projection": {
+                "status": "observed",
+                "events_count": 0,
+                "counted_events": 0,
+                "pair_source": "exact_same_meter",
+                "without_amai_tokens": 1200,
+                "with_amai_tokens": 900,
+                "same_meter_correlated": true,
+                "confidence": "exact_same_meter"
+            }
+        });
+        assert!(
+            !classify_token_report_headline(&headline, 0, 0).expect("measured same-meter pair")
+        );
+    }
+
+    #[test]
+    fn token_report_accepts_preliminary_pair_when_live_events_are_not_quality_counted() {
+        let headline = json!({
+            "metric_code": "amai_savings_token_pair",
+            "events_count": 6,
+            "counted_events": 0,
+            "public_savings_projection": {
+                "status": "preliminary",
+                "events_count": 6,
+                "counted_events": 0,
+                "pair_source": "measured_summary_pair",
+                "without_amai_tokens": 1200,
+                "with_amai_tokens": 900,
+                "same_meter_correlated": false,
+                "confidence": "preliminary_summary_pair"
+            }
+        });
+        assert!(!classify_token_report_headline(&headline, 6, 0).expect("preliminary pair"));
+    }
+
+    #[test]
+    fn token_report_rejects_unverified_savings_pair_without_counted_events() {
+        let headline = json!({
+            "metric_code": "amai_savings_token_pair",
+            "events_count": 0,
+            "counted_events": 0,
+            "public_savings_projection": {
+                "status": "preliminary",
+                "events_count": 0,
+                "counted_events": 0,
+                "pair_source": "missing",
+                "without_amai_tokens": null,
+                "with_amai_tokens": null,
+                "same_meter_correlated": false,
+                "confidence": "preliminary_summary"
+            }
+        });
+        assert!(classify_token_report_headline(&headline, 0, 0).is_err());
+    }
 
     #[test]
     fn registry_loads_with_required_matrices() {
