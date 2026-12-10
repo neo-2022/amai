@@ -1,0 +1,12 @@
+services:
+  qdrant:
+    environment:
+      QDRANT__SERVICE__API_KEY: ${AMI_QDRANT_API_KEY:?AMI_QDRANT_API_KEY must be configured before enabling Qdrant authentication}
+  prometheus:
+    command:
+      - --config.file=/etc/prometheus/prometheus.qdrant-auth.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    volumes:
+      - ./tmp/monitoring/prometheus.qdrant-auth.yml:/etc/prometheus/prometheus.qdrant-auth.yml:ro
+      - ./tmp/monitoring/qdrant-api-key:/run/secrets/qdrant-api-key:ro

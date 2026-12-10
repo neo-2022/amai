@@ -612,10 +612,20 @@ stack-а, но и какие deployment promises вообще честно до�
   - `startup_next_action`;
   - `execctl_active_lease`;
   - `required_return_task`;
-  - `project_task_tree`;
-  - `project_task_tree_summary`;
-  - `project_task_ledger`;
-  - `project_task_ledger_summary`.
+  - `required_task_set`;
+  - `required_task_set_summary`.
+- Graph projection is deliberately absent from this model-visible summary; it remains a separate
+  shadow/operator-only surface until principal/ACL and snapshot-consistency gates pass.
+- Skill procedures are also deliberately absent from model-visible `working_state_restore`:
+  `skill_execution_card` and `skill_execution_card_summary` are omitted fail-closed because the
+  current restore producer does not prove principal-bound admission for agent-private skills.
+  Internal skill-card persistence and explicit operator/CLI review surfaces remain separate;
+  they do not authorize model-visible startup disclosure. Re-enable this surface only after the
+  producer uses a reader that binds the selected card to the authenticated caller principal and
+  has dedicated cross-principal isolation coverage. The derived `Карточка:` line is also removed
+  from both public prompt aliases (`chat_start_restore` / `delivery_surface_restore`) and from the
+  persisted startup runtime artifact's `chat_start_restore.prompt_text`; the internal CLI/operator
+  prompt is not changed by this public projection rule.
 - тот же handshake теперь публикует и `resume_enforcement`:
   - `contract_field = execctl_resume_contract_summary`;
   - `resume_state_field = execctl_resume_state`;
@@ -646,9 +656,11 @@ stack-а, но и какие deployment promises вообще честно до�
   и не зависел от текстового парсинга prompt/summary.
 - `execctl_active_lease` существует затем, чтобы клиент видел owner-state текущей линии как object,
   а не пытался угадывать его по summary-строке.
-- `project_task_tree` и `project_task_ledger` теперь тоже surfaced как objects:
-  клиенту больше не нужно довольствоваться только summary-строкой, если он хочет machine-readable
-  active/pending-return tree и durable append-only ledger.
+- Graph restore (`project_task_tree`, `project_task_ledger`, `task_graph_projection_validation`)
+  остаётся shadow/operator-only projection до прохождения principal/ACL и snapshot-consistency gates.
+  Эти поля не входят в model-visible `continuity_startup_summary` и persisted startup runtime artifact.
+  Публичный MCP summary отдаёт только ExecCtl return contract; graph-first диагностический payload
+  доступен только через явно вызванный local CLI/operator path.
 - если `execctl_resume_contract_summary` не `clear`, клиент не имеет права
   молча начинать unrelated work;
 - если `execctl_active_lease.lease_owner_state = previous_session_owner`, клиент не имеет права
@@ -664,9 +676,10 @@ stack-а, но и какие deployment promises вообще честно до�
 - сам `amai_continuity_startup` теперь перед чтением restore-state ещё и делает schema-sync;
   это важно затем, чтобы новый `ExecCtl` lease lane не рвал MCP startup после partial-upgrade
   на ошибке `relation ami.execctl_task_leases does not exist`.
-- кроме static onboarding contract, сам startup теперь materialize-ит и dynamic runtime artifact
+- кроме static onboarding contract, сам startup materialize-ит dynamic runtime artifact
   `.amai/continuity/project-chat-startup-state.json`;
-  там лежит последняя `continuity_startup_summary` и компактный `chat_start_restore.prompt_text`.
+  там лежит machine-only `continuity_startup_summary` (ExecCtl gate + минимальные refs count/status)
+  и компактный `chat_start_restore.prompt_text`; graph tree/ledger/evidence payload туда не входит.
 - static startup contract теперь прямо несёт `runtime_state_artifact`, чтобы client/runtime видел:
   - какой file path ожидать;
   - какую `artifact_version` ожидать;
@@ -677,7 +690,13 @@ stack-а, но и какие deployment promises вообще честно до�
 - это нужно затем, чтобы supported clients и operator tooling могли проверить не только
   installation-time law, но и фактический live return contour:
   `startup_execution_gate`, `startup_next_action`, `required_return_task`, `required_task_set`,
-  `required_task_set_summary`, `execctl_active_lease`, `project_task_tree`, `project_task_ledger`.
+  `required_task_set_summary`, `execctl_active_lease`.
+- persisted `continuity_startup_summary` использует отдельную machine-only runtime форму:
+  `required_task_refs_summary.count`, `integrity_status`, `graph_validation_status` — только
+  значения для fail-closed consistency gate; task/evidence refs и graph projections исключены.
+  Эти пути перечислены отдельно в `runtime_state_artifact.private_runtime_summary_fields` и не
+  входят в публичные `required_summary_fields`/`restored_obligations`. Legacy tree/ledger keys
+  остаются `null` ради schema compatibility.
 - тот же `startup_execution_gate` теперь идёт и прямо в `continuity_startup_summary`, а не только
   в runtime artifact/fallback path.
 - startup contract теперь ещё и pin-ит field-level gate semantics, чтобы клиент знал literal

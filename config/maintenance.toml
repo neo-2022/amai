@@ -3,19 +3,20 @@
 code_index_interval_seconds = 60
 auto_memory_extract_interval_seconds = 300
 memory_consolidation_interval_seconds = 3600
-client_limit_trend_analysis_interval_seconds = 900
 import_packet_quarantine_resolution_interval_seconds = 60
 snapshot_retention_interval_seconds = 3600
 
 # Startup and per-job deadlines. Timed-out jobs are marked degraded and retried
 # on the next interval; failed startup exits so systemd can restart the worker.
+# SIGINT/SIGTERM shutdown drains in-flight periodic jobs and joins the code-index worker.
+# Release computes TimeoutStopSec as max(code_index_max_runtime_seconds, every periodic
+# job max runtime) + 300s; the guarded release also holds the code-index batch lock.
 startup_max_runtime_seconds = 1800
 # Large isolated source files can require more than 30 minutes for full embedding/publication.
 # Keep enough headroom so the durable cursor can advance instead of restarting one file forever.
 code_index_max_runtime_seconds = 7200
 auto_memory_extract_max_runtime_seconds = 900
 memory_consolidation_max_runtime_seconds = 1800
-client_limit_trend_analysis_max_runtime_seconds = 600
 import_packet_quarantine_resolution_max_runtime_seconds = 600
 snapshot_retention_max_runtime_seconds = 900
 artifact_cleanup_max_runtime_seconds = 900

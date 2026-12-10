@@ -36,7 +36,6 @@ pub(crate) use self::dashboard_active_agents::collect_active_agent_live_budget_s
 use self::dashboard_active_agents::user_visible_agent_activity_is_proof_runtime;
 pub(crate) use self::dashboard_agent_scope_activity::{
     active_agent_thread_ids_from_activity, collect_agent_scope_activity,
-    collect_agent_scope_activity_with_recent_client_threads,
 };
 #[cfg(test)]
 use self::dashboard_assistant_scope::dashboard_assistant_scope_source_signature;
@@ -158,20 +157,12 @@ pub(crate) use self::token_budget_runtime_contextual::{
     recent_thread_live_retrieval_context_pack_ids_after_turn, render_context_pack_prompt,
     render_naive_scope_prompt, shared_tokenizer,
 };
-pub(crate) use self::token_budget_runtime_dashboard::{
-    collect_dashboard_report, collect_default_report,
-};
+pub(crate) use self::token_budget_runtime_dashboard::collect_default_report;
 use self::token_budget_runtime_event_flow::*;
 pub(crate) use self::token_budget_runtime_event_flow::{
     attach_whole_cycle_observed_for_context_pack, attach_whole_cycle_observed_for_turn_group,
-    attach_whole_cycle_observed_to_context_pack,
-    attach_whole_cycle_observed_to_turn_group_with_thread_hint,
-    collect_default_report_with_overrides, continuity_restore_observed_config,
-    observe_cli_context_pack_tool_overhead, observe_context_pack_tool_overhead,
     observe_rollout_assistant_generation, preferred_dashboard_thread_binding_hint,
-    prewarm_shared_tokenizer, record_context_pack_event, record_continuity_restore_observed_event,
-    record_continuity_restore_observed_event_with_config, record_verify_benchmark_event,
-    record_verify_context_pack_event,
+    record_verify_benchmark_event, record_verify_context_pack_event,
 };
 pub(crate) use self::token_budget_runtime_maintenance::{
     TokenLedgerRepairRequest, print_client_limit_hourly_burn, print_client_limit_trend_analysis,
@@ -191,7 +182,6 @@ pub(crate) use self::token_budget_runtime_reporting::live_turn_token_budget_even
 pub(crate) use self::token_budget_runtime_reporting::{
     build_current_live_turn_surface, collect_report, enrich_live_event_payload,
 };
-pub(crate) use self::token_budget_runtime_shared::DEFAULT_CLIENT_LIMIT_TREND_ANALYSIS_LOOKBACK_MINUTES;
 use self::token_budget_runtime_shared::{
     ACTIVE_THREAD_HINT_MAX_AGE_MS, ACTIVE_THREAD_HINT_SHARED_CACHE_RELATIVE_PATH,
     ACTIVE_THREAD_HINT_SHARED_CACHE_VERSION, AGENT_CYCLE_TIMELINE_MAX_POINTS,

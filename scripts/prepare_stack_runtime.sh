@@ -2,8 +2,14 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+bash ./scripts/ensure_runtime_credentials.sh
+unset AMI_INDEXER_POSTGRES_DSN AMI_INDEXER_DB_PASSWORD AMI_INDEXER_DB_USER AMI_REQUIRE_INDEXER_POSTGRES_DSN AMI_QDRANT_API_KEY AMI_REQUIRE_QDRANT_API_KEY
 source ./scripts/load_env.sh
 docker_bin="./scripts/docker_wrapper.sh"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet amai-maintenance.service 2>/dev/null; then
+  echo "BLOCKED: maintenance/indexing is active; prepare_stack_runtime cannot alter containers during an indexing lease" >&2
+  exit 1
+fi
 
 cleanup_conflicting_named_container() {
   local name="$1"
@@ -86,3 +92,7 @@ fi
 
 ./scripts/render_nats_config.sh >/dev/null
 ./scripts/render_postgres_config.sh >/dev/null
+if [[ "${AMI_REQUIRE_QDRANT_API_KEY:-0}" == "1" ]]; then
+  ./scripts/render_monitoring_config.sh >/dev/null
+  bash ./scripts/check_qdrant_authenticated_compose.sh
+fi

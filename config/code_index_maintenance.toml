@@ -8,6 +8,10 @@ full_reconcile_interval_seconds = 21600
 # Keep its poll aligned with the 60-second index schedule to avoid four redundant tree walks per pass.
 watch_poll_seconds = 60
 
+# Shared path selection is defined in config/code_index_default.ignore (gitignore glob syntax).
+# Each registered project root may add rules in its own .amai-indexerignore.
+# The combined policy digest is persisted with every full source inventory; policy changes
+# invalidate an old cursor/snapshot before another batch or stale cleanup can proceed.
 # Only explicitly reviewed, stable symlink roots may be listed here.
 # Keep this table empty until project-root boundaries have been checked.
 [allowed_symlink_roots]

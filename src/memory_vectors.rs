@@ -3,11 +3,7 @@
 //! Postgres остаётся истиной; Qdrant — ускоритель. Любая ошибка вектора не ломает FTS-recall.
 
 use anyhow::{Context, Result, bail};
-use qdrant_client::Payload;
-use qdrant_client::qdrant::{
-    Condition, DeletePointsBuilder, Filter, PointStruct, PointsIdsList, SearchPointsBuilder,
-    UpsertPointsBuilder,
-};
+use qdrant_client::qdrant::{Condition, DeletePointsBuilder, Filter, SearchPointsBuilder};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_postgres::{Client, Row};
@@ -21,6 +17,14 @@ pub struct MemoryRetrievalPolicy {
     pub policy_version: String,
     pub minimum_semantic_similarity: f32,
     pub semantic_preferred_fraction: f64,
+}
+
+fn ensure_memory_vector_cardinality(expected_cards: usize, actual_vectors: usize) -> Result<()> {
+    anyhow::ensure!(
+        expected_cards == actual_vectors,
+        "memory vectors: embedder returned {actual_vectors} vectors for {expected_cards} cards; refusing partial Qdrant publication"
+    );
+    Ok(())
 }
 
 /// Load the runtime policy from the canonical repository config; invalid policy disables only
@@ -113,8 +117,15 @@ async fn index_card_rows(cfg: &AppConfig, db: &Client, rows: Vec<Row>) -> Result
         .iter()
         .map(|row| card_text(row.get(1), row.get(2), row.get(3)))
         .collect();
-    let vectors = embed::embed_memory_texts(cfg, &texts, false)?;
+    let vectors = embed::embed_memory_texts(cfg, &texts, false).await?;
+    ensure_memory_vector_cardinality(rows.len(), vectors.len())?;
     let qdrant_client = qdrant::connect(cfg)?;
+    let memory_collection = qdrant::resolve_alias_binding(
+        &qdrant_client,
+        &cfg.qdrant_alias_memory,
+        &cfg.qdrant_collection_memory,
+    )
+    .await?;
     let mut points = Vec::with_capacity(rows.len());
     for (row, vector) in rows.iter().zip(vectors) {
         let card_id: Uuid = row.get(0);
@@ -122,22 +133,28 @@ async fn index_card_rows(cfg: &AppConfig, db: &Client, rows: Vec<Row>) -> Result
         let namespace_id: Uuid = row.get(5);
         let project_code: String = row.get(6);
         let namespace_code: String = row.get(7);
-        let payload: Payload = json!({
-            "memory_card_id": card_id.to_string(),
-            "project_id": project_id.to_string(),
-            "namespace_id": namespace_id.to_string(),
-            "project_code": project_code,
-            "namespace_code": namespace_code,
-        })
-        .try_into()?;
-        points.push(PointStruct::new(card_id.to_string(), vector, payload));
+        points.push(qdrant::VectorPoint {
+            point_id: card_id,
+            vector,
+            payload: json!({
+                "memory_card_id": card_id.to_string(),
+                "project_id": project_id.to_string(),
+                "namespace_id": namespace_id.to_string(),
+                "project_code": project_code,
+                "namespace_code": namespace_code,
+            }),
+        });
     }
-    qdrant_client
-        .upsert_points(UpsertPointsBuilder::new(&cfg.qdrant_alias_memory, points).wait(true))
-        .await
-        .context("memory vectors: upsert failed")?;
+    let written_ids =
+        qdrant::insert_points_only_verified(&qdrant_client, &memory_collection, points)
+            .await
+            .context("memory vectors: insert-only upsert failed")?;
 
     let ids: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+    anyhow::ensure!(
+        written_ids == ids,
+        "memory vectors: Qdrant returned a different point-ID set"
+    );
     let updated = match db
         .query(
             "UPDATE ami.memory_cards SET qdrant_point_id = memory_card_id, qdrant_collection_alias = $2 WHERE memory_card_id = ANY($1) AND status = 'active' AND truth_state = 'current' RETURNING memory_card_id",
@@ -156,13 +173,18 @@ async fn index_card_rows(cfg: &AppConfig, db: &Client, rows: Vec<Row>) -> Result
         updated.iter().map(|row| row.get(0)).collect();
     let stale_ids: Vec<_> = ids.iter().filter(|id| !indexed_ids.contains(id)).collect();
     if !stale_ids.is_empty() {
+        let stale_point_ids = stale_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>();
         qdrant_client
             .delete_points(
-                DeletePointsBuilder::new(&cfg.qdrant_alias_memory)
+                DeletePointsBuilder::new(&memory_collection)
                     .wait(true)
-                    .points(PointsIdsList {
-                        ids: stale_ids.iter().map(|id| id.to_string().into()).collect(),
-                    }),
+                    .points(Filter::must([
+                        Condition::has_id(stale_point_ids.iter().cloned()),
+                        Condition::matches("memory_card_id", stale_point_ids.clone()),
+                    ])),
             )
             .await
             .context("memory vectors: stale upsert cleanup failed")?;
@@ -178,14 +200,21 @@ pub async fn search_cards(
     query: &str,
     limit: u64,
 ) -> Result<Vec<(Uuid, f32)>> {
-    let vector = embed::embed_memory_texts(cfg, &[query.to_string()], true)?
+    let vector = embed::embed_memory_texts(cfg, &[query.to_string()], true)
+        .await?
         .into_iter()
         .next()
         .context("memory vectors: empty query embedding")?;
     let client = qdrant::connect(cfg)?;
+    let memory_collection = qdrant::resolve_alias_binding(
+        &client,
+        &cfg.qdrant_alias_memory,
+        &cfg.qdrant_collection_memory,
+    )
+    .await?;
     let response = client
         .search_points(
-            SearchPointsBuilder::new(&cfg.qdrant_alias_memory, vector, limit)
+            SearchPointsBuilder::new(&memory_collection, vector, limit)
                 .filter(Filter::must([
                     Condition::matches("project_code", project_code.to_string()),
                     Condition::matches("namespace_code", namespace_code.to_string()),
@@ -223,13 +252,21 @@ pub async fn drop_inactive_card_points(cfg: &AppConfig, db: &Client) -> Result<u
     }
     let ids: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
     let client = qdrant::connect(cfg)?;
+    let memory_collection = qdrant::resolve_alias_binding(
+        &client,
+        &cfg.qdrant_alias_memory,
+        &cfg.qdrant_collection_memory,
+    )
+    .await?;
+    let point_ids = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
     client
         .delete_points(
-            DeletePointsBuilder::new(&cfg.qdrant_alias_memory)
+            DeletePointsBuilder::new(&memory_collection)
                 .wait(true)
-                .points(PointsIdsList {
-                    ids: ids.iter().map(|id| id.to_string().into()).collect(),
-                }),
+                .points(Filter::must([
+                    Condition::has_id(point_ids.iter().cloned()),
+                    Condition::matches("memory_card_id", point_ids.clone()),
+                ])),
         )
         .await
         .context("memory vectors: delete failed")?;
@@ -244,6 +281,13 @@ pub async fn drop_inactive_card_points(cfg: &AppConfig, db: &Client) -> Result<u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_embedding_vector_count_must_match_rows_before_qdrant() {
+        assert!(super::ensure_memory_vector_cardinality(3, 3).is_ok());
+        assert!(super::ensure_memory_vector_cardinality(3, 2).is_err());
+        assert!(super::ensure_memory_vector_cardinality(0, 0).is_ok());
+    }
+
     #[test]
     fn semantic_retrieval_policy_is_versioned_and_in_range() {
         let policy = super::memory_retrieval_policy().expect("valid memory retrieval policy");

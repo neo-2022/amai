@@ -2,8 +2,13 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+unset AMI_INDEXER_POSTGRES_DSN AMI_INDEXER_DB_PASSWORD AMI_INDEXER_DB_USER AMI_REQUIRE_INDEXER_POSTGRES_DSN AMI_QDRANT_API_KEY AMI_REQUIRE_QDRANT_API_KEY
 source ./scripts/load_env.sh
 ./scripts/render_monitoring_config.sh
+if [[ "${AMI_REQUIRE_QDRANT_API_KEY:-0}" == "1" ]]; then
+  bash ./scripts/check_qdrant_authenticated_compose.sh
+  bash ./scripts/verify_qdrant_authenticated_runtime.sh
+fi
 
 mkdir -p ./tmp
 
@@ -63,7 +68,11 @@ require_command curl
 require_command rg
 
 docker compose --profile monitoring rm -sf prometheus grafana >/dev/null 2>&1 || true
-docker compose --profile monitoring up -d --force-recreate prometheus grafana
+if [[ "${AMI_REQUIRE_QDRANT_API_KEY:-0}" == "1" ]]; then
+  docker compose --env-file .env --profile monitoring -f compose.yaml -f compose.qdrant-auth.yaml up -d --force-recreate prometheus grafana
+else
+  docker compose --profile monitoring up -d --force-recreate prometheus grafana
+fi
 wait_for_http_ready \
   "Prometheus" \
   "http://127.0.0.1:${AMI_PROMETHEUS_PORT}/-/ready" \

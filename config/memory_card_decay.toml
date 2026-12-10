@@ -1,0 +1,27 @@
+# AMAI memory lifecycle policy: card decay, touch reinforcement, consolidation.
+# PostgreSQL is the truth source; this file tunes the forgetting loop.
+# Code keeps safe defaults and falls back here if this file is missing or invalid,
+# so the core memory cycle never blocks on configuration drift.
+
+contract_version = "memory-card-decay-policy-v1"
+
+# Half-life of card strength decay under the consolidation pass:
+# strength = strength * 0.5^(elapsed / half_life). Immutable derivation kinds
+# (raw_capture, operator_write, verified_write_back) and durable/legal_hold
+# retention are never decayed regardless of these values.
+decay_half_life_days = 90.0
+
+# Cards whose decayed strength falls below this threshold and whose age exceeds
+# archive_min_age_days move to status='archived' (permanent truth archive,
+# never physically deleted).
+archive_strength_threshold = 0.05
+archive_min_age_days = 180.0
+
+# Usage reinforcement on retrieval touch:
+# strength = strength + (1 - strength) * access_strength_gain.
+# Saturation-safe: strength never exceeds 1.0.
+access_strength_gain = 0.25
+
+# Per-pass caps keep maintenance bounded on high-load hosts.
+max_duplicates_per_pass = 500
+max_item_duplicates_per_pass = 2000

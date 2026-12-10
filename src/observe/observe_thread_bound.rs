@@ -66,145 +66,23 @@ fn strict_auto_thread_binding_hint_from_agent_scope_activity(activity: Value) ->
 
 pub(super) async fn thread_bound_dashboard_payload(
     state: &ObserveState,
-    thread_id: &str,
+    _thread_id: &str,
 ) -> Result<Value> {
-    let snapshot = merged_thread_bound_snapshot_with_meta(state, thread_id).await?;
+    // Thread-bound budget data is refreshed by /api/client-budget-live?thread_id=...
+    // Keep the generic dashboard on the provider-neutral cached snapshot.
+    let snapshot = cached_snapshot_with_meta(state).await?;
     let mut payload = dashboard::build_payload(
         &state.cfg,
         &snapshot,
         &state.bind,
         state.dashboard_refresh_ms,
     )?;
-    if payload.get("client_budget_live").is_none()
-        && let Some(root) = payload.as_object_mut()
-    {
-        root.insert(
-            "client_budget_live".to_string(),
-            dashboard::client_budget_live_payload(&snapshot),
-        );
-    }
     let cache = state.cache.read().await;
     Ok(attach_observe_cache_to_dashboard_payload(
         payload,
         &cache,
         state.dashboard_refresh_ms,
     ))
-}
-
-pub(super) async fn merged_thread_bound_snapshot_with_meta(
-    state: &ObserveState,
-    thread_id: &str,
-) -> Result<Value> {
-    let thread_bound_snapshot = thread_bound_snapshot_with_meta(state, thread_id).await?;
-    let base_snapshot = match cached_snapshot_with_meta(state).await {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            refresh_observe_cache(
-                state.cache.clone(),
-                state.cfg.clone(),
-                state.bind.clone(),
-                state.dashboard_refresh_ms,
-            )
-            .await?;
-            cached_snapshot_with_meta(state).await?
-        }
-    };
-    let snapshot = merge_thread_bound_client_budget_snapshot_into_base_snapshot(
-        &base_snapshot,
-        &thread_bound_snapshot,
-    );
-    Ok(snapshot)
-}
-
-pub(super) fn merge_thread_bound_client_budget_snapshot_into_base_snapshot(
-    base_snapshot: &Value,
-    thread_bound_snapshot: &Value,
-) -> Value {
-    let mut merged = base_snapshot.clone();
-    let token_budget_report = &thread_bound_snapshot["token_budget_report"];
-    if token_budget_report.is_object() {
-        let base_outer = &base_snapshot["token_budget_report"];
-        if base_outer.is_object()
-            && base_outer["token_budget_report"].is_object()
-            && token_budget_report["token_budget_report"].is_object()
-        {
-            let mut merged_outer = base_outer.clone();
-            let mut merged_inner = base_outer["token_budget_report"].clone();
-            if let Some(merged_inner_object) = merged_inner.as_object_mut() {
-                for key in [
-                    "current_session",
-                    "live_response_latency",
-                    "client_live_meter",
-                    "personal_agent_kpi",
-                    "client_limit_hourly_burn",
-                    "current_live_turn",
-                    "client_budget_target_percent",
-                    "filters",
-                ] {
-                    if token_budget_report["token_budget_report"][key].is_null() {
-                        continue;
-                    }
-                    if key == "live_response_latency"
-                        && should_keep_base_live_response_latency(
-                            &base_outer["token_budget_report"][key],
-                            &token_budget_report["token_budget_report"][key],
-                        )
-                    {
-                        continue;
-                    }
-                    merged_inner_object.insert(
-                        key.to_string(),
-                        token_budget_report["token_budget_report"][key].clone(),
-                    );
-                }
-                if base_outer["token_budget_report"]["statement_previews"].is_object()
-                    || token_budget_report["token_budget_report"]["statement_previews"].is_object()
-                {
-                    let mut merged_statement_previews =
-                        base_outer["token_budget_report"]["statement_previews"].clone();
-                    if let Some(statement_previews_object) =
-                        merged_statement_previews.as_object_mut()
-                        && token_budget_report["token_budget_report"]["statement_previews"]
-                            ["current_session"]
-                            .is_object()
-                        {
-                            statement_previews_object.insert(
-                                "current_session".to_string(),
-                                token_budget_report["token_budget_report"]["statement_previews"]
-                                    ["current_session"]
-                                    .clone(),
-                            );
-                        }
-                    merged_inner_object
-                        .insert("statement_previews".to_string(), merged_statement_previews);
-                }
-            }
-            if let Some(merged_outer_object) = merged_outer.as_object_mut() {
-                merged_outer_object.insert("token_budget_report".to_string(), merged_inner);
-            }
-            merged["token_budget_report"] = merged_outer;
-        } else {
-            merged["token_budget_report"] = token_budget_report.clone();
-        }
-    }
-    let latest_repo_restore = &thread_bound_snapshot["latest_repo_working_state_restore"];
-    if latest_repo_restore.is_object() {
-        merged["latest_repo_working_state_restore"] = latest_repo_restore.clone();
-    }
-    merged
-}
-
-fn live_response_latency_total_sample_count(surface: &Value) -> u64 {
-    ["current_session", "rolling_window"]
-        .into_iter()
-        .filter_map(|scope| surface[scope]["sample_count"].as_u64())
-        .sum()
-}
-
-fn should_keep_base_live_response_latency(base_surface: &Value, thread_surface: &Value) -> bool {
-    let base_count = live_response_latency_total_sample_count(base_surface);
-    let thread_count = live_response_latency_total_sample_count(thread_surface);
-    base_count > 0 && thread_count == 0
 }
 
 pub(super) async fn thread_bound_snapshot_with_meta(

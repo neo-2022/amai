@@ -1,0 +1,39 @@
+# Resource Governor policy inputs. This config computes budgets only;
+# it does not apply cgroup/systemd limits until the separately gated Phase 3.
+mode = "adaptive"
+# Runtime enforcement remains disabled until the integrated qualification gate passes.
+enforcement_enabled = false
+reserve_percent = 10.0
+# Optional absolute floors for operator-defined deployments. Zero disables the
+# absolute floor; the percentage reserve remains active on every host.
+minimum_ram_headroom_bytes = 0
+minimum_vram_headroom_bytes = 0
+maximum_sample_age_ms = 2500
+maximum_infrastructure_sample_age_ms = 2500
+infrastructure_probe_timeout_ms = 1000
+postgres_connection_pressure_ratio = 0.85
+postgres_lock_wait_pressure_count = 1
+qdrant_update_queue_pressure = 64
+nats_slow_consumers_pressure = 1
+infrastructure_recovery_healthy_samples = 3
+memory_psi_some_critical_percent = 5.0
+memory_psi_full_critical_percent = 1.0
+cpu_psi_some_throttle_percent = 10.0
+io_psi_some_throttle_percent = 10.0
+# Candidate fast memory-pressure thresholds; qualify with replay/live host measurements.
+direct_reclaim_pages_critical_per_sample = 1
+kswapd_reclaim_pages_critical_per_sample = 65536
+swap_io_pages_critical_per_sample = 16384
+swap_growth_critical_bytes_per_sample = 67108864 # 64 MiB/sample
+recovery_increase_percent_per_sample = 2.0
+
+# Optional operator caps. In adaptive mode they are upper bounds.
+# manual_cpu_percent_cap is a percentage of total online host CPU capacity;
+# manual_cpu_cores_cap may add a stricter absolute ceiling. Manual mode requires
+# at least one CPU cap; RAM remains dynamically bounded by host/cgroup pressure.
+# GPU admission additionally requires a qualified CUDA-enabled FastEmbed runtime.
+# Example operator caps (uncomment to use):
+# manual_cpu_percent_cap = 30.0
+# manual_cpu_cores_cap = 3.0
+# manual_ram_bytes_cap = 6442450944
+# manual_gpu_vram_bytes_cap = 8589934592

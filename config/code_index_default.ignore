@@ -1,0 +1,40 @@
+# Default source-selection policy shared by every registered project root.
+# Project-specific additions belong in each root's .amai-indexerignore.
+**/.git/
+**/.amai/
+# Policy files control indexing and are configuration, not source documents.
+/.amai-indexerignore
+**/target/
+**/state/
+**/tmp/
+**/.fastembed_cache/
+**/.venv/
+**/node_modules/
+**/.next/
+**/dist/
+**/build/
+**/coverage/
+**/venv/
+**/site-packages/
+**/__pycache__/
+**/vendor/
+**/.kilo/
+**/.opencode/
+**/.claude/
+**/.cursor/
+**/.cache/
+**/third_party/
+**/target-worker-adapter/
+**/target-worker2/
+# Exclude backup trees by directory category, not filenames containing "backup".
+**/backup/
+**/backups/
+**/backup-*/
+**/*-backup/
+**/*-backup-*/
+# Preserve the previous case-insensitive backup-directory classification.
+**/[bB][aA][cC][kK][uU][pP]/
+**/[bB][aA][cC][kK][uU][pP][sS]/
+**/[bB][aA][cC][kK][uU][pP]-*/
+**/*-[bB][aA][cC][kK][uU][pP]/
+**/*-[bB][aA][cC][kK][uU][pP]-*/

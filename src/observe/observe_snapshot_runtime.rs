@@ -344,12 +344,6 @@ async fn build_snapshot_with_connected_admin_db(
         latest_clean_benchmark_snapshot(db, "retrieval_load_cold", "load_verification"),
     )
     .await?;
-    let latest_token_benchmark = timed_future(
-        &mut observe_refresh_stage_ms,
-        "latest_token_benchmark",
-        postgres::latest_observability_snapshot(db, "token_benchmark"),
-    )
-    .await?;
     let latest_procedural_benchmark = timed_future(
         &mut observe_refresh_stage_ms,
         "latest_procedural_benchmark",
@@ -461,7 +455,6 @@ async fn build_snapshot_with_connected_admin_db(
         "latest_retrieval_load_hot_raw": latest_load_hot_raw,
         "latest_retrieval_load_cold": latest_load_cold,
         "latest_retrieval_load_cold_raw": latest_load_cold_raw,
-        "latest_token_benchmark": latest_token_benchmark,
         "latest_procedural_benchmark": latest_procedural_benchmark,
         "procedural_benchmark_history": procedural_benchmark_history,
         "latest_memory_benchmark_score": latest_memory_benchmark_score,

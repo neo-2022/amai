@@ -57,9 +57,9 @@ mod tests {
             "window.addEventListener(\"pageshow\", () => scheduleForcedDashboardRefresh(\"window_pageshow\"));"
         ));
         assert!(html.contains("const dashboardThreadId = new URLSearchParams(window.location.search).get(\"thread_id\");"));
-        assert!(html.contains(
-            "fetchWithTimeout(\n          apiPathWithThreadHint(\"/api/client-budget-live\")"
-        ));
+        assert!(!html.contains("/api/client-budget-live"));
+        assert!(!html.contains("fetchClientBudgetLivePayload"));
+        assert!(!html.contains("syncClientBudgetLiveRows"));
         assert!(html.contains(
             "fetchWithTimeout(\n          apiPathWithThreadHint(\"/api/remediation-bundles?limit=20\")"
         ));
@@ -74,9 +74,8 @@ mod tests {
         ));
         assert!(html.contains("renderRemediationPanel(remediationPayload);"));
         assert!(html.contains("scheduleForcedDashboardRefresh(\"initial_boot\");"));
-        assert!(html.contains(
-            "fetchWithTimeout(\n          apiPathWithThreadHint(\"/api/dashboard-live-summary\")"
-        ));
+        assert!(!html.contains("/api/dashboard-live-summary"));
+        assert!(!html.contains("syncDashboardLiveSummary"));
         assert!(html.contains(
             "if (Array.isArray(payload.service_cards)) {\n        renderCards(\"service-cards\", payload.service_cards, \"service-card\");\n      }"
         ));
@@ -98,7 +97,7 @@ mod tests {
         assert!(!html.contains(
             "setInterval(() => syncDashboardLiveSummary(false), DASHBOARD_LIVE_SUMMARY_REFRESH_MS);"
         ));
-        assert!(html.contains(
+        assert!(!html.contains(
             "setInterval(() => syncClientBudgetLiveRows(false), CLIENT_BUDGET_LIVE_REFRESH_MS);"
         ));
         assert!(!html.contains("setInterval(() => loadDashboard(false), REFRESH_MS);"));

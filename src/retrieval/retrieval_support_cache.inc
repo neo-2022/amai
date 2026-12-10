@@ -1,52 +1,8 @@
-fn build_query_embedder(cfg: &AppConfig) -> Result<TextEmbedding> {
-    let model = match cfg.code_embed_model.as_str() {
-        "jina_base_code" => EmbeddingModel::JinaEmbeddingsV2BaseCode,
-        "multilingual_e5_small" => EmbeddingModel::MultilingualE5Small,
-        "multilingual_e5_base" => EmbeddingModel::MultilingualE5Base,
-        other => return Err(anyhow!("unsupported code embedding model: {other}")),
-    };
-    TextEmbedding::try_new(
-        InitOptions::new(model)
-            .with_show_download_progress(false)
-            .with_intra_threads(crate::config::embedding_intra_threads()?),
-    )
-}
-
-fn embed_query(cfg: &AppConfig, query: &str) -> Result<(Vec<f32>, u128)> {
-    let started = Instant::now();
-    let cache = QUERY_EMBEDDER.get_or_init(|| Mutex::new(None));
-    let mut guard = cache
-        .lock()
-        .map_err(|_| anyhow!("query embedder cache lock poisoned"))?;
-    let needs_rebuild = guard
-        .as_ref()
-        .map(|cached| cached.model != cfg.code_embed_model)
-        .unwrap_or(true);
-    if needs_rebuild {
-        *guard = Some(CachedQueryEmbedder {
-            model: cfg.code_embed_model.clone(),
-            embedder: build_query_embedder(cfg)?,
-            query_cache: HashMap::new(),
-        });
-    }
-    let cached = guard
-        .as_mut()
-        .ok_or_else(|| anyhow!("query embedder cache unexpectedly empty"))?;
-    if let Some(vector) = cached.query_cache.get(query).cloned() {
-        return Ok((vector, started.elapsed().as_millis()));
-    }
-    let embeddings = cached.embedder.embed(&[query.to_string()], Some(1))?;
-    let vector = embeddings
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("semantic embedder returned no query vector"))?;
-    if cached.query_cache.len() >= 64
-        && let Some(oldest_key) = cached.query_cache.keys().next().cloned()
-    {
-        cached.query_cache.remove(&oldest_key);
-    }
-    cached.query_cache.insert(query.to_string(), vector.clone());
-    Ok((vector, started.elapsed().as_millis()))
+async fn embed_query(cfg: &AppConfig, query: &str) -> Result<(Vec<f32>, u128)> {
+    // Retrieval and skill ranking share the process-wide code embedder/cache. A second
+    // TextEmbedding session here duplicated the same ONNX model and thread pool in the MCP
+    // process, bypassing the shared embed.rs cache and increasing resident memory.
+    crate::embed::embed_text(cfg, query).await
 }
 
 fn local_repo_document_snippet(repo_root: &str, relative_path: &str) -> Result<Option<String>> {

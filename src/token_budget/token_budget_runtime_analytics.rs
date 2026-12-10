@@ -27,14 +27,19 @@ fn derived_client_prompt_tokens(
     if event.query.is_empty() {
         return None;
     }
-    if !tokenizer_cache.contains_key(&event.tokenizer) {
+    let tokenizer_name = match event.tokenizer.as_str() {
+        "o200k_base" => "o200k_base",
+        "cl100k_base" => "cl100k_base",
+        _ => return None,
+    };
+    if !tokenizer_cache.contains_key(tokenizer_name) {
         tokenizer_cache.insert(
-            event.tokenizer.clone(),
-            build_tokenizer(&event.tokenizer).ok(),
+            tokenizer_name.to_owned(),
+            build_tokenizer(tokenizer_name).ok(),
         );
     }
     tokenizer_cache
-        .get(&event.tokenizer)
+        .get(tokenizer_name)
         .and_then(|tokenizer| tokenizer.as_ref())
         .map(|tokenizer| tokenizer.encode_with_special_tokens(&event.query).len() as u64)
 }
@@ -2142,5 +2147,92 @@ mod latency_measurement_tests {
             }
         });
         assert_eq!(total_latency_ms(&payload), 7.0);
+    }
+}
+
+#[cfg(test)]
+mod derived_client_prompt_tokens_tests {
+    use super::*;
+
+    fn event(client_prompt_tokens: Option<u64>, query: &str, tokenizer: &str) -> TokenBudgetEvent {
+        TokenBudgetEvent {
+            client_prompt_tokens,
+            query: query.to_owned(),
+            tokenizer: tokenizer.to_owned(),
+            ..TokenBudgetEvent::default()
+        }
+    }
+
+    #[test]
+    fn unsupported_tokenizer_names_do_not_grow_cache() {
+        let mut cache = HashMap::<String, Option<CoreBPE>>::new();
+
+        for index in 0..128 {
+            let unknown = format!("unsupported-{index}");
+            assert_eq!(
+                derived_client_prompt_tokens(&event(None, "hello", &unknown), &mut cache),
+                None
+            );
+        }
+        for unsupported in [
+            "",
+            "O200K_BASE",
+            "Cl100K_Base",
+            " o200k_base",
+            "cl100k_base ",
+        ] {
+            assert_eq!(
+                derived_client_prompt_tokens(&event(None, "hello", unsupported), &mut cache),
+                None
+            );
+        }
+
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn explicit_zero_precedes_empty_query_and_unsupported_tokenizer() {
+        let mut cache = HashMap::<String, Option<CoreBPE>>::new();
+
+        assert_eq!(
+            derived_client_prompt_tokens(&event(Some(0), "", "unsupported"), &mut cache),
+            Some(0)
+        );
+        assert_eq!(
+            derived_client_prompt_tokens(&event(Some(17), "hello", "unsupported"), &mut cache),
+            Some(17)
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn missing_explicit_tokens_with_empty_query_returns_none_without_cache_entry() {
+        let mut cache = HashMap::<String, Option<CoreBPE>>::new();
+
+        assert_eq!(
+            derived_client_prompt_tokens(&event(None, "", "o200k_base"), &mut cache),
+            None
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn supported_tokenizers_reuse_only_the_two_allowed_cache_entries() {
+        let mut cache = HashMap::<String, Option<CoreBPE>>::new();
+
+        for tokenizer in ["o200k_base", "cl100k_base"] {
+            let sample = event(None, "Amai tokenizer cache regression.", tokenizer);
+            let first = derived_client_prompt_tokens(&sample, &mut cache);
+            let size_after_first = cache.len();
+            let second = derived_client_prompt_tokens(&sample, &mut cache);
+
+            assert_eq!(first, second);
+            assert_eq!(size_after_first, cache.len());
+            assert!(cache.len() <= 2);
+        }
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("o200k_base"));
+        assert!(cache.contains_key("cl100k_base"));
     }
 }

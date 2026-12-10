@@ -10,8 +10,30 @@ source "${AMAI_PROOF_REPO_ROOT}/scripts/isolate_proof_environment.sh"
 source "./scripts/stage2_fixture_roots.sh"
 stage2_prepare_fixture_roots "$PWD"
 
-./scripts/bootstrap_stack.sh
-./scripts/benchmark_contamination_preflight.sh
+maintenance_active=0
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet amai-maintenance.service 2>/dev/null; then
+  maintenance_active=1
+  # Never restart the production stack underneath an active maintenance/indexing worker.
+  # Reuse only the already-running authenticated services after read-only readiness checks.
+  psql "${AMI_POSTGRES_DSN}" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
+  bash ./scripts/verify_qdrant_authenticated_runtime.sh
+  cargo run --release --quiet -- bootstrap stack
+  echo "[proof_accuracy] existing PostgreSQL/Qdrant stack is ready; skipped lifecycle transition" >&2
+elif [[ "${AMAI_REUSE_EXISTING_STACK:-0}" == "1" ]]; then
+  # Explicitly reuse an already-running stack without Docker/systemd lifecycle changes.
+  psql "${AMI_POSTGRES_DSN}" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
+  bash ./scripts/verify_qdrant_authenticated_runtime.sh
+  cargo run --release --quiet -- bootstrap stack
+  echo "[proof_accuracy] explicit reuse of the existing stack; skipped lifecycle transition" >&2
+  maintenance_active=1
+else
+  ./scripts/bootstrap_stack.sh
+fi
+if [[ "${maintenance_active}" == "0" ]]; then
+  ./scripts/benchmark_contamination_preflight.sh
+else
+  echo "[proof_accuracy] accuracy-only run; skipped benchmark process preflight while production observe/maintenance are active" >&2
+fi
 
 cargo run --release --quiet -- project register \
   --code project_alpha \
@@ -65,4 +87,17 @@ printf '%s\n' "$output" | rg '"eval_verdict_model_version": "memory-eval-verdict
 printf '%s\n' "$output" | rg '"name": "strict_local_fail_closed"' >/dev/null
 printf '%s\n' "$output" | rg '"name": "hostile_fail_closed"' >/dev/null
 
-printf 'proof_accuracy: ok\n'
+artifact_stamp="$(date -u +%Y%m%dT%H%M%S%N)"
+artifact_dir="${AMAI_ACCURACY_PROOF_ARTIFACT_ROOT:-target/accuracy-proof}/${artifact_stamp}"
+mkdir -p "${artifact_dir}"
+printf '%s\n' "$output" > "${artifact_dir}/accuracy-verification.json"
+proof_source_sha256="$( { git rev-parse HEAD && git diff --binary HEAD -- src sql config scripts vendor .cargo Cargo.toml Cargo.lock build.rs .env.example && git ls-files -z -o --exclude-standard -- src sql config scripts vendor .cargo build.rs .env.example | xargs -0 -r sha256sum; } | sha256sum | cut -d' ' -f1)"
+{
+  printf 'status=PASS\n'
+  printf 'database=%s\n' "${AMI_PG_DB}"
+  printf 'git_head=%s\n' "$(git rev-parse HEAD)"
+  printf 'source_sha256=%s\n' "${proof_source_sha256}"
+  printf 'isolated_qdrant_collection=%s\n' "${AMI_QDRANT_COLLECTION_CODE:-}"
+  printf 'isolated_s3_bucket=%s\n' "${AMI_S3_BUCKET_ARTIFACTS:-}"
+} > "${artifact_dir}/manifest.txt"
+printf 'proof_accuracy: ok (artifact=%s)\n' "${artifact_dir}"

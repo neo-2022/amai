@@ -6,12 +6,10 @@ use std::path::{Path, PathBuf};
 use super::{
     ContinuityStartupStateArgs, StartupRuntimeStateAudit, canonical_path,
     compact_project_task_ledger_for_startup, compact_project_task_tree_for_startup,
-    compact_startup_runtime_client_budget_guard, compact_startup_runtime_execctl_active_lease,
+    compact_startup_runtime_execctl_active_lease,
     compact_startup_runtime_execctl_resume_obligation,
     compact_startup_runtime_required_return_task, compact_startup_runtime_startup_next_action,
     compact_startup_runtime_summary_startup_execution_gate,
-    compact_startup_state_cli_blocking_reply_contract,
-    compact_startup_state_cli_client_budget_guard, compact_startup_state_cli_reply_execution_gate,
     compact_startup_state_cli_required_return_task,
     compact_startup_state_cli_startup_execution_gate,
     compact_startup_state_cli_startup_next_action, copy_if_present, hex_sha256, now_epoch_ms,
@@ -90,22 +88,21 @@ fn evaluate_startup_execution_gate_consistency(
     let required_task_set_count = summary["required_task_set"]
         .as_array()
         .map(|items| items.len() as u64);
-    let required_task_refs_count = summary["required_task_refs"]
-        .as_array()
-        .map(|items| items.len() as u64);
+    let required_task_refs_count = summary["required_task_refs_summary"]["count"].as_u64();
     let gate_required_task_refs_count = startup_execution_gate["required_task_refs_count"].as_u64();
-    let gate_required_task_refs_present = startup_execution_gate["required_task_refs_present"].as_bool();
+    let gate_required_task_refs_present =
+        startup_execution_gate["required_task_refs_present"].as_bool();
     let gate_must_preserve_required_task_refs =
         startup_execution_gate["must_preserve_required_task_refs"].as_bool();
-    let required_task_refs_integrity_status = summary["required_task_refs_integrity"]["status"]
-        .as_str();
-    let required_task_refs_graph_status = summary["required_task_refs_integrity"]["graph_validation"]["status"]
-        .as_str();
+    let required_task_refs_integrity_status =
+        summary["required_task_refs_summary"]["integrity_status"].as_str();
+    let required_task_refs_graph_status =
+        summary["required_task_refs_summary"]["graph_validation_status"].as_str();
     let required_task_refs_valid = required_task_refs_count.is_some_and(|count| count > 0)
         && required_task_refs_integrity_status == Some("resolved")
         && required_task_refs_graph_status == Some("valid");
-    let required_return_worklist_nonempty = required_task_set_count.is_some_and(|count| count > 0)
-        || required_task_refs_valid;
+    let required_return_worklist_nonempty =
+        required_task_set_count.is_some_and(|count| count > 0) || required_task_refs_valid;
     let gate_required_task_refs_integrity_status =
         startup_execution_gate["required_task_refs_integrity_status"].as_str();
     let gate_required_task_refs_graph_validation_status =
@@ -198,11 +195,16 @@ fn evaluate_startup_execution_gate_consistency(
                 ok = false;
             }
             if required_task_refs_count.is_none()
+                || required_task_refs_integrity_status.is_none()
+                || required_task_refs_graph_status.is_none()
                 || gate_required_task_refs_count != required_task_refs_count
-                || gate_required_task_refs_present != required_task_refs_count.map(|count| count > 0)
-                || gate_must_preserve_required_task_refs != required_task_refs_count.map(|count| count > 0)
+                || gate_required_task_refs_present
+                    != required_task_refs_count.map(|count| count > 0)
+                || gate_must_preserve_required_task_refs
+                    != required_task_refs_count.map(|count| count > 0)
                 || gate_required_task_refs_integrity_status != required_task_refs_integrity_status
-                || gate_required_task_refs_graph_validation_status != required_task_refs_graph_status
+                || gate_required_task_refs_graph_validation_status
+                    != required_task_refs_graph_status
                 || gate_required_return_worklist_nonempty != Some(required_return_worklist_nonempty)
             {
                 ok = false;
@@ -308,11 +310,10 @@ fn inspect_startup_runtime_state_artifact_payload(
         Some(payload["source_summary_field"].as_str() == Some("continuity_startup_summary"));
     let agent_workflow_guard_present = Some(payload["agent_workflow_guard"].is_object());
     let workflow_promotion_state_present = Some(payload["workflow_promotion_state"].is_object());
-    let prompt_text_present = Some(
-        payload["chat_start_restore"]["prompt_text"]
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty()),
-    );
+    // The persisted artifact audit must use the same public prompt projection
+    // as artifact creation. A raw `Карточка:`-only prompt is not an admitted
+    // startup prompt, even if its source string is non-empty.
+    let prompt_text_present = Some(public_startup_prompt_text_present(payload));
     let startup_next_action_present = Some(summary["startup_next_action"].is_object());
     let startup_execution_gate_present = Some(payload["startup_execution_gate"].is_object());
     let required_return_task_field_present = Some(
@@ -797,27 +798,9 @@ pub(super) fn startup_runtime_state_audit_json(
         "artifact_gate_semantics_consistent_present": audit.artifact_gate_semantics_consistent_present,
         "artifact_gate_semantics_consistent_matches_recomputed": audit.artifact_gate_semantics_consistent_matches_recomputed,
         "gate_semantics_consistent": audit.gate_semantics_consistent,
-        "client_budget_guard": artifact_payload
-            .map(|payload| {
-                compact_startup_state_cli_client_budget_guard(
-                    &payload["client_budget_guard"],
-                )
-            })
-            .unwrap_or(Value::Null),
-        "reply_execution_gate": artifact_payload
-            .map(|payload| {
-                compact_startup_state_cli_reply_execution_gate(
-                    &payload["reply_execution_gate"],
-                )
-            })
-            .unwrap_or(Value::Null),
-        "blocking_reply_contract": artifact_payload
-            .map(|payload| {
-                compact_startup_state_cli_blocking_reply_contract(
-                    &payload["blocking_reply_contract"],
-                )
-            })
-            .unwrap_or(Value::Null),
+        "client_budget_guard": Value::Null,
+        "reply_execution_gate": Value::Null,
+        "blocking_reply_contract": Value::Null,
         "agent_workflow_guard": artifact_payload
             .map(|payload| payload["agent_workflow_guard"].clone())
             .unwrap_or(Value::Null),
@@ -902,7 +885,7 @@ pub(super) fn build_startup_runtime_state_artifact(
     let startup_contract_sha256 = contract_resolution.startup_contract_sha256.clone();
     let startup_execution_gate =
         build_startup_execution_gate(payload, &contract_resolution.contract);
-    let mut continuity_startup_summary = mcp::continuity_startup_summary_json(payload);
+    let mut continuity_startup_summary = mcp::continuity_startup_runtime_summary_json(payload);
     let authoritative_event_id =
         payload["working_state_restore"]["state_lineage"]["authoritative_event_id"]
             .as_str()
@@ -932,11 +915,12 @@ pub(super) fn build_startup_runtime_state_artifact(
                     .unwrap_or(&Value::Null),
             ),
         );
+        // Use only the sanitized private summary projection. Never fall back to the
+        // raw restore lease object, which may carry owner session/thread IDs or extra data.
         let execctl_active_lease_source = summary
             .get("execctl_active_lease")
-            .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
             .cloned()
-            .unwrap_or_else(|| payload["chat_start_restore"]["execctl_active_lease"].clone());
+            .unwrap_or(Value::Null);
         summary.insert(
             "execctl_active_lease".to_string(),
             compact_startup_runtime_execctl_active_lease(
@@ -958,32 +942,19 @@ pub(super) fn build_startup_runtime_state_artifact(
         );
         prune_startup_runtime_summary(summary);
     }
-    let prompt_text_present = Some(
-        payload["chat_start_restore"]["prompt_text"]
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty()),
-    );
+    let prompt_text_present = Some(public_startup_prompt_text_present(payload));
     let startup_gate_semantics_consistent = evaluate_startup_execution_gate_consistency(
         &continuity_startup_summary,
         &startup_execution_gate,
         prompt_text_present,
         &contract_resolution.contract,
     );
-    let raw_client_budget_guard = &payload["working_state_restore"]["client_budget_guard"];
-    let client_budget_guard = compact_startup_runtime_client_budget_guard(raw_client_budget_guard);
-    let reply_execution_gate = if client_budget_guard["reply_execution_gate"].is_object() {
-        client_budget_guard["reply_execution_gate"].clone()
-    } else {
-        Value::Null
-    };
-    let blocking_reply_contract =
-        if raw_client_budget_guard["reply_execution_gate"]["blocking_reply_contract"].is_object() {
-            raw_client_budget_guard["reply_execution_gate"]["blocking_reply_contract"].clone()
-        } else if reply_execution_gate["blocking_reply_contract"].is_object() {
-            reply_execution_gate["blocking_reply_contract"].clone()
-        } else {
-            Value::Null
-        };
+    // Provider-budget state is not part of the generic startup runtime
+    // artifact. Keep explicit null compatibility fields so older readers can
+    // decode the artifact without treating a stale guard as current.
+    let client_budget_guard = Value::Null;
+    let reply_execution_gate = Value::Null;
+    let blocking_reply_contract = Value::Null;
     let agent_workflow_guard = contract_resolution.contract["agent_workflow_guard"].clone();
     let workflow_promotion_state = build_workflow_promotion_state(
         &continuity_startup_summary,
@@ -1038,7 +1009,9 @@ pub(super) fn build_startup_runtime_state_artifact(
                 payload["chat_start_restore"]["next_step"].as_str(),
             ),
             "restore_confidence": payload["chat_start_restore"]["restore_confidence"].clone(),
-            "prompt_text": payload["chat_start_restore"]["prompt_text"].clone(),
+            "prompt_text": super::compact_start_restore_for_startup_output(
+                &payload["chat_start_restore"],
+            )["prompt_text"].clone(),
         },
         "working_state_restore_lineage": if payload["working_state_restore"]["state_lineage"].is_object() {
             compact_startup_runtime_state_lineage(&payload["working_state_restore"]["state_lineage"])
@@ -1170,6 +1143,12 @@ pub(crate) fn persist_startup_runtime_state_artifact(
     Ok(())
 }
 
+fn public_startup_prompt_text_present(payload: &Value) -> bool {
+    super::compact_start_restore_for_startup_output(&payload["chat_start_restore"])["prompt_text"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
     let resume_enforcement = &contract["resume_enforcement"];
     let action_kind = payload["chat_start_restore"]["startup_next_action"]["action_kind"].as_str();
@@ -1189,23 +1168,19 @@ fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
     let required_task_set_count = payload["chat_start_restore"]["required_task_set"]
         .as_array()
         .map(|items| items.len());
-    let required_task_refs = payload["chat_start_restore"]["required_task_refs"]
+    let required_task_refs_count = payload["chat_start_restore"]["required_task_refs"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let required_task_refs_count = required_task_refs.len();
-    let required_task_refs_integrity = &payload["chat_start_restore"]["required_task_refs_integrity"];
-    let required_task_refs_integrity_status = required_task_refs_integrity["status"]
-        .as_str()
-        .unwrap_or("unknown");
-    let required_task_refs_graph_validation_status = required_task_refs_integrity["graph_validation"]["status"]
-        .as_str()
-        .unwrap_or("not_checked");
-    let required_task_refs_are_valid = required_task_refs_count > 0
-        && required_task_refs_integrity_status == "resolved"
-        && required_task_refs_graph_validation_status == "valid";
-    let required_return_worklist_nonempty = required_task_set_count.unwrap_or(0) > 0
-        || required_task_refs_are_valid;
+        .map(|items| items.len());
+    let required_task_refs_integrity =
+        &payload["chat_start_restore"]["required_task_refs_integrity"];
+    let required_task_refs_integrity_status = required_task_refs_integrity["status"].as_str();
+    let required_task_refs_graph_validation_status =
+        required_task_refs_integrity["graph_validation"]["status"].as_str();
+    let required_task_refs_are_valid = required_task_refs_count.is_some_and(|count| count > 0)
+        && required_task_refs_integrity_status == Some("resolved")
+        && required_task_refs_graph_validation_status == Some("valid");
+    let required_return_worklist_nonempty =
+        required_task_set_count.unwrap_or(0) > 0 || required_task_refs_are_valid;
     let must_follow = if lease_owner_state == Some(previous_session_owner_value) {
         Some(true)
     } else {
@@ -1234,17 +1209,15 @@ fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
         "required_task_set_present": required_task_set_count.map(|count| count > 0),
         "must_preserve_required_task_set": required_task_set_count.map(|count| count > 0),
         "required_task_refs_count": required_task_refs_count,
-        "required_task_refs_present": required_task_refs_count > 0,
+        "required_task_refs_present": required_task_refs_count.map(|count| count > 0),
         "required_task_refs_integrity_status": required_task_refs_integrity_status,
         "required_task_refs_graph_validation_status": required_task_refs_graph_validation_status,
-        "must_preserve_required_task_refs": required_task_refs_count > 0,
+        "must_preserve_required_task_refs": required_task_refs_count.map(|count| count > 0),
         "required_return_worklist_nonempty": required_return_worklist_nonempty,
         "lease_owner_state": lease_owner_state,
         "must_follow_startup_next_action": must_follow,
         "unrelated_work_allowed": unrelated_work_allowed,
-        "must_read_prompt_text_before_reply": payload["chat_start_restore"]["prompt_text"]
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty()),
+        "must_read_prompt_text_before_reply": public_startup_prompt_text_present(payload),
         "required_action_kind_when_resume_required": required_action_kind,
         "no_silent_drop": resume_enforcement["no_silent_drop"]
             .as_bool()
@@ -1256,8 +1229,65 @@ fn build_startup_execution_gate(payload: &Value, contract: &Value) -> Value {
 mod tests {
     use super::{
         evaluate_startup_execution_gate_consistency, format_optional_bool, format_text_for_human,
+        public_startup_prompt_text_present,
     };
     use serde_json::json;
+
+    #[test]
+    fn runtime_startup_prompt_presence_uses_card_redacted_text() {
+        let payload = json!({
+            "chat_start_restore": {
+                "prompt_text": "Карточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        assert!(!public_startup_prompt_text_present(&payload));
+        let contract = crate::mcp::project_chat_startup_contract();
+        assert_eq!(
+            super::build_startup_execution_gate(&payload, &contract)["must_read_prompt_text_before_reply"],
+            json!(false)
+        );
+
+        let payload = json!({
+            "chat_start_restore": {
+                "prompt_text": "CHAT_START_RESTORE\nКарточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        assert!(public_startup_prompt_text_present(&payload));
+        assert_eq!(
+            crate::continuity::compact_start_restore_for_startup_output(&payload["chat_start_restore"])["prompt_text"],
+            json!("CHAT_START_RESTORE")
+        );
+        let contract = crate::mcp::project_chat_startup_contract();
+        assert_eq!(
+            super::build_startup_execution_gate(&payload, &contract)["must_read_prompt_text_before_reply"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn runtime_startup_artifact_audit_prompt_presence_uses_card_redacted_text() {
+        let card_only_artifact = json!({
+            "chat_start_restore": {
+                "prompt_text": "Карточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        assert!(!public_startup_prompt_text_present(&card_only_artifact));
+
+        let prompt_with_card_artifact = json!({
+            "chat_start_restore": {
+                "prompt_text": "CHAT_START_RESTORE\nКарточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        assert!(public_startup_prompt_text_present(
+            &prompt_with_card_artifact
+        ));
+        assert_eq!(
+            crate::continuity::compact_start_restore_for_startup_output(
+                &prompt_with_card_artifact["chat_start_restore"]
+            )["prompt_text"],
+            json!("CHAT_START_RESTORE")
+        );
+    }
 
     #[test]
     fn format_optional_bool_preserves_missing_state_for_human_output() {
@@ -1267,11 +1297,17 @@ mod tests {
     }
 
     #[test]
-    fn gate_consistency_rejects_resume_required_with_empty_required_task_set_even_when_flags_match() {
+    fn gate_consistency_rejects_resume_required_with_empty_required_task_set_even_when_flags_match()
+    {
         let contract = crate::mcp::project_chat_startup_contract();
         let summary = json!({
             "startup_next_action": { "action_kind": "resume_required_return_task" },
             "execctl_active_lease": { "lease_owner_state": "current_session_owner" },
+            "required_task_refs_summary": {
+                "count": 0,
+                "integrity_status": "not_required",
+                "graph_validation_status": "not_checked"
+            },
             "required_return_task": {
                 "headline": "Resume the required parent task",
                 "next_step": "Process child task A, then child task B"
@@ -1292,6 +1328,12 @@ mod tests {
             "required_task_set_count": 0,
             "required_task_set_present": false,
             "must_preserve_required_task_set": false,
+            "required_task_refs_count": 0,
+            "required_task_refs_present": false,
+            "must_preserve_required_task_refs": false,
+            "required_task_refs_integrity_status": "not_required",
+            "required_task_refs_graph_validation_status": "not_checked",
+            "required_return_worklist_nonempty": false,
             "blocking": true
         });
 
@@ -1307,6 +1349,7 @@ mod tests {
         nonempty_gate["required_task_set_count"] = json!(2);
         nonempty_gate["required_task_set_present"] = json!(true);
         nonempty_gate["must_preserve_required_task_set"] = json!(true);
+        nonempty_gate["required_return_worklist_nonempty"] = json!(true);
         assert_eq!(
             evaluate_startup_execution_gate_consistency(
                 &nonempty_summary,
@@ -1316,6 +1359,62 @@ mod tests {
             ),
             Some(true),
             "the narrow guard must allow a consistent nonempty mandatory task list"
+        );
+
+        let card_only_artifact_prompt = json!({
+            "chat_start_restore": {
+                "prompt_text": "Карточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        let audited_prompt_presence = Some(super::public_startup_prompt_text_present(
+            &card_only_artifact_prompt,
+        ));
+        assert_eq!(audited_prompt_presence, Some(false));
+        assert_eq!(
+            evaluate_startup_execution_gate_consistency(
+                &nonempty_summary,
+                &nonempty_gate,
+                audited_prompt_presence,
+                &contract,
+            ),
+            Some(false),
+            "a card-only persisted prompt must fail the same gate semantics as a missing public prompt"
+        );
+        let card_only_artifact = json!({
+            "chat_start_restore": {
+                "prompt_text": "Карточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        let audited_prompt_text_present = Some(super::public_startup_prompt_text_present(
+            &card_only_artifact,
+        ));
+        assert_eq!(audited_prompt_text_present, Some(false));
+        assert_eq!(
+            evaluate_startup_execution_gate_consistency(
+                &nonempty_summary,
+                &nonempty_gate,
+                audited_prompt_text_present,
+                &contract,
+            ),
+            Some(false),
+            "a card-only persisted prompt must fail the same gate semantics as a missing public prompt"
+        );
+
+        let mut missing_refs_summary = nonempty_summary.clone();
+        missing_refs_summary["required_task_refs_summary"] = json!({
+            "count": null,
+            "integrity_status": null,
+            "graph_validation_status": null
+        });
+        assert_eq!(
+            evaluate_startup_execution_gate_consistency(
+                &missing_refs_summary,
+                &nonempty_gate,
+                Some(true),
+                &contract,
+            ),
+            Some(false),
+            "missing structured required-task-ref count must fail closed even when task_set is nonempty"
         );
 
         let mut mismatched_gate = nonempty_gate.clone();

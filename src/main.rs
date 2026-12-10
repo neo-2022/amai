@@ -35,6 +35,10 @@ mod maintenance;
 mod mcp;
 mod mcp_errors;
 mod mcp_task_matrix;
+mod memory_card_decay;
+mod memory_forgetting_policy;
+mod memory_purge;
+mod memory_ranking;
 mod memory_task_matrix;
 mod memory_vectors;
 mod nats;
@@ -45,6 +49,9 @@ mod postgres;
 mod profiles;
 mod qdrant;
 mod regression_explain;
+mod resource_governor;
+mod resource_governor_config;
+mod resource_governor_policy;
 mod retrieval;
 mod retrieval_science;
 mod s3;
@@ -3120,15 +3127,19 @@ async fn main() -> Result<()> {
                             .unwrap_or_default()
                             .as_millis() as i64
                     });
+                    let policy = memory_forgetting_policy::forgetting_threshold_policy();
                     let report = forgetting::run_forgetting_job(
                         &db,
                         &args.project,
                         &args.namespace,
                         args.job_kind,
                         now_ms,
-                        args.utility_threshold,
-                        args.freshness_threshold,
-                        args.stale_days,
+                        args.utility_threshold
+                            .unwrap_or(policy.low_utility_threshold),
+                        args.freshness_threshold
+                            .unwrap_or(policy.revalidation_freshness_threshold),
+                        args.stale_days
+                            .unwrap_or(policy.cold_tier_stale_days.ceil() as i64),
                     )
                     .await?;
                     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3147,11 +3158,13 @@ async fn main() -> Result<()> {
                         now_ms,
                     )
                     .await?;
+                    let policy = memory_forgetting_policy::forgetting_threshold_policy();
                     let utility_actions = forgetting::prune_low_utility_ephemeral(
                         &db,
                         &args.project,
                         &args.namespace,
-                        args.utility_threshold,
+                        args.utility_threshold
+                            .unwrap_or(policy.low_utility_threshold),
                     )
                     .await?;
                     actions.extend(utility_actions);
@@ -3164,7 +3177,11 @@ async fn main() -> Result<()> {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as i64;
-                    let stale_threshold = now_ms - args.stale_days * 86_400_000;
+                    let policy = memory_forgetting_policy::forgetting_threshold_policy();
+                    let stale_threshold = match args.stale_days {
+                        Some(days) => now_ms - days * 86_400_000,
+                        None => policy.cold_tier_stale_epoch_ms(now_ms),
+                    };
                     let actions = forgetting::archive_to_cold_tier(
                         &db,
                         &args.project,
@@ -3181,7 +3198,10 @@ async fn main() -> Result<()> {
                         &db,
                         &args.project,
                         &args.namespace,
-                        args.freshness_threshold,
+                        args.freshness_threshold.unwrap_or_else(|| {
+                            memory_forgetting_policy::forgetting_threshold_policy()
+                                .revalidation_freshness_threshold
+                        }),
                     )
                     .await?;
                     forgetting::persist_audit_log(&db, &actions, &args.project, &args.namespace)
@@ -3287,6 +3307,10 @@ async fn main() -> Result<()> {
                 let _ =
                     postgres::insert_observability_snapshot(&db, "index_project", &payload).await?;
                 println!("{}", serde_json::to_string_pretty(&payload)?);
+            }
+            IndexCommand::Inventory => {
+                let repo_root = config::discover_repo_root(None)?;
+                maintenance::print_code_index_inventory(&repo_root)?;
             }
         },
         Command::Verify { command } => match command {

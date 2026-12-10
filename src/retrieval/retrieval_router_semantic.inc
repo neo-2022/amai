@@ -1,3 +1,30 @@
+fn ensure_semantic_qdrant_candidate_ids_unambiguous(
+    candidates: &[postgres::ScopedQdrantPointCandidate],
+) -> Result<()> {
+    let mut owners = HashMap::<(String, Uuid), (Uuid, Uuid, Uuid, Option<String>)>::new();
+    for candidate in candidates {
+        let key = (candidate.collection_alias.clone(), candidate.point_id);
+        let owner = (
+            candidate.project_id,
+            candidate.namespace_id,
+            candidate.document_id,
+            candidate.file_sha256.clone(),
+        );
+        if let Some(previous_owner) = owners.insert(key.clone(), owner.clone())
+            && previous_owner != owner
+        {
+            anyhow::bail!(
+                "ambiguous Qdrant point identity across scopes: collection={} point_id={} first_owner={:?} conflicting_owner={:?}",
+                key.0,
+                key.1,
+                previous_owner,
+                owner
+            );
+        }
+    }
+    Ok(())
+}
+
 fn scoped_qdrant_candidate_from_payload(
     point_id: Uuid,
     payload: &Value,
@@ -119,7 +146,7 @@ async fn semantic_chunks(
         ));
     }
 
-    let (vector, query_embed_ms) = match embed_query(cfg, query) {
+    let (vector, query_embed_ms) = match embed_query(cfg, query).await {
         Ok(value) => value,
         Err(error) => {
             return Ok(semantic_fallback_result(
@@ -169,6 +196,31 @@ async fn semantic_chunks(
             ));
         }
     };
+    let code_collection = match qdrant::resolve_alias_binding(
+        &qdrant_client,
+        &cfg.qdrant_alias_code,
+        &cfg.qdrant_collection_code,
+    )
+    .await
+    {
+        Ok(collection) => collection,
+        Err(error) => {
+            return Ok(semantic_fallback_result(
+                query,
+                limit,
+                lexical_signal_count,
+                lexical_fallback_chunks,
+                SemanticTimings {
+                    query_embed_ms,
+                    ..SemanticTimings::default()
+                },
+                "vector_layer_unavailable",
+                Some(format!(
+                    "Qdrant code alias binding is not the configured collection: {error:#}"
+                )),
+            ));
+        }
+    };
     let maximum_search_limit = semantic_qdrant_max_candidate_limit(limit);
     let mut search_limit = limit.max(1);
     let mut search_ms = 0u128;
@@ -184,7 +236,7 @@ async fn semantic_chunks(
         for scope in visible_scopes {
             let result = match qdrant::search_namespace_points(
                 &qdrant_client,
-                &cfg.qdrant_alias_code,
+                &code_collection,
                 vector.clone(),
                 scope.visible.project.project_id,
                 &scope.visible.project.code,
@@ -247,6 +299,7 @@ async fn semantic_chunks(
             .iter()
             .map(|(candidate, _)| candidate.clone())
             .collect::<Vec<_>>();
+        ensure_semantic_qdrant_candidate_ids_unambiguous(&candidates)?;
         let hydrated = if candidates.is_empty() {
             Vec::new()
         } else {

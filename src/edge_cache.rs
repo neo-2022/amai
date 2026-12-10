@@ -3,7 +3,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+const DOCUMENT_SNIPPET_PREVIEW_MAX_CHARS: usize = 2_000;
+const DOCUMENT_SNIPPET_SIDECAR_MAX_BYTES: u64 = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedContextPackEntry {
@@ -93,7 +97,19 @@ pub fn ensure(path: &Path) -> Result<PathBuf> {
     )?;
     ensure_cached_documents_file_sha256_column(&conn)?;
     ensure_cached_documents_snippet_preview_column(&conn)?;
+    ensure_cached_documents_revision_lookup_index(&conn)?;
     Ok(path.to_path_buf())
+}
+
+fn ensure_cached_documents_revision_lookup_index(conn: &Connection) -> Result<()> {
+    // Revision checks are issued once per source path during incremental reconciliation.
+    // Without this covering index, every lookup scans and sorts the entire cached_documents
+    // table, multiplying work by the number of source files.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_cached_documents_revision_lookup
+         ON cached_documents(project_code, namespace_code, relative_path, cached_at DESC, file_sha256);",
+    )?;
+    Ok(())
 }
 
 fn ensure_cached_documents_file_sha256_column(conn: &Connection) -> Result<()> {
@@ -184,10 +200,21 @@ fn write_document_snippet_sidecar(
     let parent = sidecar_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("document snippet sidecar path has no parent"))?;
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-    fs::write(&sidecar_path, snippet_preview.as_bytes())
-        .with_context(|| format!("failed to write {}", sidecar_path.display()))?;
-    Ok(())
+    let file_name = sidecar_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("document snippet sidecar path has no file name"))?;
+    let directory =
+        crate::indexer::create_directory_path_no_follow(parent, 0o700).with_context(|| {
+            format!(
+                "failed to open snippet sidecar directory {}",
+                parent.display()
+            )
+        })?;
+    crate::indexer::atomic_write_regular_file_at(&directory, file_name, 0o600, |file| {
+        file.write_all(snippet_preview.as_bytes())?;
+        Ok(())
+    })
+    .with_context(|| format!("failed to atomically publish {}", sidecar_path.display()))
 }
 
 fn read_document_snippet_sidecar(
@@ -198,13 +225,38 @@ fn read_document_snippet_sidecar(
 ) -> Result<Option<String>> {
     let sidecar_path =
         document_snippet_sidecar_path(path, project_code, namespace_code, relative_path);
-    let bytes = match fs::read(&sidecar_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read {}", sidecar_path.display()));
+    let parent = sidecar_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("document snippet sidecar path has no parent"))?;
+    let file_name = sidecar_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("document snippet sidecar path has no file name"))?;
+    let directory = match crate::indexer::open_directory_path_no_follow(parent) {
+        Ok(directory) => directory,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
         }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to open snippet sidecar directory {}",
+                    parent.display()
+                )
+            });
+        }
+    };
+    let Some(bytes) = crate::indexer::read_bounded_regular_file_at(
+        &directory,
+        file_name,
+        &sidecar_path,
+        DOCUMENT_SNIPPET_SIDECAR_MAX_BYTES,
+    )?
+    else {
+        return Ok(None);
     };
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
@@ -264,15 +316,17 @@ pub fn upsert_document(
     content: &str,
 ) -> Result<()> {
     let mut conn = Connection::open(path)?;
-    let snippet_preview = preview_text(content, 2000);
+    let snippet_preview = preview_text(content, DOCUMENT_SNIPPET_PREVIEW_MAX_CHARS);
     let tx = conn.transaction()?;
+    // The logical cache identity is the complete scope/path tuple. Remove
+    // legacy rows that may have been stored under a different doc_key too.
     tx.execute(
-        "DELETE FROM cached_documents_fts WHERE doc_key = ?1",
-        params![doc_key],
+        "DELETE FROM cached_documents_fts WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+        params![project_code, namespace_code, relative_path],
     )?;
     tx.execute(
-        "DELETE FROM cached_documents WHERE doc_key = ?1",
-        params![doc_key],
+        "DELETE FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+        params![project_code, namespace_code, relative_path],
     )?;
     tx.execute(
         "INSERT INTO cached_documents(doc_key, project_code, namespace_code, relative_path, file_sha256, snippet_preview, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -314,7 +368,7 @@ pub fn document_revision_matches(
     let conn = Connection::open(path)?;
     let stored_hash = conn
         .query_row(
-            "SELECT file_sha256 FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3 ORDER BY cached_at DESC LIMIT 1",
+            "SELECT file_sha256 FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3 ORDER BY cached_at DESC, rowid DESC LIMIT 1",
             params![project_code, namespace_code, relative_path],
             |row| row.get::<_, Option<String>>(0),
         )
@@ -333,7 +387,7 @@ pub fn document_revision_mismatches(
 ) -> Result<Vec<String>> {
     let conn = Connection::open(path)?;
     let mut stmt = conn.prepare(
-        "SELECT file_sha256 FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3 ORDER BY cached_at DESC LIMIT 1",
+        "SELECT file_sha256 FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3 ORDER BY cached_at DESC, rowid DESC LIMIT 1",
     )?;
     let mut mismatches = Vec::new();
     for (relative_path, expected_hash) in source_revisions {
@@ -372,14 +426,12 @@ pub fn delete_document(
     // A stale sidecar cannot be returned without a matching SQLite row (see the read path below),
     // so cleanup is best-effort and cannot roll back or misreport the committed SQL deletion.
     let sidecar = document_snippet_sidecar_path(path, project_code, namespace_code, relative_path);
-    match fs::remove_file(&sidecar) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(
+    if let Err(error) = crate::indexer::remove_regular_file_no_follow(&sidecar) {
+        tracing::warn!(
             sidecar = %sidecar.display(),
             error = %error,
             "Edge Cache snippet sidecar cleanup failed; stale sidecars are ignored without a canonical SQLite row"
-        ),
+        );
     }
     Ok(())
 }
@@ -399,6 +451,7 @@ pub fn get_cached_document_snippet_by_path(
         WHERE project_code = ?1
           AND namespace_code = ?2
           AND relative_path = ?3
+        ORDER BY cached_at DESC, rowid DESC
         LIMIT 1
         "#,
     )?;
@@ -437,7 +490,7 @@ pub fn get_cached_document_snippet_by_project_path(
         FROM cached_documents
         WHERE project_code = ?1
           AND relative_path = ?2
-        ORDER BY cached_at DESC
+        ORDER BY cached_at DESC, rowid DESC
         LIMIT 1
         "#,
     )?;
@@ -657,6 +710,20 @@ mod tests {
         drop(stmt);
         assert!(columns.iter().any(|column| column == "file_sha256"));
         assert!(columns.iter().any(|column| column == "snippet_preview"));
+        let mut indexes = conn
+            .prepare("PRAGMA index_list(cached_documents)")
+            .expect("prepare migrated index inspection");
+        let index_names = indexes
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("read migrated indexes")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect migrated indexes");
+        assert!(
+            index_names
+                .iter()
+                .any(|name| { name == "idx_cached_documents_revision_lookup" })
+        );
+        drop(indexes);
         drop(conn);
 
         assert!(
@@ -720,6 +787,136 @@ mod tests {
     }
 
     #[test]
+    fn document_upsert_collapses_legacy_rows_for_the_same_logical_path() {
+        let (root, path) = temporary_cache();
+        upsert_document(
+            &path,
+            "legacy-doc-key",
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "sha-old",
+            "old legacy content",
+        )
+        .expect("insert first legacy cache row");
+
+        let conn = Connection::open(&path).expect("open cache for legacy duplicate fixture");
+        conn.execute(
+            "UPDATE cached_documents SET cached_at = ?1 WHERE doc_key = ?2",
+            params!["2099-01-01 00:00:00", "legacy-doc-key"],
+        )
+        .expect("align legacy duplicate timestamps to exercise rowid tie-break");
+        conn.execute(
+            "INSERT INTO cached_documents(doc_key, project_code, namespace_code, relative_path, file_sha256, snippet_preview, content, cached_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                "second-legacy-doc-key",
+                "project",
+                "namespace",
+                "src/lib.rs",
+                "sha-later",
+                "later legacy content",
+                "later legacy content",
+                "2099-01-01 00:00:00"
+            ],
+        )
+        .expect("insert second legacy cache row");
+        conn.execute(
+            "INSERT INTO cached_documents_fts(doc_key, project_code, namespace_code, relative_path, content) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                "second-legacy-doc-key",
+                "project",
+                "namespace",
+                "src/lib.rs",
+                "later legacy content"
+            ],
+        )
+        .expect("insert second legacy FTS row");
+        drop(conn);
+
+        assert_eq!(
+            get_cached_document_snippet_by_path(&path, "project", "namespace", "src/lib.rs", 2000)
+                .expect("read newest legacy path revision"),
+            Some("later legacy content".to_string())
+        );
+        assert!(
+            document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-later")
+                .expect("read newest legacy path hash")
+        );
+        assert!(
+            document_revision_mismatches(
+                &path,
+                "project",
+                "namespace",
+                &[("src/lib.rs".to_string(), "sha-later".to_string())]
+            )
+            .expect("batch-check newest legacy path hash")
+            .is_empty(),
+            "batch revision lookup must use the same deterministic latest-row rule"
+        );
+        assert_eq!(
+            document_revision_mismatches(
+                &path,
+                "project",
+                "namespace",
+                &[("src/lib.rs".to_string(), "sha-old".to_string())]
+            )
+            .expect("batch-check superseded legacy path hash"),
+            vec!["src/lib.rs".to_string()]
+        );
+
+        upsert_document(
+            &path,
+            document_key(),
+            "project",
+            "namespace",
+            "src/lib.rs",
+            "sha-current",
+            "new canonical content",
+        )
+        .expect("replace all legacy rows with one canonical path row");
+
+        let conn = Connection::open(&path).expect("open cache to verify path uniqueness");
+        let cached_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cached_documents WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+                params!["project", "namespace", "src/lib.rs"],
+                |row| row.get(0),
+            )
+            .expect("count canonical cache rows");
+        let fts_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cached_documents_fts WHERE project_code = ?1 AND namespace_code = ?2 AND relative_path = ?3",
+                params!["project", "namespace", "src/lib.rs"],
+                |row| row.get(0),
+            )
+            .expect("count canonical FTS rows");
+        assert_eq!(
+            cached_rows, 1,
+            "upsert must collapse legacy path duplicates"
+        );
+        assert_eq!(
+            fts_rows, 1,
+            "FTS must contain one row per logical cache path"
+        );
+        drop(conn);
+
+        assert_eq!(
+            get_cached_document_snippet_by_path(&path, "project", "namespace", "src/lib.rs", 2000)
+                .expect("read canonical path revision"),
+            Some("new canonical content".to_string())
+        );
+        assert!(
+            document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-current")
+                .expect("read canonical path hash")
+        );
+        assert!(
+            !document_revision_matches(&path, "project", "namespace", "src/lib.rs", "sha-later")
+                .expect("reject superseded legacy path hash")
+        );
+        fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
+    }
+
+    #[test]
     fn batched_document_revision_check_finds_missing_and_stale_rows() {
         let (root, path) = temporary_cache();
         upsert_document(
@@ -759,6 +956,26 @@ mod tests {
                 .expect("inspect batch revisions"),
             vec!["src/stale.rs".to_string(), "src/legacy.rs".to_string()]
         );
+        let conn = Connection::open(&path).expect("open cache to inspect revision query plan");
+        let mut plan = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT file_sha256 FROM cached_documents \
+                 WHERE project_code = 'project' AND namespace_code = 'namespace' \
+                 AND relative_path = 'src/lib.rs' ORDER BY cached_at DESC, rowid DESC LIMIT 1",
+            )
+            .expect("prepare indexed revision query plan");
+        let details = plan
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("read revision query plan")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect revision query plan");
+        assert!(
+            details.iter().any(|detail| detail
+                .contains("USING COVERING INDEX idx_cached_documents_revision_lookup")),
+            "revision lookup must use the composite covering index, got: {details:?}"
+        );
+        drop(plan);
+        drop(conn);
         fs::remove_dir_all(root).expect("remove temporary Edge Cache directory");
     }
 

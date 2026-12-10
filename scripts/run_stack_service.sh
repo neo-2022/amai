@@ -2,6 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+bash ./scripts/ensure_runtime_credentials.sh
+unset AMI_INDEXER_POSTGRES_DSN AMI_INDEXER_DB_PASSWORD AMI_INDEXER_DB_USER AMI_REQUIRE_INDEXER_POSTGRES_DSN AMI_QDRANT_API_KEY AMI_REQUIRE_QDRANT_API_KEY
 source ./scripts/load_env.sh
 docker_bin="./scripts/docker_wrapper.sh"
 
@@ -83,6 +85,17 @@ run_bootstrap_stack() {
   exec env RUSTC="${rustc_bin}" "${cargo_bin}" run --quiet --bin amai-bootstrap -- stack
 }
 
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet amai-maintenance.service 2>/dev/null; then
+  echo "BLOCKED: maintenance/indexing is active; the authenticated stack transition is reserved for the guarded release cutover" >&2
+  exit 1
+fi
 ./scripts/prepare_stack_runtime.sh
-"${docker_bin}" compose up -d --remove-orphans
+if [[ "${AMI_REQUIRE_QDRANT_API_KEY:-0}" == "1" ]]; then
+  "${docker_bin}" compose --env-file .env -f compose.yaml -f compose.qdrant-auth.yaml up -d --remove-orphans
+else
+  "${docker_bin}" compose --env-file .env -f compose.yaml up -d --remove-orphans
+fi
 run_bootstrap_stack
+if [[ "${AMI_REQUIRE_QDRANT_API_KEY:-0}" == "1" ]]; then
+  bash ./scripts/verify_qdrant_authenticated_runtime.sh
+fi

@@ -248,7 +248,7 @@ pub(crate) struct PublicSavingsWindowContract {
     pub(crate) source: &'static str,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct TokenBudgetEvent {
     pub(crate) snapshot_id: Option<Uuid>,
     pub(crate) created_at_epoch_ms: i64,

@@ -29,6 +29,20 @@ while IFS= read -r line; do
   fi
 done < .env
 
+# Keep every canonical Compose lifecycle command on the authenticated Qdrant
+# overlay whenever the runtime contract requires server-side API-key auth.
+if [[ "${AMI_REQUIRE_QDRANT_API_KEY:-0}" == "1" ]]; then
+  [[ -f compose.qdrant-auth.yaml ]] || { echo "BLOCKED: required compose.qdrant-auth.yaml is missing" >&2; exit 1; }
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    case ":${COMPOSE_FILE}:" in
+      *":compose.qdrant-auth.yaml:"*|*":${repo_root}/compose.qdrant-auth.yaml:"*) ;;
+      *) echo "BLOCKED: COMPOSE_FILE overrides the required Qdrant authentication overlay" >&2; exit 1 ;;
+    esac
+  else
+    export COMPOSE_FILE="compose.yaml:compose.qdrant-auth.yaml"
+  fi
+fi
+
 amai_unique_suffix() {
   local epoch_nanos=""
   epoch_nanos="$(date +%s%N 2>/dev/null || true)"

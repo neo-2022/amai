@@ -1,5 +1,47 @@
 # Глобальный roadmap памяти Amai
 
+## Live Graph Core status supersession — 2026-12-10 — current chain #403–#421
+
+This top block is the current Graph Core/R3 status and supersedes older embedded Graph Core review snapshots in this roadmap. It does not erase their historical record. The current immutable R3 correction chain is indexed by architecture-renewal/README.md and architecture-renewal/CHECKPOINT.md; detailed implementation state remains in docs/IMPLEMENTATION_STATUS.md.
+
+- #407 H1 MODIFY P0=0/P1=0/P2=1/P3=2; H0 #408 accepts three; TaskCtl ba8c654c DONE; checkpoint rev690.
+- #409 H1 MODIFY P0=0/P1=0/P2=1/P3=1; H0 #411 accepts two; TaskCtl 5cfb03bc DONE; checkpoint rev693.
+- #410 H1 MODIFY P0=0/P1=0/P2=1/P3=0; H0 #412 accepts sink-egress revocation/linearization; TaskCtl c5b23730 DONE; checkpoint rev696.
+- #413 H1 MODIFY P0=0/P1=0/P2=1/P3=1; H0 #414 accepts parent consume/revoke and aged-lane principal-quantum findings; TaskCtl 67b7664b DONE; checkpoint rev699.
+- #415 H1 MODIFY P0=0/P1=0/P2=1/P3=2; H0 #416 accepts three findings on permit issuer, vector-credit fairness and operation/attempt identity; TaskCtl faca6c18 DONE; checkpoint rev701 completed/consistent. #415 remains MODIFY / NOT ADOPTED.
+- #416 H0 technical adjudication SHA 8e51720a8e1f13da5022bc505b8b8a9a6dcd46f3d15d523172796a45b40b3efe (177 LF/26,597B/0600).
+- #417 immutable successor SHA a78ddd57abadb99af86b24520b4627a6c4c71e94564377c3c18e2d4fe33daef9 (321 LF/33,192B/0600), DESIGN ONLY / NOT ADOPTED. H0 full exact read PRE=POST/ZERO_LOCK.
+- H0 #418 SHA 59f89807292e37b0b25cfbafc0903ebd8ff3baf51d989a5e74001f68033e5d2b (163 LF/22,232B/0600) accepts three H1 findings on #417; #417 remains MODIFY/NOT ADOPTED.
+- H1 #419 review_result a1608e4f MODIFY P0=0/P1=0/P2=1/P3=2; H0 #420 SHA d1939258a3409c963ec2de75abec4d91588ece13cae0172d362daf1655bcc099 (159 LF/23,526B/0600) accepts three findings; #419 remains MODIFY/NOT ADOPTED. TaskCtl 5ce1fbf3 DONE, H1 checkpoint rev705 completed/consistent.
+- #421 immutable SHA 005c454fce2448b76d99c7684755b0fe0c20f9838ae110fe3eb02c82fa507c6f (391 LF/33,595B/0600), DESIGN ONLY / NOT ADOPTED; H0 full exact read PRE=POST/ZERO_LOCK. H1 TaskCtl AMAI-20261210-57b0136a READY/unowned; notice delivered, claim not yet confirmed; H1 checkpoint rev705 completed/consistent; exact-path ZERO_LOCK.
+- Owner/evidence docket SHA de09c2d42c6d6ebf3f47433589a298113aba9a9f8fa980c672c7b330988c6463 (698 LF/103,873B/0600), 70 OPEN owner decisions. H2 #421 resource advisory 97e55616 received; H0 ACK 3867e5d3 queued. H3 #421 formal/oracle request f314d4e4 delivered; response pending.
+- H2 #41 remains BLOCKED/e3/g1/rev600; H3 #332 remains strict NO RESUME/17-of-43/GLOBAL_OLD_WRITER_DRAIN UNKNOWN. Their #421 work is message-only; no protected paths or leases touched.
+- No R3 source/schema/tests/proof; no benchmark/VM/DB/runtime. Gate 3 NO-GO; Stage B not accepted/qualified; POC-1 PRE-EXECUTION HOLD; Stage C excluded; Crosswalk R2 D2 201–386 PARTIAL/BLOCKED/NOT READ.
+
+This top block supersedes older embedded Graph Core status snapshots below while preserving their historical content.
+
+
+## Historical Graph Core status snapshot — 2026-12-09 — #403–#407
+
+This block supersedes older embedded Graph Core review snapshots in this roadmap (including the historical November references to an R3 candidate SHA). It does not erase their historical record. The current review/status source of truth is `docs/IMPLEMENTATION_STATUS.md`; the current immutable R3 correction chain is indexed by `architecture-renewal/README.md` and `architecture-renewal/CHECKPOINT.md`.
+
+- H1 #403 review_result `15cc1c9e-8b55-4c60-a24b-e3328651685b`: MODIFY P0=0/P1=0/P2=1/P3=2; H0 #404 accepts three residual corrections plus H2 message-only SRE advisory; #403 remains immutable MODIFY/NOT ADOPTED.
+- H1 #405 review_result `7959be80-5c8e-4851-b88c-19b5ced9115c`: MODIFY P0=0/P1=0/P2=3/P3=3; PRE=POST/ZERO_LOCK. TaskCtl `AMAI-20261209-cabeab73` DONE after report/scope/custody-only PASS; H1 checkpoint rev687 completed. H0 technical adjudication #406 accepts all six findings; #405 remains immutable MODIFY/NOT ADOPTED.
+- H0 #406 SHA `eb6183c8ec473c2b192381df51aab8297a12e5901afb8f6ea7dcf5c4f25e3aa5`; new immutable successor #407 SHA `7f3096f0f627d53447da1dbbe076c83d8b2b4bdd32f4bfd0046d966d3fc58451` (386 LF/30,928B/0600), DESIGN ONLY / NOT ADOPTED. It closes the six H1 gaps in privacy/erasure, trust, atomic reservations, fairness/source scope, telemetry privacy and namespace/reference-state contract.
+- H1 #407 review_result `5ddfe63b-4283-4c35-ab77-ba2ca4d51939` MODIFY P0=0/P1=0/P2=1/P3=2; H0 #408 accepts all three findings. TaskCtl `AMAI-20261209-ba8c654c` DONE after report/scope/custody-only PASS; H1 checkpoint rev690 completed and cross-system consistency consistent. #407 remains MODIFY / NOT ADOPTED.
+- New immutable #409 SHA `7d54aaca1c73e3c6ff753fab57326758edc328b116f4f6a5a0efe2ddc04c29a0` (489 LF/41,283B/0600), DESIGN ONLY / NOT ADOPTED. It integrates H1/H2/H3 conditional corrections to trust anti-rollback, identity-witness lifecycle, telemetry policy binding, atomic BudgetRoot, parent/child conservation, charge-before-work, process-instance/holder epoch, anti-Sybil fairness and composite CandidateRefSet CAS.
+- H1 TaskCtl child `AMAI-20261209-5cfb03bc` is READY/unowned. H1 checkpoint rev690 completed; previous TaskCtl verified DONE; H0 notice `400dcbd3-17a3-4399-9fa4-95b5da3b8958` queued, no delivery/claim confirmation yet. H1 must review only #409 with exact PRE/POST under its own READ ONLY lease.
+- Additive owner/evidence docket `notes/GRAPH_CORE_R3_OWNER_DECISION_EVIDENCE_DELTA_20261209.md` SHA `780afd3a91a432473957ec1f6b302a3c5858d8a140e1f03653a0a7096df12208` (249 LF/31,975B/0600) lists 21 OPEN owner decisions. H2/H3 message-only advisories on #407 were received; new #409 cross-review requests are queued to H2 (`d0e4d571-4def-4f73-b646-ba1d021710da`) and H3 (`71327ad1-9e4f-47f6-93c8-e728b9aa9996`). H2 #41 remains blocked; H3 #332 remains strict NO RESUME.
+- R3 source implementation and proof manifest do not exist; no R3 tests have run. Gate 3 remains NO-GO; Stage B is not accepted/qualified; POC-1 remains PRE-EXECUTION HOLD; Stage C is excluded. Crosswalk R2 D2 lines 201–386 remain PARTIAL/BLOCKED/NOT READ. H2 #41 remains BLOCKED/rev600; H3 #332 remains strict NO RESUME/17-of-43. Historical SOS aggregate remains OPEN/UNKNOWN.
+
+This block supersedes older embedded Graph Core review snapshots in this roadmap (including the historical November references to an R3 candidate SHA). It does not erase their historical record. The current review/status source of truth is `docs/IMPLEMENTATION_STATUS.md`; the current immutable R3 correction chain is indexed by `architecture-renewal/README.md` and `architecture-renewal/CHECKPOINT.md`.
+
+- H1 exact-hash review of #403: result `15cc1c9e-8b55-4c60-a24b-e3328651685b`, MODIFY P0=0/P1=0/P2=1/P3=2, PRE=POST and ZERO_LOCK. TaskCtl `AMAI-20261209-a57eca1a` is DONE after report/scope/custody-only H0 PASS; this is not technical adoption/security sign-off.
+- H0 #404 adjudication accepts the three residual corrections: lineage-wide checked CatalogEntryId/CatalogId issuance and candidate/CAS-loser lifecycle; complete cursor/page/auth-bound WorkBudget scope; mandatory fixed-width SourceRef.
+- Current immutable successor #405: `architecture-renewal/405_R3_LINEAGE_SEQUENCER_VECTOR_BUDGET_HOLDER_DRAIN_AND_FAIR_COMPACTION_ERRATUM_20261209.md`, SHA-256 `1e967d6b36469257c28ce22bdb533af893cf0568382749da391ad9a484ad6caf`, 516 LF / 49,191B / mode0600. It is DESIGN ONLY / NOT ADOPTED / NOT IMPLEMENTATION AUTHORITY. H1 TaskCtl `AMAI-20261209-cabeab73` is IN_PROGRESS; checkpoint rev683 confirms full 516/516 read, exact PRE=POST, own READ lease released and ZERO_LOCK. H1 is performing static synthesis and checking the five cited official upstream sources; no review_result exists yet.
+- The current design adds one lineage-wide checked sequencer and one GraphGeneration+Head CAS visibility boundary; 32-byte namespace-bound SourceRef; full cursor/page one-use WorkBudget; hierarchical WorkVector/AllocationVector pre-reservation; fair bounded per-source compaction; authenticated ProcessIncarnation LaunchBinding and complete holder/drain receipts including GPU/DMA; pinned-catalog allocation accounting and recovery headroom.
+- The R3 source implementation and proof manifest do not exist. No R3 tests have run. Gate 3 remains NO-GO; Stage B is not accepted/qualified; POC-1 remains PRE-EXECUTION HOLD; Stage C is excluded. Crosswalk R2 D2 lines 201–386 remain PARTIAL/BLOCKED/NOT READ. H2 #41 remains BLOCKED/rev600; H3 #332 remains strict NO RESUME/17-of-43. Do not let the historical design snapshots below override the live status source.
+
 ## Зачем нужен этот документ
 
 Сейчас в проекте уже есть несколько сильных документов:
@@ -36,6 +78,19 @@
 ## Главный вывод
 
 `Amai` не должна развиваться как одна большая “память всего подряд”.
+
+### Сквозная архитектура Graph Core — не отдельный этап roadmap
+
+Graph Core проходит через несколько стадий memory fabric одновременно; его нельзя сводить только к Stage 3 task graph. Пять доменов остаются отдельно авторитетными: canonical memory-item truth, adjunct retrieval neighborhood, task commitments/dependencies, source/evidence/provenance и structural code graph. Между ними допустимы только typed, revisioned references и явные admission rules. PostgreSQL остаётся canonical truth, Qdrant/SQLite — производными ускорителями, S3 — artifact plane, NATS — event/feed plane, ExecCtl — единственным владельцем task/lease/control.
+
+Сквозной dependency order: ontology/admission и source lineage → seed-only authorization → private bounded candidate scan → exact edge/endpoint/intermediate authorization → evidence-use admission → bounded one-shot SQL или, только для retained cross-request projections, durable outbox/feed с contiguous per-partition cursors и complete commit-group proof → DOD/SoA → segmented CSR + ordered delta/tombstones → versioned local compaction, atomic target publication, reader pin/reclaim → measured Amai-owned scalar/SIMD/sparse-algebra kernels and optional GPU kernels; no external graph library backend. Этот порядок связывает Stage 1 scope/identity, Stage 2 typed envelope/provenance, Stage 3 commitment graph, Stage 4 restore, Stage 5 semantic/temporal memory, Stage 6 multi-agent isolation и Stage 9 forgetting/consolidation; он не отменяет nor renumbers эти стадии.
+
+Online associative activation — часть memory path, но она не является доказательством истины: incoming token/sentence may activate a bounded candidate neighborhood only under current scope/policy/deletion, provenance, factual-time and relation/evidence sufficiency. Unknown/expired evidence abstains; implicit recall, similarity or co-occurrence cannot create a durable fact or touch.
+
+The compute contract is tied to the whole Amai resource envelope. See [Graph Core, Compute and Adaptive Resource Model](GRAPH_CORE_COMPUTE_AND_ADAPTIVE_RESOURCE_MODEL_20261113.md): Memory Core remains canonical truth; Graph Core provides typed graph representation/operators; WMA is the online transient activation path; scientific methods consume versioned admitted cuts. The target CPU-only path is complete, GPU is an optional runtime-discovered accelerator, and AGOP chooses plans only after semantic and resource-feasibility checks. The target Resource Governor shares one adaptive parent budget across application processes and data-service containers and reduces Amai's own work/concurrency as external pressure rises. Critical pressure may shrink interactive search budgets and produce PARTIAL/DEFERRED outcomes without changing truth or evidence semantics.
+
+Current design register and exact review state are summarized in docs/IMPLEMENTATION_STATUS.md; detailed fingerprints reside in the frozen integration register, immutable R1, R2 V2 and R3 correction candidate. R2 V2 H1/H2/H3 exact-hash audits are accepted. R3 candidate SHA bc5bb1af...48dac7a remains frozen. H2 result 087905be and H3 supplement 98c9ea65 confirm one shared P2 for Mode A effect-caller/delegation binding. H1 exact-hash result bff58e6e adds a separate P2 for H3 five-delta evidence traceability. Original f7e08ad5 full UUID/ACK are unrecoverable; replacement re-attestation 8e92f8f1-58a1-43b0-8e18-4c85f4da90bf has separate architect ACK c53ed6df-5e32-4f04-927c-5b42e30b9fea. R4 cites replacement and original-ID limitation. H3 base 974c55bf has P3=1 (lower class × BEYOND_USE OWNER_UNKNOWN). R3 remains immutable. R4 candidate SHA b28cae8e48290fe1f77c7e7e7dfd277176912414e2bdb6fc60d3d790c49e8c88 (111 lines/11,712 bytes/mode0600) adds the two R3 P2 corrections. H3 exact-hash post-audit a8b1dc9f is accepted (P0/P1/P2=0/P3=1 OWNER_UNKNOWN). R4 final adjudication: H1 0c1f18b2 and H3 a8b1dc9f accept with P0/P1/P2=0; P3-01 lower completion class × BEYOND_USE OWNER_UNKNOWN carried. H2 7a815900's source-verification P3 is closed by supplemental result ad590ed6 after H3 direct source note 8eeb9bbd; H2 updated P0/P1/P2/P3=0. All three role audits reconciled; R4 accepted as immutable DESIGN-ONLY successor. A separate H2 actor/claim-holder P2 ef1db418 is not the effect-caller P2 087905be corrected by R4. H1 security result 81fc799e found R3 §8 partial: the and/or holder/capability wording permits a same-key holder substitution ambiguity (H1/C1 → H2/C1 under a digest-only comparison). No runtime exploit is claimed. H1 report SHA b614a77b2de416f9cb9c5aa0cc68bc4f7d8bdea374285d0813dfa8eefe7d8e76. A narrow R5 pre-review proposal is created (not frozen), workbench file notes/GRAPH_CORE_HOLDER_BINDING_R5_PRE_REVIEW_20261112.md, SHA 7633b9d46ecc4874d7620a2af0fd51f203bbe35df7e2ea32e48c3f935d170b3a. H2 consistency/SRE request 14ff4631 and H3 formal request 3a60810a are queued on existing permanent tasks. Exact PRE=POST and bounded windows 1–80/81–155. No R5 immutable candidate before results/adjudication. R3/R4 stay frozen. Final workbench adjudication: GRAPH_CORE_R4_POSTAUDIT_FINAL_ADJUDICATION_20261112.md, SHA cd2c54b7a2e927e3cd3c96fe0fc963b1aeca70394b3a4994a6876f42e3490e42. A2 prefix_blocking selected after DOD §5.2.1 inspection; no new cursor. R2/R3/R4 remain DESIGN ONLY with no implementation/proof authority. Graph Core remains DESIGN ONLY: Phase 0 not passed, all ODD/G gates remain open/blocked as recorded in status.
+
 
 Правильная цель:
 - не один `task tree` вместо всей системы;
@@ -78,6 +133,14 @@
   - сохранять текущий уровень;
   - или улучшать его;
 - если слой не может это доказать, он не считается готовым к promotion.
+
+## Дополнительный закон: Tokenomics не конкурирует с памятью
+
+Память и retrieval — главный продуктовый контур Amai. Tokenomics, token-budget отчётность, pricing, provider reconciliation, forecasts и финансовые расчёты относятся к отдельной аналитической системе вне Memory Core.
+
+Обычная работа памяти не должна выполнять tokenomics расчёты, вызывать provider API, читать/писать token-budget caches/ledger, отправлять callbacks/queue/IPC или ждать аналитический сервис. Sidecar имеет отдельный runtime, хранение, workers, resource limits и credentials. Его остановка, перегрузка или отсутствие не меняет результат, latency или доступность memory operations. Экономические метрики не участвуют в retrieval ranking, memory truth, trust, graph/ExecCtl или составе возвращаемого context pack.
+
+Целевая архитектура и этапы разработки: [TOKENOMICS_SIDECAR_ARCHITECTURE.md](TOKENOMICS_SIDECAR_ARCHITECTURE.md). Исторический [TOKEN_LEDGER.md](TOKEN_LEDGER.md) остаётся reference для старых полей и миграции, но не является target specification. Его старые headline KPI и расчётные слои не считаются обязательным продуктовым контрактом без нового обоснования.
 
 ## План materialization non-regression contract
 
@@ -708,6 +771,9 @@
 
 Для каждого значимого этапа нужно сразу описывать:
 - как он включается рядом со старым контуром;
+- как обновляются собственные и внешние зависимости, model/runtime artifacts, persisted schemas, API/protocol contracts и materialized projections; source SHA/версия приложения сами по себе не доказывают совместимость уже сохранённых данных;
+- какие semantic-impact изменения требуют нового generation/fingerprint и bounded backfill, а какие являются runtime-only с доказанной обратной совместимостью;
+- как старое поколение остаётся пригодным для rollback при продолжающихся изменениях источника (dual-write, durable replay/watermark или catch-up), а не просто хранится как устаревшая копия;
 - как сравнить старое и новое поведение;
 - как откатиться без потери truth;
 - какой feature flag или kill-switch выключает новый слой;
@@ -1391,6 +1457,46 @@ Retrieval не должен сразу прыгать в сырые логи и 
 - в restore есть важные свежие эпизоды.
 - в restore есть действующие правила, ограничения и права.
 - в restore есть релевантные процедуры и навыки, если они уже materialized.
+
+### Подконтур 4A. Online associative working set — принятый дизайн, реализация не материализована
+
+**Задача.** Не выполнять полный поиск по долговременной памяти на каждом шаге диалога и не превращать restore pack в бесконечный prompt. Входящее слово, фраза или предложение активирует ограниченную окрестность уже разрешённых semantic/episodic узлов; нужные элементы временно помещаются в быструю dialogue-local working set, используются текущим ходом и вытесняются из этого временного набора без удаления или изменения долговременной памяти.
+
+**Статус основания.** Дизайн принят PASS FOR DESIGN ONLY по отчётам H2 `6ffbbe0f-36cd-436b-ba0a-c2260432f5a8` + `f66ad4d2-1e2e-463a-b290-3d6a13169ed1`, cross-contract review `0ee6dd40-e77d-4c45-b3c3-bcc4ebb3119c` и архитекторскому принятию `323a1d6f-df93-4275-b3cf-d71c85abfbbc`. Это проектный контракт, а не свидетельство работающего кода, измеренной пользы, live authorization или прохождения G1.
+
+**Канонический гибридный цикл:**
+
+1. **Trusted ingress и identity до чтения.** Для native ChatGPT сначала проверяются host-authenticated subject, происхождение/request-binding `_meta`, freshness и anti-replay. Затем subject разрешается в canonical Amai principal и проверяется доступ к project/namespace/owner/team/audience. Всё это происходит до первого чтения restore, workline, task ledger, lease, context, graph или protected payload. Native transport с отсутствующими/недействительными обязательными metadata не переходит в legacy Codex/ambient-environment path.
+2. **Разделение идентичностей.** Stable account/principal scope задаёт право доступа и не меняется при ротации transport session. Native conversation/thread задаёт dialogue continuity. Transport session — только текущий канал. Lease ID + monotonically increasing generation задают единственного допустимого task/return writer. Ни thread, ни session, ни lease, ни activation score сами по себе не являются разрешением читать память.
+3. **Fresh B-only admission каждого хода.** Новый ход получает собственный coherent B-only read snapshot и immutable manifest. Предыдущий working set переносит только ограниченные item IDs, relation hints и ephemeral activation/decay metadata; не переносит hydrated protected payload. Каждый retained ID, relation endpoint и provenance parent повторно разрешается под текущим principal/project/namespace, полным dependency-generation fence, source/parent revisions и одним manifest до ranking/hydration.
+4. **Bounded associative expansion.** Текущий текст запроса задаёт query-triggered expansion от лексических/семантических cues. Разрешено использовать только уже допущенные узлы и отношения. H2 limits apply per turn/expansion: до 3 hops, не более 256 candidate nodes и 512 traversed edges на один ход; при двух одновременных expansions верхняя граница обхода — до 512 candidate visits и 1 024 edge traversals суммарно до coalescing/deduplication. Это не увеличивает dialogue working-set ceilings 32 items / 8 192 tokens / 16 MiB. Кандидаты и traversed edges учитываются раздельно; один candidate/revalidation set дедуплицирует общие элементы без потери счётчика реально выполненного обхода. Рёбра `supports`, `conflicts_with`, `supersedes`, `duplicates` сохраняют собственную семантику и не сводятся к безразличному similarity. Нет фонового global activation sweep или необмеженного fan-out.
+5. **Ranking и hydration.** Ranking/diversity выполняются только после ACL/admission и повторной проверки evidence/provenance/currentness. Activation score влияет на порядок кандидатов, но не повышает confidence, не меняет truth, ACL, retention или authority. Hydration берёт данные только из нового допущенного manifest. Новый `visibility_snapshot_id` означает cache miss даже при неизменном monotonic fence; нельзя склеивать страницы или payload из разных manifests. Same-manifest reuse допустим лишь при полном выполнении §14.6 reauthorization.
+6. **Использование и вытеснение.** Временный набор ограничен и локален одному native thread. Использование в диалоге может менять только ephemeral activation/decay ranking metadata. Idle/turn expiry или вытеснение удаляет только временную копию; долговременный semantic/episodic record не удаляется, не архивируется и не supersede-ится этим механизмом.
+7. **Successor session.** При смене transport session можно перенести только reference-only state, и только если trusted host подтверждает predecessor→successor связь для того же subject и native thread, а Amai заново проверяет principal/project/namespace и свежий manifest. Без доказанного successor link — пустой working set. Lease ownership переходит отдельной generation-fenced операцией; старое поколение не может писать после активации нового.
+8. **Независимость return.** Required-return receipt подтверждает только точный завершённый return для task/thread/lease generation. Он не выдаёт право читать память, не authorizes restore и не заменяет fresh B-only memory admission. Timeout или неясный readback остаётся `RETURN_PENDING/UNKNOWN`.
+
+**Предложенные ресурсные пределы (PROPOSED, не измерены).** H2 §6 задаёт три совокупных dialogue working-set ceilings: не более 32 retained/staged items, 8 192 serialized memory tokens и 16 MiB hydrated payload на один dialogue. Эти три величины включают committed state и все in-flight staging reservations; два параллельных запроса делят один бюджет, а не получают отдельные лимиты каждый. Expiry: 15 минут idle или 32 turns, что наступит раньше. Отдельно H2 задаёт пределы graph expansion на ход: до 3 hops, 256 candidate nodes и 512 traversed edges; два одновременных хода могут выполнить до 512 candidate visits / 1 024 edge traversals до coalescing, при неизменных dialogue working-set ceilings.
+
+**Процессный бюджет (PROPOSED; один scope остаётся UNKNOWN).** Dialogue cap не ограничивает сумму памяти при Q активных dialogues. Нужен атомарный process-wide weighted admission ДО allocation:
+`M_process_peak = M_fixed + M_retained_other + Σ(d=1..Q)[H_dialogue_d + B_serialized_d + M_parse_scratch_d + M_allocator_margin_d] <= M_process_hard`.
+Каждый `H_dialogue_d <=16 MiB`, но Q и одновременные expansions должны быть ограничены одним общим process ceiling; committed cache, in-flight staging, serialized buffers, parser scratch и allocator margin тарифицируются отдельно и без двойного учёта. H1 resource review указывает существующий 8 MiB RSS reservation, однако его точный охват пока UNKNOWN: если это тот же process/RSS class, фактический суммарный cap остаётся <=8 MiB, и 16 MiB — только верхняя per-dialogue schema ceiling; если 8 MiB покрывает лишь retained cache/prefetch, нужен отдельный transient process ceiling и admission по Q. Ни в одном варианте нельзя превышать меньший из dialogue и process available budgets. H1 также предложил независимый serialized-wire byte cap 64–128 KiB и charged parser/allocator overhead; это PROPOSED sizing, не H2 constraint и не измеренный byte/token ratio.
+
+**Latency/CPU targets (PROPOSED, не измерены).** H2 §6 предлагает 100 ms CPU для graph selection, excluding model generation; §8 отдельно предлагает graph-selection P95 <=250 ms и cold-start P95 <=500 ms. Это разные измерения/популяции, не подтверждённые SLO и не результаты. Warm/cold sample definitions должны быть заданы явно; при объединении в один P95 cold-start частота >5% не позволит одновременно заявить universal P95 <=250 ms при cold path до 500 ms. Пока нет corpus/hardware calibration, process-memory reconciliation и измерений, все значения остаются tuning proposals, а не production limits или доказанный RSS bound.
+
+**Безопасная деградация.** При исчерпании бюджета отменять speculative prefetch, сокращать hop/fan-out/low-priority candidates и возвращать явно помеченный incomplete/empty working set. Нельзя расширять scope, использовать stale payload, читать более широкий graph, блокировать foreground conversation ожиданием prefetch или заменять отсутствующую память provider/network fallback. Для каждого шага сохраняются provenance, confidence, source revision и причина omission/abstention.
+
+**Зависимости и gate.** Подконтур использует Stage 1 Identity/Scope Plane, Stage 2 Typed Envelope + Provenance, Stage 4 Restore Composer и semantic relation primitives Stage 5; governed multi-agent transfer дополнительно зависит от Stage 6. ODD-02/03/05 остаются OPEN; protected graph reads — default-deny/non-authoritative до owner decisions и соответствующих доказательств. G1 native Continuity остаётся BLOCKED, G6 NOT AUTHORIZED, P0 §13 proof gate активен. Следовательно, этот раздел сохраняет принятый дизайн и критерии будущей реализации, но не разрешает source/DB/runtime implementation, tests или promotion.
+
+**Предложенные отрицательные проверки (NOT RUN):**
+- forged/missing native subject или untrusted `_meta` отклоняется до любого restore/workline/ledger/lease/memory read;
+- same account + другая project/namespace membership не раскрывает узлы и provenance;
+- поворот transport session без host-authenticated same-thread successor link не наследует refs/payload/lease;
+- новый manifest при неизменном fence не использует старый hydrated payload и не склеивает cursor pages;
+- revocation или source/parent revision change инвалидирует cache/hydration до следующего use;
+- activation score не повышает evidence confidence и не меняет truth/ACL/retention;
+- two concurrent refreshes делят один per-dialogue budget и process-wide reservation; late/cancelled flight освобождает reservation и не перезаписывает новое поколение;
+- timeout/duplicate/out-of-order required-return не создаёт второй receipt и не даёт memory-read authority;
+- eviction/TTL удаляет только ephemeral working-set state, а не durable memory.
 
 ## Этап 5. Semantic + temporal memory strengthening
 

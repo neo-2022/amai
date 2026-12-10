@@ -2,6 +2,7 @@ use crate::codex_threads;
 use crate::config::{self, AppConfig};
 use crate::dashboard_format::*;
 use crate::hardware_telemetry::{AcceleratorSummary, MachineSummary, collect_machine_summary};
+use crate::resource_governor::{LimitState, ResourceSnapshot, collect_resource_snapshot};
 use crate::working_state;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -43,9 +44,10 @@ pub(crate) use self::dashboard_client_budget_support::{
 use self::dashboard_client_limit_alignment::*;
 pub use self::dashboard_context::browser_base_url;
 pub use self::dashboard_current_session_budget_guard::current_session_budget_guard;
-pub(crate) use self::dashboard_hero_cards::build_active_agent_budget_session_card_from_surface;
+pub(crate) use self::dashboard_hero_cards::{
+    build_active_agent_budget_session_card_from_surface, compact_token_hero_card,
+};
 use self::dashboard_hero_cards::{
-    build_active_agent_budget_session_card, build_hero_cards,
     humanize_tracked_slice_exactness_value, humanize_tracked_slice_savings_value,
 };
 use self::dashboard_live_latency_compare::{

@@ -5,7 +5,6 @@ pub(super) async fn dashboard_api_handler(
     Query(query): Query<ThreadBindingQuery>,
 ) -> impl IntoResponse {
     mark_observe_http_activity(&state).await;
-    spawn_client_live_meter_refresh(&state).await;
     let response: Result<Value> = async {
         let payload =
             if let Some(thread_id_hint) = normalized_thread_id_hint(query.thread_id.as_deref()) {
@@ -29,11 +28,10 @@ pub(super) async fn dashboard_api_handler(
 
 pub(super) async fn dashboard_live_summary_api_handler(
     State(state): State<ObserveState>,
-    Query(query): Query<ThreadBindingQuery>,
+    Query(_query): Query<ThreadBindingQuery>,
 ) -> impl IntoResponse {
     mark_observe_http_activity(&state).await;
-    let response =
-        dashboard_live_summary_payload_for_request(&state, query.thread_id.as_deref()).await;
+    let response = dashboard_live_summary_payload_for_request(&state).await;
     match response {
         Ok(payload) => (
             StatusCode::OK,

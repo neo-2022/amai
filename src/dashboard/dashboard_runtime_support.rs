@@ -1,10 +1,14 @@
 use super::*;
+use crate::resource_governor::ProviderState;
 use std::cmp::Reverse;
 use std::env;
 
 pub(super) fn build_machine_cards(
     snapshot: &Value,
     machine: Option<&MachineSummary>,
+    resource_snapshot: Option<&ResourceSnapshot>,
+    resource_policy: Option<&Value>,
+    resource_infrastructure: Option<&Value>,
     install_state: Option<&dashboard_context::InstallState>,
 ) -> Vec<Value> {
     let mut cards = Vec::new();
@@ -156,6 +160,342 @@ pub(super) fn build_machine_cards(
                 "unknown",
             ),
             "Статус пока не может считаться нормальным по следующим причинам:\n- Автоматический сбор machine summary пока не дал результат.\n- Поэтому панель не может показать текущий профиль железа.",
+        ));
+    }
+
+    if let Some(resource_snapshot) = resource_snapshot {
+        let memory_rows = resource_snapshot.host_memory.as_ref().map(|memory| {
+            let total_gib = memory.total_bytes as f64 / 1_073_741_824.0;
+            let available_gib = memory.available_bytes as f64 / 1_073_741_824.0;
+            let swap_used_gib = memory.swap_total_bytes.saturating_sub(memory.swap_free_bytes) as f64 / 1_073_741_824.0;
+            let swap_total_gib = memory.swap_total_bytes as f64 / 1_073_741_824.0;
+            vec![
+                metric_row("Доступно RAM", format!("{available_gib:.2} / {total_gib:.2} GiB"), Some("Host MemAvailable из /proc/meminfo; учитывает reclaimable cache лучше, чем простое free.")),
+                metric_row("Swap", format!("{swap_used_gib:.2} / {swap_total_gib:.2} GiB"), Some("Занятый и общий swap хоста.")),
+            ]
+        }).unwrap_or_default();
+        let mut rows = memory_rows;
+        rows.push(metric_row(
+            "Host CPU counters",
+            resource_snapshot
+                .host_cpu
+                .map(|cpu| {
+                    format!(
+                        "{}; aggregate counters {}",
+                        cpu.online_cpus
+                            .map(|count| format!("{count} CPU online"))
+                            .unwrap_or_else(|| "число online CPU неизвестно".into()),
+                        if cpu.total_jiffies > 0 && cpu.busy_jiffies <= cpu.total_jiffies {
+                            "валидны"
+                        } else {
+                            "невалидны"
+                        }
+                    )
+                })
+                .unwrap_or_else(|| "нет достоверных данных".into()),
+            Some("Kernel counters из /proc/stat и online CPU из sysfs. Для вычисления процента нужны минимум два последовательных sample; эта строка не изображает один cumulative sample как текущую загрузку."),
+        ));
+        for (label, pressure) in [
+            ("Memory PSI avg10", resource_snapshot.memory_pressure),
+            ("CPU PSI avg10", resource_snapshot.cpu_pressure),
+            ("I/O PSI avg10", resource_snapshot.io_pressure),
+        ] {
+            rows.push(metric_row(
+                label,
+                pressure
+                    .map(|value| {
+                        format!(
+                            "avg10={} / avg60={} / avg300={} / total={} µs",
+                            format_optional(value.avg10, |v| format!("{v:.2}%")),
+                            format_optional(value.avg60, |v| format!("{v:.2}%")),
+                            format_optional(value.avg300, |v| format!("{v:.2}%")),
+                            value.total_us.map(|v| v.to_string()).unwrap_or_else(|| "n/a".to_string()),
+                        ) + &format!(
+                            "; full avg10={} / avg60={} / avg300={} / total={} µs",
+                            format_optional(value.full_avg10, |v| format!("{v:.2}%")),
+                            format_optional(value.full_avg60, |v| format!("{v:.2}%")),
+                            format_optional(value.full_avg300, |v| format!("{v:.2}%")),
+                            value.full_total_us.map(|v| v.to_string()).unwrap_or_else(|| "n/a".to_string()),
+                        )
+                    })
+                    .unwrap_or_else(|| "нет достоверных данных".into()),
+                Some("Linux Pressure Stall Information: avg10/avg60/avg300 показывают долю времени ожидания на разных окнах; отсутствие данных не означает нулевое давление."),
+            ));
+        }
+        if let Some(machine) = machine {
+            let detected = machine
+                .accelerators
+                .iter()
+                .filter(|accelerator| accelerator.detected)
+                .collect::<Vec<_>>();
+            rows.push(metric_row(
+                "GPU inventory",
+                if detected.is_empty() {
+                    "не обнаружена / нет данных".into()
+                } else {
+                    format!("{} устройств", detected.len())
+                },
+                Some("Сводка тех же устройств, которые показаны в GPU-карточках панели; inventory не является быстрым control telemetry."),
+            ));
+            rows.push(metric_row(
+                "GPU fast provider",
+                resource_snapshot.accelerator_provider_state.label().into(),
+                Some("Отдельный быстрый per-device provider NVML. Только свежие значения этого источника могут участвовать в дальнейшем GPU admission; dashboard inventory cache не используется."),
+            ));
+            for accelerator in &resource_snapshot.accelerators {
+                let vram = match (
+                    accelerator.used_memory_bytes,
+                    accelerator.total_memory_bytes,
+                    accelerator.free_memory_bytes,
+                ) {
+                    (Some(used), Some(total), Some(free)) if used <= total && free <= total => {
+                        format!(
+                            "{:.2} / {:.2} GiB занято; свободно {:.2} GiB",
+                            used as f64 / 1_073_741_824.0,
+                            total as f64 / 1_073_741_824.0,
+                            free as f64 / 1_073_741_824.0
+                        )
+                    }
+                    _ => "VRAM usage неизвестен".into(),
+                };
+                let utilization = accelerator
+                    .gpu_utilization_percent
+                    .map(|value| format!("; GPU utilization {value}%"))
+                    .unwrap_or_default();
+                rows.push(metric_row(
+                    &format!("GPU fast — {} [{}]", accelerator.name, accelerator.device_uuid),
+                    format!("{vram}{utilization}"),
+                    Some("Свежий per-device NVML sample; отсутствующие или устаревшие поля не считаются свободным ресурсом."),
+                ));
+            }
+            for (index, accelerator) in detected.iter().enumerate() {
+                let vram = match (accelerator.used_vram_gib, accelerator.total_vram_gib) {
+                    (Some(used), Some(total)) if total >= used => {
+                        format!(
+                            "{used:.2} / {total:.2} GiB занято; свободно {:.2} GiB",
+                            total - used
+                        )
+                    }
+                    (Some(_), Some(_)) => "некорректные VRAM данные".into(),
+                    _ => "VRAM usage неизвестен".into(),
+                };
+                let utilization = accelerator
+                    .utilization_percent
+                    .map(|value| format!("; GPU utilization {value:.1}%"))
+                    .unwrap_or_default();
+                let gpu_label = format!(
+                    "GPU {} — {} [{}]",
+                    index + 1,
+                    accelerator.model,
+                    accelerator
+                        .bus_label
+                        .as_deref()
+                        .unwrap_or("identity unknown")
+                );
+                rows.push(metric_row(
+                    &gpu_label,
+                    format!("{}{}", vram, utilization),
+                    Some("Inventory-показатель из существующего hardware telemetry cache (до 60 секунд); нельзя использовать как аварийный VRAM pressure сигнал."),
+                ));
+            }
+        }
+        if let Some(cgroup) = &resource_snapshot.cgroup_v2 {
+            let memory_limit = match cgroup.memory_limit_state {
+                LimitState::Finite => cgroup
+                    .effective_memory_max_bytes
+                    .map(|limit| format!("{:.2} GiB", limit as f64 / 1_073_741_824.0))
+                    .unwrap_or_else(|| "неизвестен".into()),
+                LimitState::Unlimited => "без конечного лимита во всей проверенной иерархии".into(),
+                LimitState::Partial => "частично: не все предки доступны".into(),
+                LimitState::Unknown => "неизвестен".into(),
+            };
+            rows.push(metric_row(
+                "Cgroup текущего процесса — RAM",
+                format!("{} / {}", cgroup.memory_current_bytes.map(|value| format!("{:.2} GiB", value as f64 / 1_073_741_824.0)).unwrap_or_else(|| "unknown".into()), memory_limit),
+                Some("Текущее потребление cgroup процесса, который обслуживает эту панель, и наиболее строгий обнаруженный memory.max среди предков. Это ещё не лимит отдельного indexer service."),
+            ));
+            rows.push(metric_row(
+                "Cgroup RAM headroom (с учётом предков)",
+                match cgroup.memory_limit_state {
+                    LimitState::Finite => cgroup
+                        .effective_memory_headroom_bytes
+                        .map(|value| format!("{:.2} GiB", value as f64 / 1_073_741_824.0))
+                        .unwrap_or_else(|| "неизвестен: неполные ancestor samples".into()),
+                    LimitState::Unlimited => "нет конечного ancestor memory cap".into(),
+                    LimitState::Partial | LimitState::Unknown => {
+                        "неизвестен: иерархия неполна".into()
+                    }
+                },
+                Some("Минимальный свободный объём среди всех обнаруженных конечных memory.max уровней, учитывая memory.current каждого уровня. Если хотя бы один обязательный ancestor sample недоступен, значение остаётся неизвестным."),
+            ));
+            rows.push(metric_row(
+                "Cgroup текущего процесса — CPU quota",
+                match cgroup.cpu_quota_state {
+                    LimitState::Finite => cgroup
+                        .effective_cpu_quota_cores
+                        .map(|value| format!("{value:.2} CPU"))
+                        .unwrap_or_else(|| "неизвестно".into()),
+                    LimitState::Unlimited => "без конечной квоты во всей проверенной иерархии".into(),
+                    LimitState::Partial => "частично: не все предки доступны".into(),
+                    LimitState::Unknown => "неизвестно".into(),
+                },
+                Some("Наиболее строгая обнаруженная cpu.max quota среди leaf cgroup панели и предков; CPUWeight не является hard cap. Не считать лимитом indexer service."),
+            ));
+            rows.push(metric_row(
+                "Cgroup cpuset",
+                cgroup
+                    .effective_cpuset_cpus
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "неизвестно".into()),
+                Some(
+                    "Число CPU из cpuset.cpus.effective, если ядро и права предоставляют значение.",
+                ),
+            ));
+            rows.push(metric_row(
+                "Cgroup CPU usage",
+                cgroup
+                    .cpu_usage_usec
+                    .map(|value| format!("{value} µs cumulative"))
+                    .unwrap_or_else(|| "нет достоверных данных".into()),
+                Some("Накопленное cpu.stat usage_usec текущей cgroup; для скорости потребуется сравнение двух последовательных samples."),
+            ));
+            rows.push(metric_row(
+                "Cgroup telemetry",
+                cgroup.capability_state.label().into(),
+                Some("Статус доступности измерений cgroup v2; не означает, что Amai имеет право менять лимиты."),
+            ));
+        }
+        rows.push(metric_row(
+            "Provider / schema",
+            format!(
+                "{} / v{}",
+                resource_snapshot.provider_id, resource_snapshot.schema_version
+            ),
+            Some("Идентификатор нормализованного telemetry provider и версия структуры snapshot."),
+        ));
+        let now_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .ok();
+        rows.push(metric_row(
+            "Возраст snapshot",
+            match now_epoch_ms {
+                Some(now) if now >= resource_snapshot.captured_at_epoch_ms => {
+                    format!("{} ms", now - resource_snapshot.captured_at_epoch_ms)
+                }
+                Some(_) => "неизвестен: системные часы изменились".into(),
+                None => "неизвестен".into(),
+            },
+            Some("Возраст этого read-only sample при построении карточки; возраст не подменяется нулём при проблемах системных часов."),
+        ));
+        let policy = resource_policy.filter(|policy| {
+            let valid_until = policy["valid_until_epoch_ms"].as_u64();
+            valid_until
+                .zip(now_epoch_ms)
+                .is_some_and(|(valid_until, now)| now < valid_until)
+                && matches!(
+                    policy["enforcement_state"].as_str(),
+                    Some("observe_only" | "enforced")
+                )
+        });
+        rows.push(metric_row(
+            "GPU fast pressure provider",
+            if resource_snapshot.accelerator_provider_state == ProviderState::Available {
+                "NVML per-device live telemetry".into()
+            } else {
+                format!("{} — GPU capacity unknown", resource_snapshot.accelerator_provider_state.label())
+            },
+            Some("Прямой NVML provider читает UUID, VRAM и utilization без 60-секундного dashboard cache. Он пока read-only и не control-qualified."),
+        ));
+        if let Some(policy) = policy {
+            let cpu_budget = policy["cpu_budget_cores"]
+                .as_f64()
+                .map(|value| format!("{value:.2} CPU"))
+                .unwrap_or_else(|| "неизвестно".into());
+            let memory_budget = policy["memory_budget_bytes"]
+                .as_u64()
+                .map(|value| format!("{:.2} GiB", value as f64 / 1_073_741_824.0))
+                .unwrap_or_else(|| "неизвестно".into());
+            rows.push(metric_row("Вычисленный CPU-бюджет", cpu_budget, Some("Расчётный дополнительный CPU budget с учётом host load, cgroup quota/usage, резерва и ручного cap. Не является применённым лимитом.")));
+            rows.push(metric_row("Вычисленный RAM-бюджет", memory_budget, Some("Расчётный дополнительный RAM budget с учётом MemAvailable, cgroup ancestor headroom, резерва и абсолютного запаса.")));
+            rows.push(metric_row(
+                "Допуск тяжёлых задач",
+                (if policy["heavy_task_admission_open"].as_bool() == Some(true) { "открыт (расчёт)" } else { "закрыт (расчёт)" }).into(),
+                Some("Решение fast policy loop; до отдельной Phase 3 это только наблюдаемое решение и не меняет текущую очередь."),
+            ));
+            rows.push(metric_row(
+                "Infrastructure saturation gate",
+                (if policy["infrastructure_admission_open"].as_bool() == Some(true) { "доступен" } else { "не подключён; admission fail-closed" }).into(),
+                Some("Для полного допуска нужны свежие независимые показатели PostgreSQL, Qdrant и NATS; отсутствие данных не трактуется как отсутствие нагрузки."),
+            ));
+            rows.push(metric_row(
+                "CUDA Execution Provider",
+                (if policy["cuda_execution_provider_available"].as_bool() == Some(true) { "доступен" } else { "недоступен" }).into(),
+                Some("NVML обнаруживает видеокарту независимо от того, доступен ли CUDA EP в фактически загруженном ONNX Runtime."),
+            ));
+            rows.push(metric_row(
+                "FastEmbed GPU session",
+                (if policy["gpu_embedding_runtime_configured"].as_bool() == Some(true) { "CUDA session configured" } else { "не настроена; embeddings остаются на CPU" }).into(),
+                Some("GPU admission открывается только после реальной регистрации CUDA EP в FastEmbed и подтверждения GPU inference; одна доступность NVML/ORT недостаточна."),
+            ));
+            if let Some(devices) = policy["accelerators"].as_array() {
+                for device in devices {
+                    let name = device["name"].as_str().unwrap_or("GPU");
+                    let budget = device["available_vram_budget_bytes"]
+                        .as_u64()
+                        .map(|value| format!("{:.2} GiB", value as f64 / 1_073_741_824.0))
+                        .unwrap_or_else(|| "неизвестно".into());
+                    rows.push(metric_row(
+                        "GPU budget",
+                        format!("{name}: {budget}; admission={}", if device["admission_open"].as_bool() == Some(true) { "open" } else { "closed" }),
+                        Some("Бюджет рассчитывается отдельно для каждого UUID и не означает, что embedding runtime уже использует это устройство."),
+                    ));
+                }
+            }
+            rows.push(metric_row(
+                "Resource Governor",
+                format!("{} / {} / observe-only", policy["mode"].as_str().unwrap_or("unknown"), policy["status"].as_str().unwrap_or("unknown")),
+                Some("Показывается рассчитанная политика. cgroup/systemd limits и concurrency пока не изменяются; применение требует отдельной fault/pressure qualification."),
+            ));
+        } else {
+            rows.push(metric_row(
+                "Расчёт бюджета индексатора",
+                "ожидание свежего решения maintenance worker".into(),
+                Some("Панель не вычисляет бюджет самостоятельно и не использует свой cache как источник fast control."),
+            ));
+            rows.push(metric_row(
+                "Resource Governor",
+                "observe-only — управление выключено".into(),
+                Some("Решение будет опубликовано отдельным 1-second maintenance sampler после guarded release; dashboard polling не управляет индексатором."),
+            ));
+        }
+        let policy_status = policy
+            .map(|policy| policy["status"].as_str().unwrap_or("unknown"))
+            .unwrap_or("unknown");
+        let policy_card_status = if policy
+            .is_some_and(|policy| policy["heavy_task_admission_open"].as_bool() == Some(true))
+        {
+            "pass"
+        } else if policy.is_some() {
+            "warn"
+        } else {
+            "unknown"
+        };
+        cards.push(card_with_rows(
+            "Давление ресурсов Amai",
+            if policy.is_some() { policy_status.into() } else { resource_snapshot.provider_state.label().into() },
+            if policy.is_some() {
+                "Свежий расчёт Resource Governor на основе host/cgroup/GPU telemetry; enforcement остаётся выключенным.".into()
+            } else {
+                "Общий read-only host snapshot; свежий расчётный policy state пока не опубликован maintenance worker.".into()
+            },
+            policy_card_status,
+            Some(format!(
+                "Snapshot epoch={} ms; monotonic={} ms; источник Linux procfs/cgroup v2.",
+                resource_snapshot.captured_at_epoch_ms, resource_snapshot.captured_at_monotonic_ms
+            )),
+            Some(resource_snapshot.notes.join(" ")),
+            rows,
         ));
     }
 
@@ -1437,6 +1777,9 @@ pub(super) fn artifact_cleanup_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource_governor::{
+        AcceleratorSnapshot, HostCpuSnapshot, HostMemorySnapshot, ProviderState, PsiSnapshot,
+    };
 
     fn synthetic_machine_summary(
         disk_available_gib: f64,
@@ -1493,6 +1836,158 @@ mod tests {
     }
 
     #[test]
+    fn resource_governor_dashboard_card_is_explicitly_observe_only() {
+        let resource = ResourceSnapshot {
+            schema_version: 1,
+            provider_id: "test_fixture",
+            captured_at_epoch_ms: 1_700_000_000_000,
+            captured_at_monotonic_ms: 42,
+            provider_state: ProviderState::Partial,
+            host_cpu: Some(HostCpuSnapshot {
+                online_cpus: Some(8),
+                total_jiffies: 1000,
+                busy_jiffies: 250,
+            }),
+            host_memory: Some(HostMemorySnapshot {
+                total_bytes: 16 * 1_073_741_824,
+                available_bytes: 8 * 1_073_741_824,
+                swap_total_bytes: 2 * 1_073_741_824,
+                swap_free_bytes: 1 * 1_073_741_824,
+            }),
+            memory_reclaim: Some(crate::resource_governor::MemoryReclaimSnapshot {
+                pgscan_direct_pages: 0,
+                pgscan_kswapd_pages: 0,
+                pswpin_pages: 0,
+                pswpout_pages: 0,
+            }),
+            memory_pressure: Some(PsiSnapshot {
+                avg10: Some(0.25),
+                avg60: Some(0.10),
+                avg300: Some(0.02),
+                total_us: Some(123),
+                full_avg10: None,
+                full_avg60: None,
+                full_avg300: None,
+                full_total_us: None,
+            }),
+            cpu_pressure: None,
+            io_pressure: None,
+            cgroup_v2: None,
+            accelerator_provider_state: ProviderState::Available,
+            accelerators: vec![AcceleratorSnapshot {
+                device_uuid: "GPU-test-uuid".into(),
+                name: "Synthetic GPU".into(),
+                total_memory_bytes: Some(16 * 1_073_741_824),
+                used_memory_bytes: Some(12 * 1_073_741_824),
+                free_memory_bytes: Some(4 * 1_073_741_824),
+                gpu_utilization_percent: Some(75),
+                memory_utilization_percent: Some(50),
+            }],
+            notes: vec![
+                "GPU fast pressure provider is available; not qualified for control.".into(),
+            ],
+        };
+        let mut machine = synthetic_machine_summary(48.0, Some(25.0));
+        machine.accelerators.push(AcceleratorSummary {
+            detected: true,
+            kind_label: "Discrete GPU".into(),
+            model: "Synthetic GPU".into(),
+            backend: "NVML".into(),
+            driver_version: Some("test".into()),
+            total_vram_gib: Some(16.0),
+            used_vram_gib: Some(12.0),
+            utilization_percent: Some(75.0),
+            temperature_celsius: None,
+            power_watts: None,
+            bus_label: Some("0000:01:00.0".into()),
+            source_label: "synthetic fixture".into(),
+        });
+        let policy = json!({
+            "captured_at_epoch_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64,
+            "mode": "adaptive",
+            "status": "computed",
+            "enforcement_state": "observe_only",
+            "cpu_budget_cores": 2.0,
+            "memory_budget_bytes": 4 * 1_073_741_824u64,
+            "heavy_task_admission_open": true,
+            "cuda_execution_provider_available": false,
+            "accelerators": [{
+                "device_uuid": "GPU-test-uuid",
+                "name": "Synthetic GPU",
+                "available_vram_budget_bytes": 2 * 1_073_741_824u64,
+                "admission_open": false
+            }]
+        });
+        let cards = build_machine_cards(
+            &json!({}),
+            Some(&machine),
+            Some(&resource),
+            Some(&policy),
+            None,
+            None,
+        );
+        let governor = cards
+            .iter()
+            .find(|card| card["title"].as_str() == Some("Давление ресурсов Amai"))
+            .expect("resource governor card");
+        assert_eq!(governor["status"].as_str(), Some("pass"));
+        assert!(governor["rows"].to_string().contains("observe-only"));
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("Вычисленный CPU-бюджет")
+        );
+        assert!(governor["rows"].to_string().contains("2.00 CPU"));
+        assert!(governor["rows"].to_string().contains("4.00 GiB"));
+        assert!(governor["rows"].to_string().contains("недоступен"));
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("не настроена; embeddings остаются на CPU")
+        );
+        assert!(governor["rows"].to_string().contains("GPU budget"));
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("Synthetic GPU: 2.00 GiB")
+        );
+        assert!(governor["rows"].to_string().contains("8.00 / 16.00 GiB"));
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("нет достоверных данных")
+        );
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("12.00 / 16.00 GiB занято")
+        );
+        assert!(governor["rows"].to_string().contains("свободно 4.00 GiB"));
+        assert!(governor["rows"].to_string().contains("8 CPU online"));
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("GPU fast pressure provider")
+        );
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("NVML per-device live telemetry")
+        );
+        assert!(
+            governor["rows"]
+                .to_string()
+                .contains("GPU fast — Synthetic GPU [GPU-test-uuid]")
+        );
+        assert!(governor["rows"].to_string().contains("4.00 GiB"));
+        assert!(
+            governor.to_string().contains("not qualified"),
+            "GPU fast-provider qualification caveat must remain visible in the card"
+        );
+    }
+
+    #[test]
     fn machine_cards_include_artifact_cleanup_visibility() {
         let snapshot = json!({
             "artifact_cleanup": {
@@ -1538,7 +2033,7 @@ mod tests {
                 }
             }
         });
-        let cards = build_machine_cards(&snapshot, None, None);
+        let cards = build_machine_cards(&snapshot, None, None, None, None, None);
         let cleanup_card = cards
             .iter()
             .find(|card| card["title"].as_str() == Some("Локальный мусор и retention"))
@@ -1852,7 +2347,7 @@ mod tests {
                 }
             }
         });
-        let cards = build_machine_cards(&snapshot, None, None);
+        let cards = build_machine_cards(&snapshot, None, None, None, None, None);
         let cleanup_card = cards
             .iter()
             .find(|card| card["title"].as_str() == Some("Локальный мусор и retention"))
@@ -1926,7 +2421,7 @@ mod tests {
             }
         });
         let machine = synthetic_machine_summary(48.0, Some(94.0));
-        let cards = build_machine_cards(&snapshot, Some(&machine), None);
+        let cards = build_machine_cards(&snapshot, Some(&machine), None, None, None, None);
         let cleanup_card = cards
             .iter()
             .find(|card| card["title"].as_str() == Some("Локальный мусор и retention"))
@@ -1982,7 +2477,7 @@ mod tests {
                 }
             }
         });
-        let cards = build_machine_cards(&snapshot, None, None);
+        let cards = build_machine_cards(&snapshot, None, None, None, None, None);
         let cleanup_card = cards
             .iter()
             .find(|card| card["title"].as_str() == Some("Локальный мусор и retention"))

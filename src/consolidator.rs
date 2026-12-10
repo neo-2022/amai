@@ -14,15 +14,10 @@ use uuid::Uuid;
 
 use crate::postgres::supersede_memory_card;
 
-/// Период полураспада силы неиспользуемой карточки.
-const HALF_LIFE_DAYS: f64 = 90.0;
-/// Ниже этой силы (и без единого использования) слабая карточка уходит в архив.
-const ARCHIVE_STRENGTH_THRESHOLD: f64 = 0.05;
-/// Минимальный возраст карточки для архивации.
-const ARCHIVE_MIN_AGE_DAYS: f64 = 180.0;
-/// Ограничение работы за один проход, чтобы не блокировать БД.
-const MAX_DUPLICATES_PER_PASS: i64 = 500;
-const MAX_ITEM_DUPLICATES_PER_PASS: i64 = 2000;
+// Политика затухания/архивации живёт в config/memory_card_decay.toml
+// (anti-hardcoding): пороги, полураспад и лимиты прохода читаются через
+// `crate::memory_card_decay::card_decay_policy()`, встроенные значения —
+// только fallback.
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConsolidationReport {
@@ -94,7 +89,7 @@ fn decay_memory_cards_sql() -> String {
             UPDATE ami.memory_cards AS mc
             SET strength = GREATEST(
                     0.0,
-                    mc.strength * power(0.5, EXTRACT(EPOCH FROM (now() - mc.strength_updated_at)) / 86400.0 / $1::float8)
+                    mc.strength * power(0.5, EXTRACT(EPOCH FROM (now() - mc.strength_updated_at)) / $1::float8)
                 ),
                 strength_updated_at = now()
             WHERE mc.status = 'active'
@@ -129,9 +124,13 @@ fn duplicate_memory_cards_sql() -> &'static str {
 }
 
 pub async fn run_consolidation_pass(client: &Client) -> Result<ConsolidationReport> {
+    let policy = crate::memory_card_decay::card_decay_policy();
     // 1. Затухание: сила уменьшается по времени с последнего обновления (полураспад).
     let decayed = client
-        .execute(&decay_memory_cards_sql(), &[&HALF_LIFE_DAYS])
+        .execute(
+            &decay_memory_cards_sql(),
+            &[&policy.decay_half_life_seconds()],
+        )
         .await
         .context("consolidator: decay failed")?;
     let mut report = ConsolidationReport {
@@ -142,7 +141,10 @@ pub async fn run_consolidation_pass(client: &Client) -> Result<ConsolidationRepo
     // 2. Слияние дублей: одинаковый текст в одном проекте/namespace; держатель — verified,
     //    затем самый используемый, затем самый свежий.
     let rows = client
-        .query(duplicate_memory_cards_sql(), &[&MAX_DUPLICATES_PER_PASS])
+        .query(
+            duplicate_memory_cards_sql(),
+            &[&policy.max_duplicates_per_pass],
+        )
         .await
         .context("consolidator: duplicate scan failed")?;
     for row in rows {
@@ -165,7 +167,10 @@ pub async fn run_consolidation_pass(client: &Client) -> Result<ConsolidationRepo
               AND derivation_kind NOT IN ('operator_write', 'raw_capture', 'verified_write_back')
               AND created_at < now() - ($2::float8 * interval '1 day')
             "#,
-            &[&ARCHIVE_STRENGTH_THRESHOLD, &ARCHIVE_MIN_AGE_DAYS],
+            &[
+                &policy.archive_strength_threshold,
+                &policy.archive_min_age_days,
+            ],
         )
         .await
         .context("consolidator: archive failed")?;
@@ -190,7 +195,7 @@ pub async fn run_consolidation_pass(client: &Client) -> Result<ConsolidationRepo
     let compacted = client
         .query(
             &compact_duplicate_items_sql(),
-            &[&MAX_ITEM_DUPLICATES_PER_PASS],
+            &[&policy.max_item_duplicates_per_pass],
         )
         .await
         .context("consolidator: item dedup failed")?;
@@ -336,6 +341,10 @@ mod tests {
         assert!(decay_sql.contains(
             "NOT (mc.derivation_kind IN ('raw_capture', 'operator_write', 'verified_write_back'))"
         ));
+        assert!(
+            decay_sql.contains("EXTRACT(EPOCH FROM (now() - mc.strength_updated_at)) / $1::float8")
+        );
+        assert!(!decay_sql.contains(" / 86400.0 / $1::float8"));
         assert!(card_sql.contains(
             "derivation_kind NOT IN ('raw_capture', 'operator_write', 'verified_write_back')"
         ));

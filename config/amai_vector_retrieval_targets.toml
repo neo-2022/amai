@@ -1,0 +1,47 @@
+# User-approved aspirational target profile for Amai vector retrieval.
+# These are TARGETS, not measured results or currently enforced runtime alerts.
+# Keep this contour separate from ID reservation, code indexing, context-pack,
+# PostgreSQL/Qdrant probes, and synthetic hot-load profiles.
+
+profile_id = "amai_vector_retrieval_world_class_v1"
+status = "APPROVED_TARGET_NOT_YET_PROVEN"
+approved_at = "2026-11-07"
+owner = "Amai project"
+workload = "vector_retrieval"
+
+[latency]
+# End-to-end request latency, from scheduled request arrival through response completion.
+mean_ms_lt = 3.0
+p95_ms_lt = 4.0
+p99_ms_lt = 6.0
+
+[throughput]
+# Achieved successful query throughput, sustained throughout the measured interval.
+achieved_rps_gte = 1300.0
+
+[quality]
+# ANN recall against exact top-10 nearest-neighbor ground truth on the same vectors,
+# filters, metric, and corpus. Semantic relevance is evaluated separately.
+recall_at_10_gte = 1.0
+
+[qualification]
+minimum_samples = 100000
+report_percentiles = [50, 95, 99, 99.9]
+report_mean = true
+report_max = true
+report_offered_and_achieved_rps = true
+report_errors_timeouts_retries = true
+report_cpu_rss_io = true
+report_dataset_and_ground_truth_identity = true
+report_hardware_runtime_and_config = true
+report_concurrency_pool_and_inflight_limits = true
+report_cache_state_and_warmup = true
+include_queueing_and_scheduled_arrival_lag = true
+
+[acceptance]
+all_targets_must_pass_in_same_run = true
+no_correctness_or_scope_isolation_regression = true
+no_index_completeness_or_recovery_regression = true
+no_production_load_testing = true
+cold_and_warm_contours_reported_separately = true
+external_head_to_head_required_for_world_top_1_claim = true

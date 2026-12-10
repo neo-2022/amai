@@ -1,0 +1,20 @@
+# AMAI bounded-growth policy: physical disposal of already-forgotten item rows.
+# This policy remains disabled until the durable tombstone/audit migration and
+# read/query compatibility are implemented and validated.
+# Only rows that are logically forgotten (consolidation_status='pruned' or
+# 'compacted') and past their grace window are physically removed. Cards are a
+# permanent truth archive and are never physically purged; forgetting_audit_log
+# keeps ids/titles so history survives disposal. Set enabled=false for rollback.
+
+contract_version = "memory-forgetting-purge-policy-v1"
+
+enabled = false
+
+# Grace after consolidation_status was set to 'pruned' / 'compacted'
+# (measured against updated_at), so an in-flight restore or replay can still
+# observe a forgotten row before it disappears.
+pruned_grace_days = 30.0
+compacted_grace_days = 45.0
+
+# Physical deletes per pass keep maintenance latency bounded on high-load hosts.
+batch_limit = 2000

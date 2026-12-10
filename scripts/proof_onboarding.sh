@@ -76,8 +76,8 @@ jq -e '.startup_contract.runtime_state_artifact.inspection_fallback_cli.command 
 jq -e '.startup_contract.runtime_state_artifact.startup_execution_gate_field == "startup_execution_gate"' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.required_summary_fields | index("required_task_set") != null' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.required_summary_fields | index("required_task_set_summary") != null' "${startup_contract}" >/dev/null
-jq -e '.startup_contract.required_summary_fields | index("project_task_tree") != null' "${startup_contract}" >/dev/null
-jq -e '.startup_contract.required_summary_fields | index("project_task_ledger") != null' "${startup_contract}" >/dev/null
+jq -e '.startup_contract.required_summary_fields | index("project_task_tree") == null and index("project_task_ledger") == null and index("task_graph_projection_validation") == null and index("required_task_refs_summary") == null' "${startup_contract}" >/dev/null
+jq -e '.startup_contract.runtime_state_artifact.private_runtime_summary_fields == ["required_task_refs_summary.count", "required_task_refs_summary.integrity_status", "required_task_refs_summary.graph_validation_status"]' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.restored_obligations | index("required_task_set") != null' "${startup_contract}" >/dev/null
 jq -e '.startup_contract.restored_obligations | index("required_task_set_summary") != null' "${startup_contract}" >/dev/null
 jq -e '.artifact_version == "workspace-agent-preflight-contract-v1"' "${agent_preflight_contract}" >/dev/null

@@ -89,10 +89,6 @@ pub(super) struct AgentDisplayNameUpdateRequest {
 pub(super) struct ObserveCache {
     pub(super) snapshot: Option<Value>,
     pub(super) dashboard_payload: Option<Value>,
-    pub(super) dashboard_live_summary_payload: Option<Value>,
-    pub(super) dashboard_live_summary_thread_id: Option<String>,
-    pub(super) dashboard_live_summary_completed_epoch_ms: Option<u64>,
-    pub(super) dashboard_live_summary_refresh_in_progress: bool,
     pub(super) client_budget_live_payload: Option<Value>,
     pub(super) client_budget_live_thread_id: Option<String>,
     pub(super) client_budget_live_completed_epoch_ms: Option<u64>,
@@ -123,7 +119,6 @@ pub(super) struct CachedClientLiveMeterState {
 pub(super) const CLIENT_LIMIT_LIVE_SOURCE_TTL_MS: u64 = 3_000;
 pub(super) const CLIENT_BUDGET_LIVE_PAYLOAD_CACHE_TTL_MS: u64 = 20_000;
 pub(super) const COMPACT_CLIENT_BUDGET_REQUEST_MAX_CACHE_AGE_MS: u64 = 20_000;
-pub(super) const DASHBOARD_LIVE_SUMMARY_CACHE_TTL_MS: u64 = 60_000;
 pub(super) const ACTIVE_AGENT_CARD_MAX_SOURCE_DRIFT_MS: i64 = 10_000;
 pub(super) const CLIENT_BUDGET_SURFACES_SHARED_CACHE_TTL_MS: u64 =
     COMPACT_CLIENT_BUDGET_REQUEST_MAX_CACHE_AGE_MS;

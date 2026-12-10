@@ -1354,17 +1354,18 @@ pub async fn touch_memory_cards_access(client: &Client, memory_card_ids: &[Uuid]
     if memory_card_ids.is_empty() {
         return Ok(0);
     }
+    let gain = crate::memory_card_decay::card_decay_policy().access_strength_gain;
     let touched = client
         .execute(
             r#"
             UPDATE ami.memory_cards
             SET access_count = access_count + 1,
                 last_accessed_at = now(),
-                strength = LEAST(1.0, strength + (1.0 - strength) * 0.25),
+                strength = LEAST(1.0, strength + (1.0 - strength) * $2::float8),
                 strength_updated_at = now()
             WHERE memory_card_id = ANY($1)
             "#,
-            &[&memory_card_ids],
+            &[&memory_card_ids, &gain],
         )
         .await
         .context("failed to touch memory card access")?;
@@ -1372,19 +1373,24 @@ pub async fn touch_memory_cards_access(client: &Client, memory_card_ids: &[Uuid]
 }
 
 /// Пакетный учёт использования сырых записей (memory_items), попавших в выдачу.
+/// Использование усиливает utility_score (насыщение до 1.0), поэтому фактически
+/// used-записи самопроизвольно выходят из зоны prune_low_utility; свежесть
+/// (freshness_updated_at) триггер конверта на touch не сбрасывает.
 pub async fn touch_memory_items_access(client: &Client, memory_item_ids: &[Uuid]) -> Result<u64> {
     if memory_item_ids.is_empty() {
         return Ok(0);
     }
+    let gain = crate::memory_ranking::ranking_policy().item_touch_utility_gain;
     client
         .execute(
             r#"
             UPDATE ami.memory_items
             SET access_count = access_count + 1,
-                last_accessed_at = now()
+                last_accessed_at = now(),
+                utility_score = LEAST(1.0, utility_score + (1.0 - utility_score) * $2::float8)
             WHERE memory_item_id = ANY($1)
             "#,
-            &[&memory_item_ids],
+            &[&memory_item_ids, &gain],
         )
         .await
         .context("failed to touch memory item access")

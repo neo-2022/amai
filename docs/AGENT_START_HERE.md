@@ -1,5 +1,7 @@
 # Агент: старт, статус проекта и ближайший этап
 
+> **OWNER OVERRIDE (2026-12-03): Amai-only.** All Amai work and assignments stay inside Amai. Chat2Agent may be used only via its existing identity/mailbox transport; do not inspect or work in its repository or any other project. Follow `AGENTS.md` and `~/amai-workbench/notes/OWNER_DIRECTIVE_AMAI_ONLY_20261203.md`; the latter supersedes older startup text that asks Amai agents to open external project files. H3's permanent work lane is Amai Graph Core formal correctness and independent oracles.
+
 > **Current policy (2026-10-22):** Ollama/Gemma are removed from the active workflow. Do not run or require local Gemma/Ollama review or judge scripts. External benchmark datasets, judges, scorers and upstream parity are deferred until internal product readiness plus explicit owner authorization. Current readiness evidence is the isolated full test suite, local scope/isolation and negative-path proofs, local memory task matrix, and applicable local accuracy/performance/cold/load proofs. External benchmark notes below are historical/future-runbook material, not current gates or blockers.
 
 ## Зачем нужен этот документ
@@ -23,6 +25,39 @@
 Если нужен не только status/startup вход, но и целостная картина того, что вообще заложено в
 `Amai`, отдельно открыть `AMAI_SYSTEM_OVERVIEW.md`.
 
+### Current integrated Graph Core and compute model (2026-11-13)
+
+Start with [Graph Core, Compute and Adaptive Resource Model](GRAPH_CORE_COMPUTE_AND_ADAPTIVE_RESOURCE_MODEL_20261113.md) for the current whole-system target: Memory Core truth, five graph authorities, WMA, AGOP, scientific consumers, complete CPU execution, optional GPU acceleration and the adaptive Resource Governor envelope across all Amai processes/services. For detailed equations and agent review results, use the workbench synthesis `architecture-renewal/11_GRAPH_COMPUTE_ECOSYSTEM_SYNTHESIS_2026-11-13.md` and resource baseline `architecture-renewal/10_RESOURCE_ALLOCATION_BASELINE_2026-11-13.md`.
+
+**Mandatory target-requirements companion for every Graph/Memory/WMA/performance design:** read `~/amai-workbench/architecture-renewal/01_TARGET_REQUIREMENTS.md` before making or evaluating architecture, complexity/cost calculations, algorithm choices, performance trade-offs or implementation plans. This pinned baseline determines which target contours apply and whether a number is a proposed target, approved floor, runtime baseline, stretch target or measured result. Read it together with the product Graph Core model above and `~/amai-workbench/architecture-renewal/12_AGOP_REPRODUCIBLE_BENCHMARK_PROTOCOL_2026-11-13.md` (measurement methodology, not an SLO source). For vector/retrieval work, also follow `docs/INDEXER_PERFORMANCE_AND_BENCHMARK_STANDARD.md`, `config/indexer_world_class_targets.toml` and the sole canonical vector floor `config/amai_vector_retrieval_targets.toml`; for Governor work, include `docs/RESOURCE_GOVERNOR_DASHBOARD_INTEGRATION_DESIGN.md` and the workbench Resource Baseline. Every material proposal must include a short target-applicability crosswalk: exact contour, status, workload/cache/concurrency cohort, start/end clock, included/excluded stages, quality/security/recovery invariants and evidence required. Never mix vector-search latency with whole Graph/WMA/context-delivery latency, or indexing visibility/recovery with interactive recall. The 11 synthesis and 12 protocol refine formulas and measurement; neither silently approves a target.
+
+The formal publication oracle and immutable DOD / typed-contract / WMA revisions below are versioned audit artifacts with their own scope and fingerprint. They are complementary layers; do not treat a formal-oracle revision number as the overall Graph Core architecture version.
+
+### Historical formal Graph Core review lineage (2026-11-12)
+
+Актуальный immutable кандидат формальной модели Graph Core base+delta publication находится в workbench:
+`/home/art/amai-workbench/notes/H3_GRAPH_CORE_DELTA_PUBLICATION_FORMAL_ORACLE_PLAN_R6_20261112.md`,
+SHA-256 `4cc48807415a40e4e737c7e407f3d8a30dc8d2215e8afe50124b10d7322098af`
+(regular mode0600, 3,910 lines / 264,686 bytes; 55 invariants / 55 properties).
+R6 сохраняет точный 218,015-byte R5 reviewed prefix. Architect disposition допускает R6 только к независимому H1/H2/H3 exact-hash post-audit;
+все properties NOT_RUN; это не implementation proof и не разрешение на source/DB/runtime changes.
+Disposition: `H3_GRAPH_CORE_DELTA_PUBLICATION_FORMAL_ORACLE_R6_ARCHITECT_DISPOSITION_20261112.md`.
+R5 review lineage caveat: аудиты H1/H2/H3 относятся к SHA `43a9cba2115cc6a79e5849cf900d64b24a3112c0f210ede7e86d160bc22b09c7`, 3,008 lines / 218,015 bytes. Поздний 1,060-byte suffix того же path не входил в их PRE/POST и не считается проверенным. Это сохранено в R6 §50.
+Frozen R5/R4 parents не редактировать. R4 SHA-256 `3166dd93225e330ec7b9d8bd36b0c2b567c9d763a28069f4c2fed206ff89bc64`.
+H1/H2/H3 получили отдельные поручения на R6; status execution подтверждается только checkpoint transition, output lease и exact PRE/read evidence; mailbox delivery/ACK само по себе не означает начало проверки.
+Базовое внешнее исследование по динамическим графам, транзакционному replay и GraphBLAS (источники принципов; сторонние библиотеки/исполняемые файлы не подключать и не запускать):
+`/home/art/amai-workbench/notes/GRAPH_CORE_DOD_PRIOR_ART_20261112.md`,
+SHA `d750b768e2afd31f61c1f1aeb5b41c056ab336d0c99756932f7f68490b4bfa48`.
+Не повторяй исследование без проверки этой версии; не переноси опубликованные benchmark ratios в Amai как budgets.
+
+Актуальный R6 review status: H2 canonical post-audit получен (P0=0/P1=0/P2=1/P3=1); A-01..A-05 закрыты на уровне модели, но найден P2 в recoverability/visibility семантике DeliveryOutcomeValue.UNKNOWN; SRE P3 остаётся UNKNOWN/NOT_MEASURED. H1 R6 request ACKed, но его чат сейчас idle (0 connections), checkpoint остаётся на R5; один status-nudge сохранён в очереди до следующего attach той же постоянной identity. H3 R6 correctness post-audit завершён (P0=0/P1=0/P2=1/P3=1, PRE=POST exact) и checkpoint вернулся в WAIT/no-file-actions. H2 получил отдельный design-only continuation на том же P1 для формализации UNKNOWN/PENDING delivery semantics и R7 INV-056/PROP-56.
+
+Три постоянные независимые роли: H1 security/privacy/tenant, H2 consistency/concurrency/performance/SRE,
+H3 formal correctness/oracle. Всегда сверяй их существующие account-owned TaskCtl IDs, mailbox delivery,
+ACK, checkpoint и file leases; не создавай новые identity/task ради продолжения. Project mailbox pull-based:
+доставленное сообщение не означает, что idle/finished chat проснулся или начал работу.
+
+
 Этот обзорный документ нужен затем, чтобы новый агент не сужал проект до одной из частей:
 - не сводил `Amai` только к continuity;
 - не сводил `Amai` только к retrieval;
@@ -30,13 +65,15 @@
 - не забывал про интеграции, платформенную нейтральность, host/OS слой и научный advisory contour.
 
 И отдельный языковой закон:
-- этот проект развивается как `Rust-first` system;
+- проект развивается как low-level systems-language-first system: Rust — текущая база и кандидат, но не обязательный язык каждого компонента; C, C++, Zig, SIMD и assembly допустимы по результатам сравнений; внешние графовые библиотеки не подключаются, из них заимствуются только принципы;
 - новый внутренний runtime/proof/verify/eval слой по умолчанию нельзя уводить в `python`;
 - существующие `python`-пути в проекте относятся только к external benchmark compatibility contour, а не к новому core-развитию.
 
 ## Канонический алгоритм агента
 
 **После открытия `AGENTS.md`, до содержательной работы обязательно войди в командный контур:** прочитай `~/amai-workbench/COORDINATION.md`, затем выполни `~/amai-workbench/tools/taskctl.sh join <agent-id> <client> <lane> "<цель сессии>"`, сохрани выданный `SESSION_ID` и вызови `~/amai-workbench/tools/resync.sh <SESSION_ID>`. Проверь текущие задачи и аренды; сначала помоги с ожидающей независимой проверкой, затем подхватывай существующую задачу, а не создавай копию. Heartbeat — после значимого шага и не реже одного раза в 6 часов; 24 часа без подтверждения закрывают сессию как `stale` и возвращают незавершённую задачу в очередь. Полный протокол, история передачи и лимит хранения — в `~/amai-workbench/COORDINATION.md`.
+
+**Для главного архитектора это не полный startup без перечитывания мандата:** обязательно открыть `~/amai-workbench/notes/ARCHITECT_OWNER_DELEGATION_AND_STRATEGIC_CHANGE_BOUNDARY_20261112.md`, `ARCHITECT_COORDINATION_CHARTER_20261024.md`, `ARCHITECT_DECISION_CONTINUITY_PROTOCOL_20261110.md`, `CHECKPOINT.md`, актуальные items `ARCHITECT_INBOX.md` и BOARD. Владелец делегировал архитектору окончательные внутренние инженерные решения; документы и H1/H2 дают evidence, но не право вето. Исключение — фундаментальное изменение стратегического замысла Amai: отказ от Graph First/Graph Core, смена назначения или центральной системы памяти/truth/privacy, а также полное удаление/замена крупной продуктовой подсистемы или ключевой возможности, меняющей логику продукта. Сначала представить владельцу причины, альтернативу, влияние на продукт и последствия и получить его позицию. Обычную реализацию внутри принятой цели архитектор выбирает и исполняет самостоятельно. См. обязательную запись делегации в workbench.
 
 При подключении дополнительных ChatGPT-аккаунтов, приглашениях, распределении ролей, работе с общим project mailbox или восстановлении старой рабочей линии обязательно прочитать `.agents/skills/amai-multi-account-team/SKILL.md`. Он описывает полный порядок командной работы Amai через Chat2Agent и DevSpace; личные mailbox разных аккаунтов остаются изолированными.
 
@@ -54,6 +91,7 @@
    - есть ли blocker.
 6. Только потом открывать:
    - `ARCHITECTURE.md`;
+   - если задача затрагивает code indexer, Qdrant, retrieval, performance, benchmark или observability: обязательно прочитать `.agents/skills/amai-indexer-world-class/SKILL.md`, `notes/INDEXER_WORLD_CLASS_EXECUTION_TRACKER.md`, `docs/INDEXER_PERFORMANCE_AND_BENCHMARK_STANDARD.md`, `config/indexer_world_class_targets.toml` и `config/amai_vector_retrieval_targets.toml`; до правки перечислить affected contours и их target status; для Resource Governor/host telemetry/dashboard integration дополнительно прочитать `docs/RESOURCE_GOVERNOR_DASHBOARD_INTEGRATION_DESIGN.md`;
    - для активной graph-first работы: IMPLEMENTATION_STATUS.md section Graph-first Restore Authority & Evidence Dependency Graph, IMPLEMENTATION_GATES.md, and AMAI_TASK_TREE_PLAN.md;
    - `OPERATIONS.md`;
    - `AMAI_GLOBAL_MEMORY_ROADMAP.md`;
@@ -161,6 +199,9 @@
 Если задача касается конкретного модуля:
 - task/graph memory:
   - `AMAI_TASK_TREE_PLAN.md`;
+- tokenomics:
+  - сначала `TOKENOMICS_SIDECAR_ARCHITECTURE.md` как целевая архитектура и обязательный закон изоляции от Memory Core;
+  - `TOKEN_LEDGER.md` использовать только как исторический/current-code reference для migration и аудита прежних метрик, не как target specification;
 - compare/eval/dashboard:
   - `AMAI_COMPARE_EXPERIMENT_PLAN.md`;
 - остальное:
@@ -239,7 +280,7 @@
 ### Что уже есть, но ещё не является полной целевой реализацией
 
 Есть сильный промежуточный baseline:
-- continuity между рабочими поверхностями уже работает на prompt/machine-readable стороне: любая новая или возобновлённая рабочая поверхность обязана сначала выполнить `amai_continuity_startup` и получить `chat_start_restore.prompt_text` вместе с `project_task_tree` / `project_task_ledger`;
+- continuity между рабочими поверхностями уже работает на prompt/machine-readable стороне: любая новая или возобновлённая рабочая поверхность обязана сначала выполнить `amai_continuity_startup` и получить `chat_start_restore.prompt_text` вместе с ExecCtl `startup_next_action`, `required_return_task` и `required_task_set`; graph tree/ledger/validation не входят в model-visible summary до прохождения principal/ACL и snapshot-consistency gates;
 - host-side auto-open clean surface (VS Code public bridge) удалён; seamless transition обеспечивается continuity restore, а не автооткрытием окна;
 - reconnect/fresh-chat assist всё ещё surfaced по реальному клиенту, но теперь это manual fallback, а не замена auto-open;
 - pending return и resume obligations уже surfaced;
@@ -266,7 +307,7 @@
 
 ### Главная честная оговорка
 
-Seamless переход через continuity restore уже materialized: новый или возобновлённый чат получает `chat_start_restore`, `working_state_restore`, `project_task_tree` и `project_task_ledger` из PostgreSQL, если клиент следует managed startup instruction и вызывает `amai_continuity_startup`.
+Continuity restore уже materialized: новый или возобновлённый чат получает `chat_start_restore` и компактный `working_state_restore` из PostgreSQL, если клиент следует managed startup instruction и вызывает `amai_continuity_startup`. Graph tree/ledger остаются shadow/operator-only read models и не выдаются в model-visible startup summary или persisted runtime artifact до прохождения principal/ACL и snapshot-consistency gates.
 
 То есть:
 - continuity и restore уже есть и являются определением бесшовного перехода;
@@ -432,6 +473,8 @@ Fresh bounded real runtime 2026-04-26:
 - benchmark или eval impact;
 - обновление документации и continuity handoff.
 
+Отдельно обязательно применять `docs/standards/MAINTAINABILITY_SUPPORTABILITY_EVOLVABILITY_ANTI_HARDCODING_STANDARD.md` §28 `Safe Evolution / Upgrade Compatibility`: проектировать не только первую установку, но и последовательные обновления Amai и всех внешних зависимостей. Для каждого существенного изменения заранее определить versioned contracts, supported-version matrix, expand/migrate/verify/contract или rebuild path, mixed-version compatibility, resumable/idempotent migration, canary/stop conditions, kill-switch, rollback либо forward-fix, backup/restore proof и post-upgrade parity/security/performance checks. Нельзя считать, что откат бинарника автоматически откатывает схему или данные.
+
 Upgrade-law для любого нового слоя простой:
 - сначала фиксируем baseline затронутого контура;
 - затем называем риск по `speed / accuracy / quality / truth`;
@@ -463,3 +506,14 @@ Upgrade-law для любого нового слоя простой:
   - скорость, точность, качество и правдивость нельзя разменивать друг на друга;
 - главный продуктовый outcome:
   - по-настоящему бесшовное продолжение работы в новом чате через automatic `amai_continuity_startup` restore.
+
+
+## Graph Core formal oracle R5 — current candidate (2026-11-12)
+
+- Workbench target: `/home/art/amai-workbench/notes/H3_GRAPH_CORE_DELTA_PUBLICATION_FORMAL_ORACLE_PLAN_R5_20261112.md`.
+- SHA-256: `1b58baec4222c8212ccec61dc811e552ad46dbfdeafb6f76c8f4b4d33c50545c`; 3019 lines / 219075 bytes; regular mode0600.
+- Immutable R4 prefix: exact first 153,517 bytes; 50 invariants and 50 properties.
+- Architect disposition: `H3_GRAPH_CORE_DELTA_PUBLICATION_FORMAL_ORACLE_R5_ARCHITECT_DISPOSITION_20261112.md`, SHA-256 `d14b6cc3a478366c98aed2c1c7f85f40ce7f7e223efd769549cf7a40b870eae2`.
+- Scope: operation-level control authority; per-sink privacy convergence and separate delivery receipts; closed TenantVisibleResult; complete S_R5 state; LIVE-only RenewPin and pre-base-read pin guard; exact cancellation receipt; Stage4A non-waiver; 0B/0C boundary; transient WMA vs durable retrieval-touch separation.
+- R5 is accepted only as a candidate for H1/H2/H3 exact-hash post-audits. All properties remain NOT_RUN. No source/DB/runtime/implementation/release authority.
+- R4/R3 and all reports remain immutable historical predecessors.

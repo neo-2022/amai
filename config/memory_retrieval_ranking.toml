@@ -1,0 +1,36 @@
+# AMAI retrieval ranking policy. The truth/verification/status evidence ladder
+# remains the DOMINANT ordering key; these weights only blend usage/decay
+# signals inside a tier, so a decayed or stale record can never outrank a
+# current, verified one (truth accuracy is never traded for convenience).
+
+contract_version = "memory-retrieval-ranking-policy-v1"
+
+# Card lexical lane: rank = ts_rank_cd * card_lexical_weight
+#                         + LEAST(1, strength) * card_strength_weight.
+# strength already encodes usage reinforcement + time decay (touch pass /
+# consolidation pass), so recently-used, still-trusted cards win inside a tier.
+card_lexical_weight = 1.0
+card_strength_weight = 0.35
+
+# Item lexical lane: rank = ts_rank_cd * item_lexical_weight
+#                        + freshness signal * item_freshness_weight
+#                        + LEAST(1, utility_score) * item_utility_weight.
+# freshness signal = max(stored freshness_score, recency floor derived from
+# freshness_updated_at), so freshly written items are ranked fresh even before
+# the decay pass has materialized scores, and legacy zero-score rows recover.
+item_lexical_weight = 1.0
+item_freshness_weight = 0.35
+item_utility_weight = 0.25
+item_freshness_recency_half_life_days = 30.0
+
+# Usage reinforcement on retrieval touch for items:
+# utility_score = utility_score + (1 - utility_score) * item_touch_utility_gain.
+# This is what makes prune_low_utility self-healing: a retrieved item stops
+# being a forgetting candidate.
+item_touch_utility_gain = 0.25
+
+# Fail-closed sensitivity admission for principal-less card reads (internal
+# tool paths without a caller principal). Rows with NULL sensitivity stay
+# admitted; anything above this list is excluded until the principal-bearing
+# lane is used. Valid classes: public, internal, confidential, restricted, secret.
+principal_less_admissible_sensitivity_classes = ["public", "internal"]

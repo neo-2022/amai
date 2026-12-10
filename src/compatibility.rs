@@ -100,7 +100,7 @@ pub async fn bootstrap_meta(_cfg: &AppConfig, client: &Client) -> Result<()> {
 
 pub async fn check(cfg: &AppConfig) -> Result<CompatibilityReport> {
     let manifest = load_manifest()?;
-    let cache_signature = compatibility_cache_signature(cfg, &manifest);
+    let cache_signature = compatibility_cache_signature(cfg, &manifest)?;
     if let Some(cached) = compatibility_cache_lookup(&cache_signature) {
         return Ok(cached);
     }
@@ -111,7 +111,7 @@ pub async fn check(cfg: &AppConfig) -> Result<CompatibilityReport> {
 
 pub async fn check_fresh(cfg: &AppConfig) -> Result<CompatibilityReport> {
     let manifest = load_manifest()?;
-    let cache_signature = compatibility_cache_signature(cfg, &manifest);
+    let cache_signature = compatibility_cache_signature(cfg, &manifest)?;
     let report = check_with_manifest(cfg, &manifest).await?;
     compatibility_cache_store(cache_signature, report.clone());
     Ok(report)
@@ -130,14 +130,14 @@ async fn check_with_manifest(
         .get::<_, String>(0);
     let postgres = evaluate_version_rule(&manifest.postgres, &pg_version, &pg_version)?;
 
-    let qdrant_value: Value = http
-        .get(format!("{}/", cfg.qdrant_http_url))
-        .send()
-        .await
-        .context("failed to query qdrant root endpoint")?
-        .json()
-        .await
-        .context("failed to decode qdrant root response")?;
+    let qdrant_value: Value =
+        crate::config::qdrant_http_get(&http, format!("{}/", cfg.qdrant_http_url))?
+            .send()
+            .await
+            .context("failed to query qdrant root endpoint")?
+            .json()
+            .await
+            .context("failed to decode qdrant root response")?;
     let qdrant_version = qdrant_value
         .get("version")
         .and_then(Value::as_str)
@@ -213,9 +213,13 @@ async fn check_with_manifest(
     })
 }
 
-fn compatibility_cache_signature(cfg: &AppConfig, manifest: &CompatibilityManifest) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+fn compatibility_cache_signature(
+    cfg: &AppConfig,
+    manifest: &CompatibilityManifest,
+) -> Result<String> {
+    let qdrant_auth_fingerprint = crate::config::qdrant_api_key_fingerprint()?;
+    Ok(format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         manifest.schema_version,
         manifest.compatibility_profile,
         manifest.postgres.supported_major,
@@ -226,8 +230,9 @@ fn compatibility_cache_signature(cfg: &AppConfig, manifest: &CompatibilityManife
         manifest.nats.supported_minor.unwrap_or_default(),
         cfg.postgres_dsn,
         cfg.qdrant_http_url,
-        cfg.nats_http_url
-    ) + &format!("|{}", cfg.s3_endpoint)
+        cfg.nats_http_url,
+        qdrant_auth_fingerprint
+    ) + &format!("|{}", cfg.s3_endpoint))
 }
 
 fn compatibility_cache_lookup(signature: &str) -> Option<CompatibilityReport> {

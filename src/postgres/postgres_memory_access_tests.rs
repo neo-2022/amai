@@ -1886,18 +1886,19 @@ async fn skill_card_read_admission_fails_closed_for_unknown_card() -> anyhow::Re
 
 #[tokio::test]
 async fn strict_mcp_principal_mode_refuses_missing_principal_and_legacy_mode_still_provisions()
-    -> anyhow::Result<()> {
+-> anyhow::Result<()> {
     let cfg = crate::config::AppConfig::from_env()?;
-    let dsn_target = cfg.postgres_dsn.split('?').next().unwrap_or(&cfg.postgres_dsn);
+    let dsn_target = cfg
+        .postgres_dsn
+        .split('?')
+        .next()
+        .unwrap_or(&cfg.postgres_dsn);
     anyhow::ensure!(
         cfg.pg_db == "amai_test" && dsn_target.ends_with("/amai_test"),
         "principal-mode regression test is allowed only against amai_test"
     );
     let db = crate::postgres::connect_admin(&cfg).await?;
-    let connected_database: String = db
-        .query_one("SELECT current_database()", &[])
-        .await?
-        .get(0);
+    let connected_database: String = db.query_one("SELECT current_database()", &[]).await?.get(0);
     anyhow::ensure!(
         connected_database == "amai_test",
         "principal-mode regression test connected to a database other than amai_test"

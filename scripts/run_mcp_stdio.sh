@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
+unset AMI_INDEXER_POSTGRES_DSN AMI_INDEXER_DB_PASSWORD AMI_INDEXER_DB_USER AMI_REQUIRE_INDEXER_POSTGRES_DSN AMI_QDRANT_API_KEY AMI_REQUIRE_QDRANT_API_KEY
 log_file="${AMAI_MCP_DEBUG_LOG:-/tmp/amai_mcp_debug.log}"
 printf '[%s] --- MCP STARTUP DEBUG ---\n' "$(date)" >>"${log_file}" 2>/dev/null || true
 source ./scripts/load_env.sh
