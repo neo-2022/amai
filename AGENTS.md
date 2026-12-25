@@ -62,6 +62,12 @@ modified_at: 2026-07-11 23:40 MSK
 13. если работа затрагивает память задач, compare surface или новые memory-модули:
     - прочитать `docs/AMAI_TASK_TREE_PLAN.md`;
     - прочитать `docs/AMAI_COMPARE_EXPERIMENT_PLAN.md`;
+13a. если задача затрагивает Rust-код, производительность, layout данных, аллокаторы, concurrency или benchmark:
+    - прочитать `docs/RUST-PERFORMANCE-PLAYBOOK.md`;
+    - сначала получить репрезентативный baseline и профиль фактической нагрузки;
+    - сохранять объявленный `rust-version`/MSRV и поддержку целевых архитектур;
+    - не добавлять nightly-only API, unsafe, inline assembly, SIMD intrinsics или custom allocator без доказанного bottleneck, безопасного fallback и воспроизводимого замера;
+    - фиксировать результаты до/после и проверять, что ускорение не ухудшает accuracy, truth, safety, memory use и соседние контуры.
 14. только после этого трогать compose/config/schema/code.
 
 Коротко:
@@ -383,6 +389,8 @@ cargo run -- verify workflow-trace
 ### 7.1. Язык проекта
 
 Это **Rust-first** система. Новый core-runtime, schema, CLI, verifier и основной proof contour пишутся на Rust. Shell-скрипты допустимы как launcher / orchestration. Python допустим только в explicit external benchmark compatibility contour, но не как default для нового internal кода.
+
+Для любой разработки/оптимизации Rust обязателен `docs/RUST-PERFORMANCE-PLAYBOOK.md`. Он задаёт единый profiling-first workflow; его микрооптимизации — гипотезы, а не значения по умолчанию. Сохранять correctness, точность, truth, safety и текущий MSRV важнее локального benchmark speedup.
 
 ### 7.2. Форматирование
 
