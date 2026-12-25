@@ -66,7 +66,7 @@ modified_at: 2026-07-11 23:40 MSK
     - загрузить общий Skill `rust-performance-engineering`;
     - если Skill Registry ещё не предоставил пакет, прочитать единственный канонический источник: https://github.com/neo-2022/Agent-Workspace-Platform/blob/main/skills/rust-performance-engineering/SKILL.md (не создавать и не поддерживать локальную копию);
     - сначала получить репрезентативный baseline и профиль фактической нагрузки;
-    - сохранять объявленный `rust-version`/MSRV и поддержку целевых архитектур;
+    - использовать актуальный Rust `stable` в локальной сборке, CI и release; не оставлять устаревшие числовые toolchain pins или MSRV; если `rust-version` задан, обновлять его до текущего stable как минимальную поддерживаемую версию в согласованной транзакции; сохранять поддержку целевых архитектур;
     - не добавлять nightly-only API, unsafe, inline assembly, SIMD intrinsics или custom allocator без доказанного bottleneck, безопасного fallback и воспроизводимого замера;
     - фиксировать результаты до/после и проверять, что ускорение не ухудшает accuracy, truth, safety, memory use и соседние контуры.
 14. только после этого трогать compose/config/schema/code.
@@ -391,7 +391,7 @@ cargo run -- verify workflow-trace
 
 Это **Rust-first** система. Новый core-runtime, schema, CLI, verifier и основной proof contour пишутся на Rust. Shell-скрипты допустимы как launcher / orchestration. Python допустим только в explicit external benchmark compatibility contour, но не как default для нового internal кода.
 
-Для любой разработки/оптимизации Rust обязателен общий Skill `rust-performance-engineering`. Если Skill Registry недоступен, читать его канонический источник в AWP: https://github.com/neo-2022/Agent-Workspace-Platform/blob/main/skills/rust-performance-engineering/SKILL.md. Не плодить копии. Сохранять correctness, точность, truth, safety и текущий MSRV важнее локального benchmark speedup.
+Для любой разработки/оптимизации Rust обязателен общий Skill `rust-performance-engineering`. Если Skill Registry недоступен, читать его канонический источник в AWP: https://github.com/neo-2022/Agent-Workspace-Platform/blob/main/skills/rust-performance-engineering/SKILL.md. Не плодить копии. Использовать последний Rust stable во всех локальных и CI/release-сборках; не сохранять старые toolchain pins или MSRV. Согласованное обновление должно проходить project gates; correctness, точность, truth и safety важнее локального benchmark speedup.
 
 ### 7.2. Форматирование
 
