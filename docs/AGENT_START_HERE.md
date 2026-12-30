@@ -36,6 +36,8 @@
 
 ## Канонический алгоритм агента
 
+**OWNER ENGINEERING AUTHORITY OVERRIDE (2026-12-14).** Amai is the product being developed, not an authority over its developers. Internal Continuity/startup/Gate/TaskCtl state may fail-close only the exact protected restore, resume, write, disclosure, runtime or resource operation it guards. It must never become a project-wide development stop. Missing/stale startup artifacts and blocked internal tasks are defects/work items to investigate; they do not stop independent source/document analysis, design, isolated implementation or safely contained unit tests. Do not fabricate native session IDs, mutate protected leases/checkpoints/evidence or bypass real OS/database/data-owner permissions. H0 owns this separation. Team reviews are independent evidence and run concurrently with bounded reversible sandbox implementation; missing/disagreeing reviews delay acceptance/promotion of the affected item, not unrelated engineering.
+
 **После открытия `AGENTS.md`, до содержательной работы обязательно войди в командный контур:** прочитай `~/amai-workbench/COORDINATION.md`, затем выполни `~/amai-workbench/tools/taskctl.sh join <agent-id> <client> <lane> "<цель сессии>"`, сохрани выданный `SESSION_ID` и вызови `~/amai-workbench/tools/resync.sh <SESSION_ID>`. Проверь текущие задачи и аренды; сначала помоги с ожидающей независимой проверкой, затем подхватывай существующую задачу, а не создавай копию. Heartbeat — после значимого шага и не реже одного раза в 6 часов; 24 часа без подтверждения закрывают сессию как `stale` и возвращают незавершённую задачу в очередь. Полный протокол, история передачи и лимит хранения — в `~/amai-workbench/COORDINATION.md`.
 
 При подключении дополнительных ChatGPT-аккаунтов, приглашениях, распределении ролей, работе с общим project mailbox или восстановлении старой рабочей линии обязательно прочитать `.agents/skills/amai-multi-account-team/SKILL.md`. Он описывает полный порядок командной работы Amai через Chat2Agent и DevSpace; личные mailbox разных аккаунтов остаются изолированными.
@@ -74,8 +76,10 @@
    - если harness публикует результат в dashboard, после прогона проверить и dashboard surface;
    - если contour не surfaced в dashboard, а для него закреплён raw-result lane, использовать именно raw result;
    - не считать reduced-sample benchmark stage-close proof;
-   - не перепрыгивать через этапы;
-   - не переоткрывать locked-решения.
+   - сохранять порядок анализа, plan, независимой критики, проверки и финального аудита;
+   - не переоткрывать locked-решения без нового evidence;
+   - не превращать specialist review в универсальный permission gate: H0 может продолжать обратимую изолированную реализацию, пока параллельно выполняются cross-reviews;
+   - fail-closed применяется только к защищённой операции/ресурсу, для которой конкретный gate определён.
 8. После каждого значимого подшага:
    - tests;
    - manual check;
@@ -84,15 +88,9 @@
    - update `IMPLEMENTATION_STATUS.md`;
    - keep the mandatory specialist-team workflow from `AGENTS.md` materialized through
      `agent_workflow_guard` and `workflow_promotion_state`;
-  - if embedded MCP startup succeeds but the runtime state has a stale startup-contract SHA or
-    misses `agent_workflow_guard` / `workflow_promotion_state`, treat that success as
-    `stale_embedded_mcp_session`, run local `./scripts/continuity_startup.sh`, continue from the
-    self-healed local payload in the same session, and keep reconnect only as diagnostic fallback
-    for repeated transport/runtime failure;
-     if local reconcile is unavailable, treat it as a report blocker;
-   - before any final/report-style answer, make sure every plan item has specialist consensus and
-     bughunter-style review;
-   - before any substantive user-facing report, run `./scripts/proof_before_report.sh` and do not report while it fails; this guard also checks startup redirect freshness, so the newest promoted workline must already be reflected in the runtime state before you speak;
+   - если startup/runtime artifact stale или недоступен, зафиксировать Continuity defect и продолжить независимую инженерную работу; не запускать stateful local CLI вместо native startup и не считать отсутствие `agent_workflow_guard` / `workflow_promotion_state` проектным запретом;
+   - перед formal acceptance/stage-close report убедиться, что для соответствующего item выполнены обязательные specialist/proof gates; промежуточный engineering progress report допустим с явным указанием непроверенных условий;
+   - `./scripts/proof_before_report.sh` обязателен для formal acceptance/final stage report, но его failure не запрещает сообщать достоверный ход разработки, диагностированные дефекты и результаты локальных sandbox tests;
    - write continuity handoff.
 
 Простое правило:

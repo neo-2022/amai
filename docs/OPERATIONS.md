@@ -1121,6 +1121,18 @@ cargo run -- mcp serve
   - `startup_execution_gate.must_read_prompt_text_before_reply = true`;
   - `startup_execution_gate.required_action_kind_when_resume_required = "resume_required_return_task"`;
   - `startup_execution_gate.no_silent_drop = true`.
+
+**OWNER ENGINEERING AUTHORITY OVERRIDE (2026-12-14):** эти поля описывают допуск
+самого Amai runtime к его конкретному маршруту restore/resume/исполнения. В частности,
+`unrelated_work_allowed = false` означает, что Amai runtime не должен самовольно
+перескакивать через обязательства своего restore/ExecCtl маршрута. Это значение **не**
+является запретом для H0 и помощников разрабатывать Amai. Оно не может блокировать
+read-only исследование исходников/документов, исправление Continuity, проектирование,
+изолированную реализацию или безопасные локальные unit tests. Если startup artifact
+отсутствует, stale или противоречив, это дефект Amai, который следует исследовать и
+исправлять. Fail-closed сохраняется только для точной защищённой операции, которую
+соответствующий gate охраняет; права ОС, БД, владельцев данных и внешних систем этим
+правилом не расширяются.
 - truthful интерпретация status такая:
   - `ok` — managed startup artifact на месте и contract drift не обнаружен;
   - `missing_startup_instruction` — onboarding когда-то materialized startup artifact, но сейчас он
