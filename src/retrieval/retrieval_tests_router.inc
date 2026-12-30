@@ -716,14 +716,7 @@ fn semantic_qdrant_candidate_limit_uses_bounded_geometric_overfetch() {
 }
 
 #[test]
-fn ordinary_mcp_context_pack_cache_is_disabled() {
-    let previous_agent = std::env::var_os("AMAI_AGENT_CODE");
-    let previous_operator = std::env::var_os("AMAI_MCP_OPERATOR_MODE");
-
-    unsafe {
-        std::env::set_var("AMAI_AGENT_CODE", "amai-mcp-v1-vscode");
-        std::env::remove_var("AMAI_MCP_OPERATOR_MODE");
-    }
+fn protected_context_pack_payload_cache_is_disabled_for_all_callers() {
     let ordinary_args = ContextPackArgs {
         project: "amai".to_string(),
         namespace: "continuity".to_string(),
@@ -741,38 +734,23 @@ fn ordinary_mcp_context_pack_cache_is_disabled() {
         tool_overhead_tokens: None,
         continuity_restore_tokens: None,
     };
-    let ordinary_allowed = context_pack_cache_allowed(&ordinary_args);
 
-    unsafe {
-        std::env::set_var("AMAI_MCP_OPERATOR_MODE", "1");
-    }
-    let operator_allowed = context_pack_cache_allowed(&ordinary_args);
+    assert!(
+        !context_pack_cache_allowed(&ordinary_args),
+        "protected ContextPack payload cache reads and fills must remain disabled"
+    );
+    assert!(
+        should_bypass_fast_context_pack_cache(&ordinary_args),
+        "fast cache must use the same protected-payload guard"
+    );
+    assert!(
+        try_execute_context_pack_fast_cached(&test_config(), &ordinary_args, false)
+            .expect("a disabled fast-cache path must return without I/O")
+            .is_none(),
+        "a prior protected payload must never be materialized from fast cache"
+    );
 
-    let mut explicitly_disabled = ordinary_args.clone();
+    let mut explicitly_disabled = ordinary_args;
     explicitly_disabled.disable_cache = true;
-    let disabled_allowed = context_pack_cache_allowed(&explicitly_disabled);
-
-    unsafe {
-        match previous_agent {
-            Some(value) => std::env::set_var("AMAI_AGENT_CODE", value),
-            None => std::env::remove_var("AMAI_AGENT_CODE"),
-        }
-        match previous_operator {
-            Some(value) => std::env::set_var("AMAI_MCP_OPERATOR_MODE", value),
-            None => std::env::remove_var("AMAI_MCP_OPERATOR_MODE"),
-        }
-    }
-
-    assert!(
-        !ordinary_allowed,
-        "ordinary MCP instances must not read or write shared caches"
-    );
-    assert!(
-        !operator_allowed,
-        "operator-mode environment variable must not bypass ordinary MCP cache isolation"
-    );
-    assert!(
-        !disabled_allowed,
-        "disable_cache must override operator mode"
-    );
+    assert!(!context_pack_cache_allowed(&explicitly_disabled));
 }

@@ -73,5 +73,6 @@ run_filter "source_hash_rejects_files_larger_than_analysis_budget"
 run_filter "snapshot_inventory_has_a_hard_metadata_budget"
 run_filter "atomic_json_state_write_streams_and_syncs_replacements"
 run_filter "automatic_maintenance_schedule_loads_validated_defaults"
+run_filter "protected_context_pack_payload_cache_is_disabled_for_all_callers"
 
 echo "PASS: all allowlisted indexer/Edge Cache/retrieval/maintenance pure unit-test filters"

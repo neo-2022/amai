@@ -393,16 +393,7 @@ async fn prepare_context_pack(
             .await?;
             memory_cards.append(&mut scope_cards);
         }
-        // Использование усиливает память: карточки, попавшие в выдачу, получают access_count/strength.
-        if !memory_cards.is_empty() {
-            let used_card_ids = memory_cards
-                .iter()
-                .map(|card| card.memory_card_id)
-                .collect::<Vec<_>>();
-            if let Err(error) = postgres::touch_memory_cards_access(db, &used_card_ids).await {
-                tracing::warn!(%error, "memory card access touch failed");
-            }
-        }
+        // Passive retrieval is read-only. Candidate inclusion is not accepted use.
         let (summary_sufficient, _) = summary_layer_sufficiency(
             documents.len(),
             symbols.len(),
@@ -506,15 +497,7 @@ async fn prepare_context_pack(
             );
         }
     }
-    if !raw_evidence.is_empty() {
-        let used_item_ids = raw_evidence
-            .iter()
-            .map(|item| item.memory_item_id)
-            .collect::<Vec<_>>();
-        if let Err(error) = postgres::touch_memory_items_access(db, &used_item_ids).await {
-            tracing::warn!(%error, "memory item access touch failed");
-        }
-    }
+    // Passive raw-evidence retrieval must not mutate canonical item or revision state.
     let benchmark_compact_payload = should_use_benchmark_compact_payload(&args.token_source_kind);
     let lexical_signal_count = documents.len()
         + symbols.len()

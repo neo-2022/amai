@@ -92,11 +92,15 @@ fn normalized_safe_relative_path(value: &str) -> Option<PathBuf> {
     (!normalized.as_os_str().is_empty()).then_some(normalized)
 }
 
-fn context_pack_cache_allowed(args: &ContextPackArgs) -> bool {
-    if args.disable_cache {
-        return false;
-    }
-    std::env::var_os("AMAI_AGENT_CODE").is_none()
+fn context_pack_cache_allowed(_args: &ContextPackArgs) -> bool {
+    // ContextPack cache entries are mixed protected payloads. Both the fast and
+    // ordinary hit paths can materialize memory/evidence without re-admitting
+    // every item, edge, source and provenance parent at the current read boundary.
+    // This shared guard is also used before cache fills, so keep all ContextPack
+    // cache reads and writes disabled until per-object 0C and final disclosure
+    // fencing are implemented. Cache keys, environment markers and TTL are not
+    // authorization.
+    false
 }
 
 fn scope_signature(visible_scopes: &[ResolvedVisibleScope]) -> String {
