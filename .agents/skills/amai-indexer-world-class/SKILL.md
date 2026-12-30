@@ -1,9 +1,11 @@
 ---
 name: amai-indexer-world-class
-description: Постоянный план реализации, испытаний и доказательного закрытия семи этапов доведения индексатора Amai до максимально высокого проверяемого уровня.
+description: ARCHIVED/DEPRECATED 2026-12-13 — former external indexer-executor workflow withdrawn by project owner; retained only as historical technical reference, not active instructions.
 ---
 
-# Amai Indexer — World-Class Execution Skill
+# Amai Indexer — archived World-Class Execution Skill
+
+> **DEACTIVATED BY OWNER (2026-12-13).** The external-executor role described in this file is withdrawn. This Skill is retained only as historical technical material. Do not follow its role authority, startup, Working Memory continuation, TaskCtl-exclusion or external-executor instructions. Any future indexer work must first be placed in active Amai scope by H0 and assigned to an internal H1–H3 role under the normal TaskCtl/checkpoint/lease rules. No external person or organization may be assigned or required.
 
 ## 1. Назначение и срок действия
 

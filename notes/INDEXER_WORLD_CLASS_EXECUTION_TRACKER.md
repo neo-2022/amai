@@ -1,3 +1,5 @@
+> **HISTORICAL EVIDENCE LOG — EXTERNAL EXECUTOR ROLE WITHDRAWN 2026-12-13.** Entries below preserve the provenance of earlier work and role arrangements. They are not current staffing, assignments, authorization or continuation instructions. Only the internal Amai team H0–H3 may perform new Amai work. Do not infer a current external executor or custodian from historical entries.
+
 ## 2026-11-13 16:42 MSK — BM25 scope-local feasibility and code-tokenization proof
 
 - Scope: read-only extension documentation cross-check plus live SQL tokenization/scope inventory. No BM25 extension or search index was installed/created; no schema/config/query/production rows changed.
