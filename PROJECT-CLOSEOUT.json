@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "projectId": "amai",
+  "assignmentEpoch": 1,
+  "checkpointRevision": 318,
+  "stateDigest": "7d9975b10fbdbee4d122be286b3c948c96a7009e4639b19cb99e4ad1961d4101",
+  "documentation": [
+    "docs/PROJECT_EXIT_CLOSEOUT_2026-12-30.md"
+  ],
+  "summary": "Role-only closeout for the sole active H0 account at assignment epoch 1 and checkpoint revision 318; this is not project or Stage B completion. Core inventory was reduced to three repository groups and verified 54 worktrees, 17 branches, zero stashes, and no remaining Git inventory debt. The canonical working-tree snapshot and eight additional dirty-worktree snapshots were committed to named closeout branches and their exact refs verified on the existing approved GitHub remote. The missing local origin mirror was replaced by the already-configured approved GitHub URL. External benchmark clones, the optional SQLite snippet sidecar, the complete optional ANN-Benchmarks checkout with its local modifications and virtualenv, and generated build/cache artifacts were preserved in a machine-local archive with a checksummed manifest; no project or service database content was deleted or published. PostgreSQL, MinIO, and NATS service data were left in place. No new Rust build or test pass is claimed. H0 checkpoint revision 318 remains active: the final checkpoint write was rejected because the exact TaskCtl provider session is stale while the external task still reports in_progress. TaskCtl was not mutated. All four unfinished task records, three Stage B goals, and H0–H3 checkpoint states are carried forward below with their exact server-provided statuses.",
+  "remainingWork": [
+    {
+      "id": "task:AMAI-20261203-12e3e5d4",
+      "status": "blocked",
+      "title": "H3 formal successor review and custody/global-writer fence",
+      "nextAction": "Resume the H3 clean-successor review only after H0 resolves the recorded custody/global-writer fence and identifies the exact revision and preserved evidence. Do not alter shared writer ownership or bypass the fence to obtain a closeout.",
+      "acceptanceCriteria": "H3 supplies a formal result tied to the exact successor revision; custody and single-writer invariants are demonstrated by inspectable evidence; H0 reviews the result and records the decision through the normal project workflow. Until then this task remains blocked."
+    },
+    {
+      "id": "task:AMAI-20261203-9ba612e8",
+      "status": "failed",
+      "title": "H1 security/privacy review assignment (failed)",
+      "nextAction": "Preserve the failed assignment as historical evidence. If further review is authorized, create a successor assignment under the current role epoch and require H1 to review the exact current artifact and security/privacy boundaries.",
+      "acceptanceCriteria": "A successor review has an exact artifact hash, explicit threat/privacy scope, findings and evidence; all blocking findings are adjudicated by H0. The historical failed task is not rewritten as completed."
+    },
+    {
+      "id": "task:AMAI-20261203-f31059cf",
+      "status": "failed",
+      "title": "H2 session-bound design assignment (failed)",
+      "nextAction": "Preserve the failed assignment. If the design review is still required, issue a new H2 task with an explicit session-bound contract, exact source revision and measurable review deliverables.",
+      "acceptanceCriteria": "The successor review demonstrates session/role/epoch binding and consistency constraints against the exact source revision, records testable findings, and receives H0 adjudication. The historical failed task remains failed."
+    },
+    {
+      "id": "task:AMAI-20261206-41c73194",
+      "status": "blocked",
+      "title": "H2 LSEMANTIC R2/R3 cross-lineage review",
+      "nextAction": "Resolve the owner-bound release API and ZERO_LOCK blocker before resuming the cross-lineage review; then inspect the exact R2/R3 artifacts and their concurrency/recovery implications.",
+      "acceptanceCriteria": "The review is backed by an owner-bound release mechanism, proves the required zero-lock and cross-lineage invariants, records exact-hash evidence and regression results, and is accepted by H0. Until these preconditions hold, the task remains blocked."
+    },
+    {
+      "id": "goal:goal-20261115-001",
+      "status": "deferred",
+      "title": "Implement and verify Amai Stage B",
+      "nextAction": "Return to the immutable Stage B contract: obtain exact-hash H1/H2/H3 pre-audits, resolve critical findings, qualify a separate disposable host/VM and pass Gate 3 on evidence, then implement the synthetic harness and scalar oracle with the required correctness, concurrency, crash/recovery and resource-limit tests.",
+      "acceptanceCriteria": "Stage B is implemented against an accepted exact-hash contract, Gate 3 is passed using verified evidence, the isolated host/VM is independently qualified, the full required test matrix passes, and an offline reproducible build/run procedure plus post-audits are recorded. Stage C remains excluded."
+    },
+    {
+      "id": "goal:goal-20261115-002",
+      "status": "deferred",
+      "title": "Deliver the final Stage B engineering report",
+      "nextAction": "After Stage B implementation and verification, produce and deliver the required engineering report with exact revision/hash, Gate 3 evidence, VM qualification, reproducible build inputs/outputs, test logs, post-audits, runbook and residual risks.",
+      "acceptanceCriteria": "The user receives the complete report; it identifies exact source and artifact hashes, reproducibility procedure and limits, all required test results, H1/H2/H3 post-audits, final architecture decision, operational runbook and unresolved risks. The goal remains deferred until actual delivery."
+    },
+    {
+      "id": "goal:goal-20261115-003",
+      "status": "active",
+      "title": "Deliver a plain-language Stage B outcome report",
+      "nextAction": "Once Stage B evidence is complete, deliver the owner-requested non-specialist explanation of objectives, actual implementation, verified reliability, remaining gaps, useful extensions and recommended next steps; attach concise technical evidence separately.",
+      "acceptanceCriteria": "The user receives an accurate plain-language report that clearly separates implemented facts from plans, explains what was tested and how reliable it is, states what remains or failed, and describes the value of any additional capabilities. Do not close this active goal before delivery."
+    },
+    {
+      "id": "checkpoint:H0",
+      "status": "active",
+      "title": "H0 final checkpoint and stale TaskCtl provider reconciliation",
+      "nextAction": "Keep checkpoint revision 318 and its exact externalTaskRef unchanged until a read-only TaskCtl snapshot proves the current owner, session, task pointer and heartbeat. Then save a final H0 checkpoint with a fresh expected revision and stable idempotency key. Do not mutate TaskCtl lifecycle state.",
+      "acceptanceCriteria": "Core confirms a new checkpoint revision containing the preserved closeout refs, validation limits and remaining work, while the exact TaskCtl external reference is retained and provider consistency is verified. If provider proof remains stale, preserve the mismatch and do not claim a completed or handed-off TaskCtl task."
+    },
+    {
+      "id": "checkpoint:H1",
+      "status": "blocked",
+      "title": "H1 security/privacy checkpoint",
+      "nextAction": "Resume from H1's permanent role checkpoint after the security/privacy custody hold is resolved and an authorized exact-hash successor task is assigned.",
+      "acceptanceCriteria": "H1's checkpoint is advanced only by a verified role-bound result with security/privacy evidence and H0 review; no role or checkpoint history is discarded."
+    },
+    {
+      "id": "checkpoint:H2",
+      "status": "blocked",
+      "title": "H2 consistency/concurrency checkpoint",
+      "nextAction": "Resume from H2's permanent role checkpoint after the owner-bound release API/ZERO_LOCK preconditions are resolved and the cross-lineage task can proceed safely.",
+      "acceptanceCriteria": "H2 records verified consistency, concurrency, resource and recovery evidence against the exact artifact; H0 adjudicates it through the normal workflow."
+    },
+    {
+      "id": "checkpoint:H3",
+      "status": "blocked",
+      "title": "H3 formal correctness checkpoint",
+      "nextAction": "Resume from H3's permanent role checkpoint after the custody/global-writer fence is resolved and the exact clean successor is available for formal review.",
+      "acceptanceCriteria": "H3 records formal correctness/oracle findings tied to the exact successor revision, and H0 records the review decision without weakening writer or custody constraints."
+    }
+  ]
+}
