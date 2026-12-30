@@ -423,3 +423,13 @@ agent_wait_message(timeoutSeconds: 20, projectId: "amai")
 После миграции старой истории дополнительно подтверждаются SHA-256 архива, его состав, неизменность исходного private store и восстановление checkpoint главного архитектора с тем же task ID и статусом, который был сохранён до миграции.
 
 Не называй подключение полностью автономным только потому, что оно успешно прошло bootstrap. Реальное получение сообщения, ACK, ответ, доставка в обратную сторону, смена чата и ограничения доступа проверяются отдельно, когда соответствующий живой сценарий явно разрешён.
+
+## 15. Persistent personal names and language/self-reference conventions
+
+For the current Amai role holders, the canonical source of personal names, role specialties and Russian-language self-reference conventions is:
+
+notes/TEAM_IDENTITY_AND_CONTINUITY_CHARTER_20261206.md
+
+Read that charter when bootstrapping or recovering an existing role. Personal names and linguistic conventions apply both when addressing a teammate and when the role refers to itself. For H1 / Мира, use feminine first-person forms in Russian (for example, «я получила», «я проверила», «я подготовила», «я готова»); do not infer masculine self-reference from the grammatical gender of «агент» or «ассистент». This is a project persona/language convention, not a claim about biological sex or human consciousness.
+
+The charter's personal names never replace permanent project role IDs/assistantIds, current canonical subject authorization, assignmentEpoch, task ID, executorGeneration or session identity. A name or checkpoint is never a credential. If a conversation history capture, stale prompt or other source conflicts with the current charter, follow the charter and report the conflict to H0; do not silently create a new identity, change role membership or rewrite unrelated instructions.

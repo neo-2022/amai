@@ -1,5 +1,20 @@
 # Статус реализации Amai
 
+## H0 architecture assurance overlay — 2026-12-10 — R3 #444 proposed; H1 #445 review in progress
+
+This overlay records the current Graph Core architecture-side assurance work. It does not rewrite historical implementation stages or mark any product implementation step complete.
+
+- Graph Core + Memory/WMA remain the primary product workline. R3 #431–#444 are design-side-chain artifacts only; they are not source-code, schema, runtime, test, benchmark, VM, database, service or deployment progress.
+- Immutable candidate #444: architecture-renewal/444_R3_EXTERNAL_ALLOCATOR_FENCE_DRAIN_CHILD_INTENT_CAS_AND_PRIVACY_ERRATUM_20261210.md; SHA-256 df1b5b6b1d374410482f35ed4ceb6d659d5e645162036d7b0d52c042b3ae5a98; 316 LF / 32,957 bytes / mode 0600 / nlink 1. It defines separate participant O_i versus optional external allocator/device X_i ownership, contiguous accepted/completed prefixes with explicit holes, a cross-domain fence/drain receipt, physical StorageAccessEpoch or attested revoke, RELEASED/free-map reconciliation before reuse, and sender-local child-intent append/close serialization. It remains PROPOSED / NOT ADOPTED.
+- H1 exact-hash report #443 for #442 was accepted by H0 only as a complete report/execution/scope/custody deliverable. H1's technical verdict remained MODIFY; #442 was not adopted.
+- H1 TaskCtl child AMAI-20261210-e236faa0 is IN_PROGRESS under H1's own verified security session. Its sole input is #444 and sole report target is architecture-renewal/h1/445_H1_R3_444_EXTERNAL_ALLOCATOR_DRAIN_AND_CHILD_MANIFEST_SECURITY_REVIEW_20261210.md. Await exact PRE/read/POST/report/lease-release and H0 independent adjudication; no verdict is available yet.
+- H2 and H3 supplied message-only, hand-derived #444 challenges. They identify conditional safety requirements around O_i/X_i/physical commit fencing, contiguous sequence holes and anti-rollback, old file descriptors/device queues, RELEASED/free-map ordering, and complete child-intent closure. These are design risks/owner obligations, not observed Amai runtime failures or proof of deployed capability.
+- New owner decisions R3-OD-162..166 are OPEN / OWNER_UNKNOWN / NOT_PROVEN. No owner-authoritative allocator, device, provider, receiver, gateway or storage capability has been established by these reviews.
+- H2 TaskCtl #41 remains BLOCKED/e3/g1/rev600. H3 TaskCtl #332 remains BLOCKED/e1/g1/rev313/17-of-43/strict NO RESUME. Their protected file scopes, pins and quarantine remain untouched.
+- Gate 3 remains NO-GO; Stage B is not accepted or qualified; POC-1 remains PRE-EXECUTION HOLD; Stage C remains excluded; Crosswalk R2 D2 physical lines 201–386 remain PARTIAL/BLOCKED/NOT READ.
+
+No product stage checkbox is changed by this overlay. All historical implementation claims below retain their original scope and must be revalidated against their matching current proof bundle before any new release or promotion claim.
+
 ## Зачем нужен этот документ
 
 Этот документ нужен не для общей архитектуры и не для длинных рассуждений.
