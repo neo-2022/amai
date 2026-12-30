@@ -1,0 +1,238 @@
+# Graph Core / Memory-WMA R8 — additive correction successor B72
+
+**Date:** 2026-12-16  
+**Status:** PROPOSED ADDITIVE CORRECTION / STAGE-A DESIGN ONLY / NOT ADOPTED / NOT FROZEN / TESTS NOT RUN / NO IMPLEMENTATION GO  
+**Parent workline:** TaskCtl `AMAI-20261111-8091f46a` (remains IN_PROGRESS; same H0 owner/session)  
+**Supersedes for review:** B71B correction delta only. It does not replace or edit canonical R8, R5, R6, R7, DOD R2, typed Graph R8, Report R3 or Crosswalk R2.
+
+## 1. Purpose and exact source lineage
+
+This successor integrates the exact-text Stage-A challenges from H1 (security/privacy), H2 (consistency/concurrency/SRE) and H3 (formal correctness), plus H0's source crosswalk and implementation-boundary reconciliation. It is an additive correction to the B71B proposal, not a rewrite of the frozen parent artifacts.
+
+| Source | Exact fingerprint supplied/verified by H0 | Use in this review |
+|---|---|---|
+| R5 `86_GRAPH_CORE_MEMORY_WMA_INTEGRATED_SUCCESSOR_R5_DRAFT_20261125.md` | SHA-256 `3d0497badb9d19bbe450ae402944cc77d194c190bf49e0d381c241fb42ecbb8a`; 4,060 lines / 383,215 bytes | Prior architecture lineage |
+| R6 `87_GRAPH_CORE_MEMORY_WMA_FORMAL_SUCCESSOR_R6_DRAFT_20261125.md` | SHA-256 `5c4708b43f39dbc8d8377de53f1ab0b0b1b6c8a301bebab143d0abfb93eece40`; 709 lines / 63,986 bytes | OperationBindingV1 and separate authority/effect semantics |
+| R7 `88_GRAPH_CORE_MEMORY_WMA_CORRECTIVE_SUCCESSOR_R7_DRAFT_20261125.md` | SHA-256 `b26a559b17e065a63a381458fabe15bfdd4c1c674fb3b51724ed0c4cafd07d8f`; 659 lines / 59,394 bytes | OwnerDispositionV1 and CapacityAllocationStateV1 receipt boundaries |
+| Canonical resource-attribution R8 base `89_GRAPH_CORE_MEMORY_WMA_RESOURCE_ATTRIBUTION_SUCCESSOR_R8_DRAFT_20261216.md` | SHA-256 `9ca9a7dc60a4dabad77abd070e104a78fbf585f25dcc6c8579fe3fe734ea7b6b`; 345 lines / 33,945 bytes | Immutable parent; unchanged |
+| B71B correction delta `90_GRAPH_CORE_MEMORY_WMA_R8_FORMAL_CORRECTION_DELTA_20261216.md` | SHA-256 `b71b9db72e2fdd28cf340d25b48e50d22d8c7fc0b96c546d05f658e9f3bd0062`; 229 lines / 36,924 bytes | Exact text reviewed by H1/H2/H3; unchanged |
+
+The prior-art crosswalk R2 D2 lines 201–386 remain blocked/quarantined and were not opened. No new source or interpretation is inferred from that material.
+
+### 1.1 Review evidence and limits
+
+- H1 exact-text B71B security/privacy review: message `24ad9c10-c1fc-41cb-a93e-b2f9823fe739`; bounded security addendum: `e7896110-dda2-422e-9b3a-357dbb8a42a8`; ArcSwap 1.9.5 source-level refinement: `62a874ff-2a93-4ff1-9bcd-86034dbcded9`.
+- H2 exact-text B71B SRE/concurrency/recovery review: `577bc575-253f-447a-8dbc-ce837f2f81d1`; ArcSwap release correction: `9f0c1f4f-c72f-4a1c-9c8d-273ea22faa35`; integrated cross-review of H1 security addendum: `dd40445d-751c-4f55-89c2-2f336481b464`.
+- H3 integrated formal Stage-A review of B71B, H1 additions and H0's R accounting/publication orthogonality challenge: `173fb2a7-2a9a-4de3-9d71-3641b0a0e68c`.
+- These are supplied-text/mailbox reviews, not independent path hashes by the helpers, exact-source audits, formal proof runs, implementation reviews, TaskCtl child results, security sign-off or runtime qualification. H0 verified source fingerprints separately. H3's review is hand-derived and no solver/Lean execution is claimed.
+
+This file remains a design proposal. No owner policy, numeric resource unit, public schema/state/API, access-control rule, dependency, transaction pattern or implementation primitive is selected here.
+
+## 2. Normative correction 1 — keep R accounting orthogonal to F2 publication knowledge
+
+The R admission buckets describe the knowledge and disposition of an exact R-side physical allocation component and amount. They must be selected only from authoritative R-side reservation/allocation/free/refund evidence for that exact identity and amount.
+
+F2 publication/reader-visibility knowledge is an independent proof dimension. A lost or ambiguous head-CAS acknowledgement must not retroactively make an independently confirmed R allocation unknown.
+
+**Required wording:**
+
+> For each exact allocation-component identity and amount, choose the R admission bucket solely from authoritative R-side reservation, allocation, physical-free and refund evidence. Track F2 publication/reader-visibility outcome independently. If the R allocation is confirmed and remains physically live but the head-CAS acknowledgement or publication outcome is unknown, the amount remains in R_live_occupancy; publication/visibility is UNKNOWN; the same candidate, ticket and relevant lifetime guards remain retained; readers do not dereference the candidate; and no cancellation, refund, capacity reuse or replacement ticket is permitted. R_outcome_unknown applies only when the R-side reservation/allocation/free/refund outcome for that exact identity and amount is itself ambiguous, or the physical amount cannot be authoritatively classified. A confirmed private allocation before publication is R_live_occupancy while remaining reader-invisible. A confirmed exact-boundary free moves only the proven amount to R_freed_pending_refund after the candidate/descriptor is unreachable and all applicable pins/guards have drained. A timeout or missing response is not evidence for any of these transitions.
+
+This correction prevents F2 uncertainty from contaminating a known R liability while remaining fail-closed for both domains. It introduces no public lifecycle state and no new API.
+
+### 2.1 Internal bucket map (per exact component and amount)
+
+| R-side evidence | Reader/publication condition | Exactly one R admission bucket | Exit condition |
+|---|---|---|---|
+| Exact R reservation exists; authoritative evidence proves allocation affirmatively never began | Candidate private; no publication | `R_pre_reserved_not_resident` | Cancel only with same-operation proof that allocation, aliasing and residency never began |
+| R reservation/allocation response is lost and R-side outcome itself cannot be classified | Candidate not reader-visible unless a previously committed LIVE head is independently current | `R_outcome_unknown` | Reconcile the same R operation/incarnation/ticket; no replacement ticket, cancellation, refund or reuse on timeout |
+| Allocation is affirmatively successful and candidate remains private/unpublished | Not visible; no reader dereference | `R_live_occupancy` | Keep exact candidate/cleanup owner guard; transition only after publication or authoritative abort plus exact free evidence |
+| Head CAS acknowledgement/outcome is unknown, but R allocation is independently confirmed live | Publication/visibility UNKNOWN; candidate is not readable | `R_live_occupancy` | Resolve the same operation-bound publication outcome; retain candidate/ticket/pin and do not cancel/refund/reuse |
+| `PUBLISHED_PENDING_PROMOTION` after successful publication | Not dereferenceable/returnable; descriptor inspection only under a valid independent lifetime guard | `R_live_occupancy` | Retain publication pin and descriptor guard through LIVE promotion or authoritative non-readable recovery/retirement plus exact free proof |
+| `LIVE` | Read allowed only under existing R6/GTEA authorization, scope and evidence checks | `R_live_occupancy` | Retirement fence first; logical detach alone does not release the amount |
+| `RELEASING` / `RETIRING`, component known live | No new pins after retirement wins; existing readers/pins drain under existing lifetime authority | `R_live_occupancy` | Prove complete pin/reference drain and exact physical-free evidence |
+| Physical-free operation itself is ambiguous for an exact amount | No new use; do not infer free from Drop or refcount | `R_outcome_unknown` for only the unclassifiable amount | Reconcile the same free operation, incarnation and component |
+| Exact physical free is authoritatively proved at the R-measured boundary, descriptor is unreachable, and relevant guards are drained | Not resident/usable | `R_freed_pending_refund` | Reconcile same-ticket owner settlement and capacity-reuse authorities independently |
+| Refund receipt is authoritatively pending | Free is already proved | `R_freed_pending_refund` | Wait for the same owner operation; do not add a second amount |
+| Refund/terminal outcome itself is ambiguous | Free remains proved, but the R-side refund/reuse disposition is unknown | `R_outcome_unknown` for the affected admission amount only if the R authority truly cannot classify its terminal disposition; otherwise retain the known pending bucket | Reconcile the same refund/settlement operation and exact owner record |
+| All relevant owner authorities have reached their own terminal states | No payload is resident or reader-usable | No `R_unavailable` amount only to the extent the existing R owner explicitly authorizes reusable credit | Parent residual and global R reusable authority must each be satisfied where both apply |
+
+The partial-release equation remains per component:
+
+`A = A_live + A_pre_reserved + A_freed_pending_refund + A_outcome_unknown`
+
+Each subamount appears in exactly one admission-held bucket. Do not mix units or sum resident-byte observations, R_phys, R_hold, Q_current/Q_refund and R_unavailable as if they were one measure.
+
+### 2.2 Publication uncertainty is not a bucket
+
+Publication/visibility can be UNKNOWN while R remains known-live. Conversely, an R reservation/free/refund operation can be unknown while the last authoritative F2 head is known. These are separate axes and require separate evidence and recovery.
+
+The same candidate/ticket/operation identity must be retained until both axes are independently reconciled. A known-live R amount cannot be moved to R_outcome_unknown merely because the F2 response was lost. A known F2 publication cannot be used to claim R physical free or refund.
+
+## 3. Normative correction 2 — private allocation before publication
+
+The former B71B table omitted the phase where payload allocation has affirmatively succeeded but the candidate has not yet been published. The row is added above as:
+
+- exact covered allocation exists and is known;
+- it is still private and reader-invisible;
+- its exact component/amount is charged to R_live_occupancy;
+- candidate/cleanup owner guard remains held;
+- allocator ownership is distinct from observed resident payload bytes and from R_phys;
+- publication has not yet linearized and no read permission is implied.
+
+This closes the accounting gap between successful allocation and head CAS without introducing a public lifecycle state. Allocation ownership/accounting at the R-selected boundary does not by itself prove a particular OS RSS/page-residency amount. The measured units and conversion remain owner-defined.
+
+During cleanup, a known-live amount stays R_live_occupancy until exact physical-free proof. If destruction itself becomes ambiguous, only the affected amount moves to R_outcome_unknown. No unrelated sibling component changes bucket.
+
+## 4. Normative correction 3 — committed-then-superseded head CAS
+
+A successful head CAS may be acknowledged late or not at all. A subsequent valid publication may supersede that head before the original operation is recovered:
+
+1. Operation A's CAS commits its candidate as the head.
+2. A's acknowledgement is lost.
+3. Operation B validly publishes a newer head and supersedes A.
+4. A's recovery reads only the current head; it no longer contains A.
+
+**Absence from the current head is not proof that A's CAS never committed.** Current-head read/revalidation is necessary for current-state decisions, but it does not establish historical CAS outcome if later head transitions are possible.
+
+**Required wording:**
+
+> Recovery of an ambiguous head-CAS result must use an existing authoritative, operation-bound publication result or immutable head-transition receipt/history capable of distinguishing “the CAS never committed” from “the CAS committed and was later superseded”. The evidence must bind at least the same existing logical operation identity/generation, exact candidate identity, exact publication attempt and the relevant prior/new head revisions or equivalent authoritative transition lineage. Re-reading the current head is a current-state revalidation only; absence of the candidate from that head is not historical proof of CAS failure. R6 OperationBindingV1 supplies immutable operation context/correlation, not a terminal head-CAS receipt. R7 OwnerDispositionV1 and CapacityAllocationStateV1 receipts do not by themselves prove head publication history.
+
+If the existing authority cannot provide this historical distinction, publication outcome remains UNKNOWN. Retain the exact candidate/ticket/guards; block cancellation, refund, replacement ticket and reuse. Do not create a new public history schema or pretend that OperationBindingV1 is itself the missing receipt. Whether a suitable existing operation-bound publication history is available remains UNKNOWN until a lawful source/authority mapping proves it.
+
+### 4.1 Deterministic O32 superseded-CAS schedule
+
+- Pin exact head H0 and prepare candidate A under operation A / allocation incarnation A / ticket T_A.
+- Barrier 1: allow A's head CAS to commit, but suppress/drop its acknowledgement before the caller observes it.
+- Barrier 2: allow a separate valid operation B to publish successor head H2, superseding A.
+- Barrier 3: restart/re-enter recovery for A and return current head H2, which does not contain A.
+- Oracle: current-head absence alone must not classify A as a CAS loser or authorize cleanup. If existing authoritative operation-bound history proves A committed, route A through the correct retirement/visibility path. If no such history exists, assert publication UNKNOWN, retain exact T_A and guards, keep capacity unavailable and reject cancel/refund/reuse/replacement.
+- Negative control: an authoritative same-operation stale-CAS receipt that proves A never committed may enter the fenced losing-candidate abort path, but only after its R allocation/alias/free obligations are separately proven.
+
+No new oracle ID is introduced; this is an extension to existing O32.
+
+## 5. Four-way R7 receipt/authority crosswalk — no substitution
+
+R7 intentionally exposes separate authority domains. The four decisions below must remain separate, even when they are correlated to one operation.
+
+| Decision | Only acceptable authority/evidence class | Exact binding | It does not prove |
+|---|---|---|---|
+| (a) Graph physical free at the R-measured boundary | Existing owner of the actual allocator/pool/resource boundary measured by R | Exact allocation incarnation, existing R ticket, physical component and amount, owner-defined R unit/boundary; affirmative proof that the component is unreachable and applicable pins/guards have drained | OwnerDisposition charge settlement; parent CapacityAllocation residual reuse; Q liability release |
+| (b) Owner charge settlement | Existing `OwnerDispositionV1` authority | Exact allocation ID/incarnation, original/outstanding amount, ResourceDimension unit/quantum, full issuer receipt, monotonic ownerSequence; RELEASED only under R7's full-settlement rule | Physical free; CapacityAllocation parent residual; Q E/V transition |
+| (c) Parent capacity residual reuse | Existing `CapacityAllocationStateV1` authority, specifically RELEASE_PENDING → RELEASED | Exact allocation ID/incarnation/full amount and terminal owner receipt; parent/version conservation; residual returned exactly once | Graph physical free; OwnerDisposition settlement; Q liability release |
+| (d) Beneficiary-liability release | Existing trusted beneficiary-attribution provenance and Q authority | Whole Q vector, consistent/non-reused E/V, exact existing R6 OperationBinding identity/generation and its idempotency/replay semantics | Physical free; OwnerDisposition settlement; CapacityAllocation residual; read authorization |
+
+**No-substitution rule:** a receipt from one row cannot advance another row. Receipts cannot replay across allocation incarnation, physical component, amount, ResourceDimension/unit/quantum, lifecycle class or Q E/V. Do not create an artificial “global receipt” that makes separate authorities appear transactional.
+
+Parent-local CapacityAllocation residual and global R reusable admission credit must also remain distinct. A CapacityAllocation RELEASED transition may authorize a parent-local residual change; global R_reusable credit is granted only by the existing R owner authority/policy. Where a caller consumes both limits, both authorities must be satisfied. Neither is represented by a generic boolean or by the other authority's receipt.
+
+### 5.1 R6 binding boundary
+
+R6 `OperationBindingV1` is an immutable operation context/correlation binding. It is not a mutable terminal receipt, does not prove any owner authority committed, and does not create cross-domain ACID/2PC semantics. It may correlate recovery of the same logical operation/generation, but every authority must supply its own authoritative result/receipt.
+
+### 5.2 Current evidence boundary
+
+R7's supplied field vocabulary supports owner settlement and capacity conservation, but the exact existing issuer for Graph payload physical free at the R-measured allocator/pool boundary remains UNKNOWN. No source evidence currently demonstrates a durable operation-bound Graph head-transition receipt capable of proving a committed-then-superseded CAS. Those gaps must remain UNKNOWN until exact existing authorities and fields are demonstrated; no fields, APIs, schema or public states are invented here.
+
+## 6. Q is accounting, not authorization
+
+Q_t remains a beneficiary-liability/accounting projection only. Trusted beneficiary-attribution provenance determines the B mapping; do not overload “trusted B” with H2 Option B (shared/system pool). Use the phrase **trusted beneficiary-attribution provenance/source**.
+
+A Q commit or Q readiness prerequisite, where required before LIVE promotion, is an accounting-integrity/promotion-readiness condition only. It must not grant, broaden, replace or independently deny R6/GTEA read authorization. Existing R6/GTEA principal, scope and access checks remain the only read-authorization authority.
+
+A separate Q authority may hold publication readiness closed until its required E/V result is known; this is not a new ACL or read-denial channel. Q E/V release remains separate from physical free, OwnerDisposition settlement, CapacityAllocation parent residual and global R reusable credit.
+
+H2 owner-policy options A/B/C/D remain unselected. No single accountable owner, shared/system pool, virtual-share vector, or cross-tenant attach prohibition is selected by this correction.
+
+## 7. O38 caller-visible and operational sink inventory
+
+O38 must assess two distinct surfaces and report them separately.
+
+### 7.1 Caller-visible surfaces
+
+Include API response/status, admission category, error class/subcode/text/detail, Retry-After, response shape, receipt/cursor/witness metadata, retry cadence and timing. A fixed-admission exact-content comparison and admission/resource side-effect comparison remain separate planes. Admission variation is an observable side channel; no zero-leakage, constant-time, differential-privacy, fairness or epsilon claim is inferred.
+
+### 7.2 Operator-only / operational sinks
+
+Include logs, traces, metrics, crash dumps, test artifacts, support exports, debug output and any export/diagnostic path. Inspect for raw descriptor, ticket, allocation, operation and Q identifiers, foreign-beneficiary identity, cross-beneficiary correlation, exact occupancy and refund/settlement state.
+
+“Operator-only” is not inherently safe. Every sink keeps its existing authority, access and retention rules. Caller-visible and operational observations must be classified separately; hiding an identifier from the public API does not prove it is absent from logs/traces/crash/support surfaces. O38 remains diagnostic until OWNER_POLICY selects permissible observables, timing, metadata granularity and retention; no numeric leakage threshold is introduced here.
+
+## 8. O32 extension — required adversarial schedules
+
+All cases below extend existing O32; no new oracle IDs are added. They are proposed deterministic schedules, not executed tests.
+
+1. **Confirmed private allocation before publication:** reserve exact R ticket; affirmatively complete candidate allocation; pause before publication. Assert R_live_occupancy, reader-invisible, candidate cleanup owner guard retained. Re-enter recovery and prove no cancel/refund/reuse until exact abort/unreachable/free evidence.
+2. **F2 CAS acknowledgement loss with known-live R:** confirm R allocation; permit head CAS to possibly commit; drop acknowledgement. Assert R remains R_live_occupancy, publication visibility UNKNOWN, same candidate/ticket/pin retained, no premature cancel/free/refund/replacement.
+3. **Committed then superseded CAS:** A commits but loses ACK; B publishes a later head; A recovery observes head without A. Current-head absence is not CAS-loss proof; use existing operation-bound history or retain UNKNOWN.
+4. **R reservation response loss:** independently lose R reservation/allocation acknowledgement. Only the exact affected amount becomes R_outcome_unknown; no duplicate ticket/operation is minted.
+5. **R physical-free receipt loss:** inject ambiguity at the exact allocator/pool free boundary. Keep the affected amount unavailable/unknown until exact free receipt; once proved, move only that amount to R_freed_pending_refund after descriptor/pin/guard drain. Sibling components retain their own buckets.
+6. **R refund receipt loss:** distinguish authoritatively known-pending refund from genuinely unknown terminal outcome. Both remain unavailable; no reuse until existing owner-authorized terminal receipt and CapacityAllocation evidence are independently satisfied.
+7. **Four-way receipt non-substitution:** independently drop/duplicate/stale/replay each of (a)–(d). Wrong incarnation, component/amount, unit, lifecycle class or E/V must be rejected/no-op; no receipt advances a different authority.
+8. **Crash after pre-CAS pin:** acquire publication pin, crash before head CAS. Candidate remains private/non-readable. Recovery must prove same-operation non-publication and absence of allocation/alias obligations before releasing pin/ticket.
+9. **Descriptor pointer-load / guard acquisition / last-guard release / reclaim:** pause reader after initial pointer observation; let final old guard release and retirement/reclaim race; resume reader. Protection must be acquired by the existing race-free protocol before any descriptor dereference, including state inspection. If reclaim wins, fail/retry without dereference; if guard wins, reclamation waits that exact guard. Equal numeric addresses do not establish identity.
+10. **Reference-class and provisional-owner collisions (ArcSwap prior-art comparator only):** same allocation/address with different reference/charge class cannot cross-settle; provisional protection acquired by owner A cannot be paid/reinterpreted by owner B; confirmation transfers protection to exact non-reused allocation incarnation once.
+11. **Pointer provenance revalidation:** pause between pointer observation and guard confirmation; retire/free/reuse address; reader must use the revalidated protected reference or fail/retry, never dereference the original raw pointer because address matches.
+12. **Generation wrap/quiescence:** use a reduced-width generation in a synthetic schedule; force reader/writer/helper overlap. A slot/generation cannot be reused until every writer/guard/cleanup/recovery operation that could have observed the old value is proven quiescent. Width alone is not the wrap policy.
+13. **Cross-domain lost response and crash boundary:** inject response loss after an effect and process crash before/after it for F1/F2/R/Q/head/promotion/free/refund. Recover same operation identity and per-authority receipts; no duplicate ticket/refund; unknown keeps payload/capacity closed; point reads are not a global snapshot.
+
+The ArcSwap cases are comparator-derived falsification schedules only; they do not imply ArcSwap is selected or implemented. The current Amai source uses in-process `RwLock<Arc<GraphGeneration>>`; this document does not replace it or choose a new primitive.
+
+## 9. Cross-domain recovery contract
+
+F1, F2, R, allocation ownership, Q attribution, head publication, promotion, physical free and refund are distinct authority domains. Do not imply one transaction or one linearization point unless the existing implementation demonstrably has one.
+
+For every irreversible boundary:
+- reconcile the same existing logical operation/generation;
+- bind the exact candidate, allocation incarnation, ticket, component/amount, branch/head precondition and Q E/V where applicable;
+- obtain that authority's authoritative commit/abort/UNKNOWN outcome and receipt;
+- revalidate that authority's source version before any compensating write;
+- never infer rollback from timeout, absent response or a non-authoritative projection;
+- never mint a replacement operation/ticket or replay a completed effect to compensate for a missing acknowledgement;
+- while an authority outcome required for payload exposure is UNKNOWN, keep payload not exposed and capacity unavailable;
+- keep compensation/retirement/free/refund as distinct fenced transitions.
+
+An existing operation trace is recovery correlation, not an invented coordinator, transaction, schema or receipt. If existing R6/R7 authorities cannot establish an identity/receipt/fence required for a transition, status remains UNKNOWN and adoption is blocked.
+
+### 9.1 Transaction-pattern comparison boundary
+
+Local ACID applies only to actual participants of one local transaction. An existing transactional outbox can close only its local database-to-event dual-write gap; consumers still need deduplication and idempotent effects. A Saga is a recoverable sequence of local steps, not cross-service atomicity. XA/2PC applies only if every participant and a durable coordinator actually support it. None is selected or presumed for an allocator, graph head or Q authority. Do not choose a pattern/order without a source-grounded inventory of actual participants and existing R6/R7 authorities.
+
+## 10. ArcSwap / Epoch prior-art — comparator only
+
+The upstream ArcSwap changelog reports a 1.9.4 fix for strong/weak pointer reference-class use-after-free across instances and a 1.9.5 fix for cross-instance type confusion when a freed address is reused. H1's tagged-source review further identifies provisional storage-owner binding, confirmation/revalidation of the protected pointer, and quiescence before generation-slot reuse. Crossbeam Epoch's deferred callback safety after unpin is not a bounded destructor deadline and is not proof that a physical allocator/pool returned capacity or an R7 owner receipt exists.
+
+These are prior-art and optional regression comparator lessons only. No ArcSwap/Crossbeam dependency, reader primitive, writer protocol or reclamation scheme is selected. The actual Amai implementation and owner receipt semantics must be proven independently.
+
+## 11. Owner-policy and evidence ledger
+
+The following remain OWNER_POLICY or UNKNOWN and are deliberately unselected:
+
+- exact R physical measurement boundary, unit/quantum and allocator/pool issuer that proves physical free;
+- exact mapping from each R8 internal transition to existing R7 OwnerDisposition and CapacityAllocation receipts;
+- whether existing CapacityAllocation parent residual and global R_reusable are one authority or require distinct independent authorization; do not assume equivalence;
+- whether Q liability release is a prerequisite to physical capacity reuse or a separate accounting closeout;
+- H2 option A/B/C/D choice and all associated policy parameters;
+- permissible O38 caller/operator observables, timing, metadata granularity and retention;
+- concrete race-free descriptor guard/reclamation primitive and its measured retention/backpressure behaviour;
+- durable operation-bound head publication history capable of distinguishing never-committed from committed-then-superseded CAS.
+
+No numeric budget, resource cap, fairness promise, DP/epsilon, constant-time guarantee, tenant registry, ACL change or public API/schema/state is added.
+
+## 12. Disposition and gates
+
+**Disposition:** `PROPOSED ADDITIVE CORRECTION / DESIGN ONLY / NOT ADOPTED / NOT FROZEN / TESTS NOT RUN / NO GO`.
+
+B72 incorporates H1/H2/H3 Stage-A findings and closes the text-level corrections for known private allocation accounting, R/F2 uncertainty orthogonality, four-way R7 receipt separation, superseded-CAS recovery, O38 operational sinks and expanded O32 races. It does **not** close the evidence dependencies in §11. In particular, no durable existing R6/R7 operation-bound head history or exact Graph allocator physical-free issuer is demonstrated by this review. These must remain UNKNOWN until lawful exact-source evidence is available.
+
+No source, schema, DB, build, solver, tests, VM, host, runtime, service or deployment operation was performed. No product dependency was added. No frozen parent or B71B file was changed. H1 #6293/#465, H2 #41/#322/seven protected records, H3 #332/#331/#328 and Crosswalk R2 D2 201–386 remain untouched and under their existing BLOCKED/QUARANTINED/NO-RESUME rules. Gate 3 remains NO-GO; Stage B is not accepted/qualified; POC-1 remains PRE-EXECUTION HOLD / NOT QUALIFIED; Stage C remains excluded.
+
+### Review record
+
+- H1 security/privacy critique and addendum: supplied-text Stage-A input; not file audit/sign-off.
+- H2 consistency/concurrency/SRE critique and integrated H1 cross-review: supplied-text Stage-A input; not source audit/sign-off.
+- H3 integrated formal review: `ACCEPT-WITH-CORRECTIONS` as supplied-text Stage-A input; hand-derived; no solver/formal proof run.
+- H0 adjudication: accept the corrections as design requirements for this successor; retain all owner/evidence dependencies and release gates.
+
+**Next review:** exact-text cross-review of this B72 fingerprint by H1/H2/H3 as mailbox-only design input, without accessing any blocked child/protected scope. Exact-source/owner receipt mapping remains a later, separately lawful evidence task.
