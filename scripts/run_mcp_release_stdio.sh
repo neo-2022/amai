@@ -18,5 +18,6 @@ if [[ ! -x "${release_binary}" ]]; then
 fi
 
 cd "${repo_root}"
+unset AMI_INDEXER_POSTGRES_DSN AMI_INDEXER_DB_PASSWORD AMI_INDEXER_DB_USER AMI_REQUIRE_INDEXER_POSTGRES_DSN AMI_QDRANT_API_KEY AMI_REQUIRE_QDRANT_API_KEY
 source "${repo_root}/scripts/load_env.sh"
 exec "${release_binary}" mcp serve

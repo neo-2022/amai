@@ -29,7 +29,7 @@ flock --exclusive 9
 
 cargo test --quiet task_graph_projection_
 cargo test --quiet compact_project_task_surfaces_preserve_already_compacted_counts
-cargo test --quiet continuity_startup_summary_surfaces_execctl_and_prompt_state
+cargo test --quiet continuity_startup_summary_redacts_graph_fields_and_preserves_execctl_state
 
 # Seed a real isolated ExecCtl workline so the projection must validate against
 # a corresponding active lease/source event instead of passing on an empty DB.
@@ -43,18 +43,17 @@ target/debug/amai continuity handoff \
   --headline "Graph-first restore proof fixture workline" \
   --next-step "Validate graph-first startup projection against the active ExecCtl control invariant."
 
-./scripts/continuity_startup.sh \
+startup_raw_output="$(./scripts/continuity_startup.sh \
   --repo-root "${test_project_root}" \
   --namespace continuity \
-  --json >/dev/null
+  --json)"
 
-state_file="${test_project_root}/.amai/continuity/project-chat-startup-state.json"
-test -f "${state_file}"
-
-jq -e '
-  .continuity_startup_summary.task_graph_projection_validation as $validation
-  | .continuity_startup_summary.project_task_tree as $tree
-  | .continuity_startup_summary.project_task_ledger as $ledger
+# Operator-only CLI output retains the shadow projection for the isolated graph
+# proof. The model/client runtime artifact must not carry graph projection data.
+printf '%s\n' "${startup_raw_output}" | jq -e '
+  .chat_start_restore.task_graph_projection_validation as $validation
+  | .chat_start_restore.project_task_tree as $tree
+  | .chat_start_restore.project_task_ledger as $ledger
   | ($validation.status // "") as $status
   | ($validation.truth_claim == false)
     and (
@@ -77,14 +76,28 @@ jq -e '
         and $ledger.entries_preview_count == $tree.sql_nodes_preview_count
         and (
           if (($validation.projection_excluded_sql_nodes_count // 0) > 0) then
-            (.continuity_startup_summary.project_task_tree_summary | type == "string" and contains("excluded_legacy("))
-            and (.continuity_startup_summary.project_task_ledger_summary | type == "string" and contains("excluded_legacy("))
+            (.chat_start_restore.project_task_tree_summary | type == "string" and contains("excluded_legacy("))
+            and (.chat_start_restore.project_task_ledger_summary | type == "string" and contains("excluded_legacy("))
           else
             true
           end
         )
       end
     )
+' <<<"${startup_raw_output}" >/dev/null
+
+state_file="${test_project_root}/.amai/continuity/project-chat-startup-state.json"
+test -f "${state_file}"
+jq -e '
+  .continuity_startup_summary.project_task_tree == null
+  and .continuity_startup_summary.project_task_tree_summary == null
+  and .continuity_startup_summary.project_task_ledger == null
+  and .continuity_startup_summary.project_task_ledger_summary == null
+  and .continuity_startup_summary.task_graph_projection_validation == null
+  and (.continuity_startup_summary.required_task_refs_summary | has("count") and has("integrity_status") and has("graph_validation_status"))
+  and .continuity_startup_summary.required_task_refs == null
+  and .continuity_startup_summary.required_task_refs_integrity == null
+  and (.chat_start_restore.prompt_text | type == "string" and (contains("Карточка:") | not))
 ' "${state_file}" >/dev/null
 
 echo "proof_graph_first_startup_restore_projection: ok"

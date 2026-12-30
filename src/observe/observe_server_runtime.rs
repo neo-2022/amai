@@ -107,20 +107,6 @@ pub(crate) async fn persist_periodic_memory_consolidation(cfg: &AppConfig) -> Re
     Ok(())
 }
 
-pub(crate) async fn persist_periodic_client_limit_trend_analysis(cfg: &AppConfig) -> Result<()> {
-    let db = postgres::connect_admin(cfg).await?;
-    postgres::bootstrap_schema(&db, cfg).await?;
-    let _ = token_budget::collect_exact_client_limit_trend_analysis(
-        &db,
-        300,
-        10,
-        token_budget::DEFAULT_CLIENT_LIMIT_TREND_ANALYSIS_LOOKBACK_MINUTES,
-        true,
-    )
-    .await?;
-    Ok(())
-}
-
 pub(crate) async fn persist_periodic_import_packet_quarantine_resolution(
     cfg: &AppConfig,
 ) -> Result<()> {
@@ -235,7 +221,20 @@ pub(crate) async fn serve_metrics(cfg: &AppConfig, bind: &str) -> Result<()> {
     println!("Amai raw snapshot JSON: {base_url}/api/snapshot");
     println!("Amai health JSON: {base_url}/healthz");
     println!("Amai Prometheus metrics: {base_url}/metrics");
+    let mut interrupt_signal =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .context("failed to register observe SIGINT handler")?;
+    let mut terminate_signal =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("failed to register observe SIGTERM handler")?;
+    let shutdown_signal = async move {
+        tokio::select! {
+            _ = interrupt_signal.recv() => eprintln!("Amai observe received SIGINT; draining in-flight HTTP requests"),
+            _ = terminate_signal.recv() => eprintln!("Amai observe received SIGTERM; draining in-flight HTTP requests"),
+        }
+    };
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal)
         .await
         .context("observe exporter stopped unexpectedly")
 }

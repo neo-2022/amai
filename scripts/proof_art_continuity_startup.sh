@@ -59,10 +59,13 @@ jq -e '.continuity_startup_summary.startup_next_action.action_kind != null' "${s
 jq -e '.continuity_startup_summary | has("required_return_task")' "${startup_state_artifact}" >/dev/null
 jq -e '.continuity_startup_summary | has("required_task_set")' "${startup_state_artifact}" >/dev/null
 jq -e '.continuity_startup_summary | has("required_task_set_summary")' "${startup_state_artifact}" >/dev/null
-jq -e '.continuity_startup_summary.project_task_tree != null' "${startup_state_artifact}" >/dev/null
-jq -e '.continuity_startup_summary.project_task_tree_summary != null' "${startup_state_artifact}" >/dev/null
-jq -e '.continuity_startup_summary.project_task_ledger != null' "${startup_state_artifact}" >/dev/null
-jq -e '.continuity_startup_summary.project_task_ledger_summary != null' "${startup_state_artifact}" >/dev/null
+jq -e '.continuity_startup_summary | has("project_task_tree") and (.project_task_tree == null)' "${startup_state_artifact}" >/dev/null
+jq -e '.continuity_startup_summary | has("project_task_tree_summary") and (.project_task_tree_summary == null)' "${startup_state_artifact}" >/dev/null
+jq -e '.continuity_startup_summary | has("project_task_ledger") and (.project_task_ledger == null)' "${startup_state_artifact}" >/dev/null
+jq -e '.continuity_startup_summary | has("project_task_ledger_summary") and (.project_task_ledger_summary == null)' "${startup_state_artifact}" >/dev/null
+jq -e '.continuity_startup_summary | has("required_task_refs_summary") and (.required_task_refs == null) and (.required_task_refs_integrity == null)' "${startup_state_artifact}" >/dev/null
+jq -e '(.chat_start_restore.prompt_text | type == "string") and (.chat_start_restore.prompt_text | contains("Карточка:") | not)' "${startup_state_artifact}" >/dev/null
+jq -e '(.chat_start_restore | has("skill_execution_card") | not) and (.chat_start_restore | has("skill_execution_card_summary") | not) and ([paths(scalars) as $path | select($path[-1] == "skill_execution_card" or $path[-1] == "skill_execution_card_summary")] | length == 0)' "${startup_state_artifact}" >/dev/null
 startup_state_output="$(./scripts/continuity_startup_state.sh --repo-root "${art_repo_root}" --json)"
 printf '%s\n' "$startup_state_output" | jq -e '.startup_runtime_state.status == "ok"' >/dev/null
 printf '%s\n' "$startup_state_output" | jq -e '.startup_runtime_state.prompt_text_present == true' >/dev/null

@@ -4,7 +4,6 @@ use crate::postgres::{
     ObservabilitySnapshotRecord, ProjectRecord,
 };
 use crate::retrieval_science;
-use crate::token_budget;
 use crate::workspace_graph;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -771,13 +770,6 @@ pub(crate) fn normalize_client_budget_target_percent(value: u64) -> Option<u64> 
     }
 }
 
-pub(crate) fn client_budget_target_percent_from_restore_context(restore_context: &Value) -> u64 {
-    restore_context["client_budget_target_percent"]
-        .as_u64()
-        .and_then(normalize_client_budget_target_percent)
-        .unwrap_or(DEFAULT_CLIENT_BUDGET_TARGET_PERCENT)
-}
-
 fn compact_reply_budget_summary(target_percent: u64) -> String {
     if target_percent == 0 {
         "Target economy is set to 0%, so compact mode only activates from rotate-pressure, overspend, or other hard client-budget signals. Ответ остаётся содержательным, но должен быть жёстко compact: один абзац или максимум два bullets, сначала прямой результат, затем только изменившиеся факты без повторов.".to_string()
@@ -1277,11 +1269,6 @@ async fn record_handoff_event_with_refresh_contract(
     }
     let effective_promote_active_workline =
         promote_active_workline && competing_active_headline.is_some();
-    let client_budget_target_percent = previous_restore.as_ref().and_then(|value| {
-        value["working_state_restore"]["client_budget_target_percent"]
-            .as_u64()
-            .and_then(normalize_client_budget_target_percent)
-    });
     let pending_return_queue = derive_pending_return_queue(
         previous_restore
             .as_ref()
@@ -1425,7 +1412,6 @@ async fn record_handoff_event_with_refresh_contract(
             "materialized_notes": materialized_notes,
             "required_task_set": extract_required_task_set(details),
             "pending_return_queue": pending_return_queue,
-            "client_budget_target_percent": client_budget_target_percent,
             "resolve_current_goal": resolve_current_goal,
             "promote_active_workline": effective_promote_active_workline,
             "promotion_contract": handoff_promotion_contract(details),
@@ -1729,11 +1715,6 @@ pub async fn record_host_current_thread_control_feedback_with_thread_hint(
         .unwrap_or_else(|| {
             "Продолжить работу по same-thread control для клиентской экономии.".to_string()
         });
-    let client_budget_target_percent = previous_restore.as_ref().and_then(|value| {
-        value["working_state_restore"]["client_budget_target_percent"]
-            .as_u64()
-            .and_then(normalize_client_budget_target_percent)
-    });
     let command_id = command_id_hint
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1783,7 +1764,6 @@ pub async fn record_host_current_thread_control_feedback_with_thread_hint(
                 format!("Host current-thread control command = {command_id}")
             ],
             "pending_return_queue": Value::Null,
-            "client_budget_target_percent": client_budget_target_percent,
             "resolve_current_goal": false,
             "resolved_pending_return_headlines": Vec::<String>::new(),
             "last_command": "dashboard client-budget-host-control-feedback".to_string(),
@@ -1811,7 +1791,6 @@ pub async fn record_host_current_thread_control_feedback_with_thread_hint(
 pub async fn record_context_pack_event(
     db: &Client,
     payload: &Value,
-    token_source_kind: &str,
 ) -> Result<WorkingStateWriteStatus> {
     let node = payload
         .as_object()
@@ -1840,7 +1819,6 @@ pub async fn record_context_pack_event(
             .to_string(),
     };
     let query = node["query"].as_str().unwrap_or_default().to_string();
-    let query_type = token_budget::derive_query_type(&query).to_string();
     let active_files = extract_active_files_from_context_pack(payload);
     let visible_projects = extract_visible_projects(node.get("visible_projects"));
     let exact_documents = node["retrieval"]["exact_documents"]
@@ -1870,24 +1848,10 @@ pub async fn record_context_pack_event(
     };
     let recorded_at_epoch_ms = now_epoch_ms()?;
     let agent_scope = current_agent_scope_for_result(&project.code, &namespace.code)?;
-    let env_thread_id = crate::thread_binding::current_thread_id_result()?;
-    let thread_id = if let Some(thread_id) = env_thread_id {
-        Some(thread_id)
-    } else if project.repo_root.trim().is_empty() {
-        None
-    } else {
-        token_budget::preferred_dashboard_thread_binding_hint(db, Path::new(&project.repo_root))
-            .await?
-    };
-    let turn_id = thread_id
-        .as_deref()
-        .and_then(|thread_id| {
-            codex_threads::latest_rollout_client_meter_observation_for_thread(thread_id)
-                .ok()
-                .flatten()
-        })
-        .map(|observation| observation.turn_id)
-        .filter(|value| !value.trim().is_empty());
+    // Only the authenticated host thread binding may establish dialogue
+    // lineage here. Provider dashboard/meter caches are not a fallback
+    // identity source for generic working-state events.
+    let thread_id = crate::thread_binding::current_thread_id_result()?;
     let session_id = resolve_session_id(
         db,
         &project.code,
@@ -1903,7 +1867,6 @@ pub async fn record_context_pack_event(
         "Найдено: документов {}, символов {}, lexical chunks {}, semantic chunks {}, memory cards {}.",
         exact_documents, symbol_hits, lexical_chunks, semantic_chunks, memory_cards
     );
-    let traffic_class = token_budget::derive_traffic_class(token_source_kind);
     let payload = json!({
         "working_state_event": {
             "event_id": Uuid::new_v4().to_string(),
@@ -1914,10 +1877,8 @@ pub async fn record_context_pack_event(
             "session_id": session_id,
             "agent_scope": agent_scope,
             "thread_id": thread_id,
-            "turn_id": turn_id,
+            "turn_id": Value::Null,
             "source_kind": "context_pack",
-            "token_source_kind": token_source_kind,
-            "traffic_class": traffic_class,
             "headline": format!("Рабочий запрос: {}", query),
             "next_step_hint": derive_retrieval_next_step(&active_files, target_kind),
             "summary": format!("{} {}", query, query_summary),
@@ -1925,7 +1886,7 @@ pub async fn record_context_pack_event(
             "recent_paths": extract_active_files_from_context_pack(payload),
             "visible_projects": visible_projects,
             "query": query,
-            "query_type": query_type,
+            "query_type": Value::Null,
             "target_kind": target_kind,
             "current_hypothesis": derive_retrieval_hypothesis(payload),
             "rejected_hypotheses": Vec::<String>::new(),
@@ -1975,15 +1936,6 @@ pub async fn record_context_pack_event(
     )
     .await?;
     postgres::insert_observability_snapshot(db, WORKING_STATE_EVENT_KIND, &payload).await?;
-    if traffic_class == "live"
-        && !project.repo_root.is_empty()
-        && let Ok(recorded_at_epoch_ms) = i64::try_from(recorded_at_epoch_ms)
-    {
-        let _ = token_budget::bump_dashboard_live_turn_retrieval_invalidation(
-            Path::new(&project.repo_root),
-            recorded_at_epoch_ms,
-        );
-    }
     Ok(refresh_restore_snapshot_after_context_pack_write(
         db,
         &project_record,
@@ -2552,67 +2504,12 @@ pub async fn build_restore_bundle_with_options(
     db: &Client,
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
-    skip_live_client_budget_guard: bool,
+    _skip_live_client_budget_guard: bool,
 ) -> Result<Option<Value>> {
-    let total_started = Instant::now();
-    let Some(mut bundle) = build_restore_bundle_without_live_guard(db, project, namespace).await?
-    else {
-        continuity_profile_log(
-            "build_restore_bundle.total",
-            total_started.elapsed().as_millis(),
-            &format!(
-                "project={} namespace={} no_bundle=true",
-                project.code, namespace.code
-            ),
-        );
-        return Ok(None);
-    };
-    if skip_live_client_budget_guard {
-        continuity_profile_log(
-            "build_restore_bundle.skip_live_current_session_budget_guard",
-            0,
-            &format!("project={} namespace={}", project.code, namespace.code),
-        );
-        continuity_profile_log(
-            "build_restore_bundle.total",
-            total_started.elapsed().as_millis(),
-            &format!(
-                "project={} namespace={} skipped_live_client_budget_guard=true",
-                project.code, namespace.code
-            ),
-        );
-        return Ok(Some(bundle));
-    }
-    let step_started = Instant::now();
-    let client_budget_guard =
-        token_budget::collect_live_current_session_budget_guard(db, Some(&bundle))
-            .await
-            .unwrap_or_else(|error| fallback_client_budget_guard_from_error(&error.to_string()));
-    continuity_profile_log(
-        "build_restore_bundle.collect_live_current_session_budget_guard",
-        step_started.elapsed().as_millis(),
-        &format!("project={} namespace={}", project.code, namespace.code),
-    );
-    let step_started = Instant::now();
-    overlay_client_budget_guard(&mut bundle, &client_budget_guard);
-    continuity_profile_log(
-        "build_restore_bundle.overlay_client_budget_guard",
-        step_started.elapsed().as_millis(),
-        &format!("project={} namespace={}", project.code, namespace.code),
-    );
-    let step_started = Instant::now();
-    overlay_workspace_restore_pack(&mut bundle);
-    continuity_profile_log(
-        "build_restore_bundle.overlay_workspace_restore_pack",
-        step_started.elapsed().as_millis(),
-        &format!("project={} namespace={}", project.code, namespace.code),
-    );
-    continuity_profile_log(
-        "build_restore_bundle.total",
-        total_started.elapsed().as_millis(),
-        &format!("project={} namespace={}", project.code, namespace.code),
-    );
-    Ok(Some(bundle))
+    // Keep the legacy options wrapper source-compatible while making generic
+    // restore provider-neutral. Provider reports/guards belong to explicit
+    // operator operations, never to the restore builder.
+    build_restore_bundle_without_live_guard(db, project, namespace).await
 }
 
 pub async fn build_restore_bundle(
@@ -2620,7 +2517,7 @@ pub async fn build_restore_bundle(
     project: &ProjectRecord,
     namespace: &NamespaceRecord,
 ) -> Result<Option<Value>> {
-    build_restore_bundle_with_options(db, project, namespace, false).await
+    build_restore_bundle_without_live_guard(db, project, namespace).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3116,10 +3013,6 @@ pub fn print_restore_bundle_human(restore: &Value) {
         node["current_goal"].as_str().unwrap_or("ещё нет данных")
     );
     println!("- Ближайший следующий шаг: {}", next_step);
-    println!(
-        "- Целевой client-budget target: {}%",
-        client_budget_target_percent_from_restore_context(node)
-    );
     if let Some(value) = node["execctl_active_lease_summary"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -3374,9 +3267,8 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
     let prior_authoritative_event_id = restore["state_lineage"]["authoritative_event_id"]
         .as_str()
         .unwrap_or_default();
-    let refreshed_authoritative_event_id = authoritative_event["event_id"]
-        .as_str()
-        .unwrap_or_default();
+    let refreshed_authoritative_event_id =
+        authoritative_event["event_id"].as_str().unwrap_or_default();
     let same_authoritative_event = !prior_authoritative_event_id.is_empty()
         && prior_authoritative_event_id == refreshed_authoritative_event_id;
     let (required_task_refs, required_task_refs_integrity) = if same_authoritative_event {
@@ -3398,7 +3290,9 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
                 }),
         )
     } else if required_task_set.is_empty()
-        && pending_return_queue.as_array().is_some_and(|items| !items.is_empty())
+        && pending_return_queue
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
     {
         (
             json!([]),
@@ -3600,6 +3494,9 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
             if recent_actions.len() >= MAX_RECENT_ACTIONS {
                 break;
             }
+            if item["event_kind"].as_str() == Some("client_budget_target_update") {
+                continue;
+            }
             if item["event_id"] == authoritative_event["event_id"] {
                 continue;
             }
@@ -3666,22 +3563,20 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
         &pending_return_queue,
     );
     let project_task_ledger_summary = summarize_project_task_ledger(&project_task_ledger);
-    let client_budget_guard = default_client_budget_guard();
     let mut execctl_resume_contract = build_execctl_resume_contract(
         &project_task_tree,
         &pending_return_queue,
         &required_task_set,
     );
     execctl_resume_contract["required_task_refs"] = required_task_refs.clone();
-    execctl_resume_contract["required_task_refs_integrity"] =
-        required_task_refs_integrity.clone();
+    execctl_resume_contract["required_task_refs_integrity"] = required_task_refs_integrity.clone();
     let execctl_resume_contract_summary =
         summarize_execctl_resume_contract(&execctl_resume_contract);
     let startup_next_action = build_startup_next_action(
         &current_goal,
         &next_step,
         &execctl_resume_contract,
-        &client_budget_guard,
+        &Value::Null,
         Some(project.code.as_str()),
         Some(namespace.code.as_str()),
         Some(project.repo_root.as_str()),
@@ -3784,10 +3679,8 @@ async fn force_refresh_restore_snapshot_from_previous_handoff(
         "required_return_task".to_string(),
         execctl_resume_contract["required_return_task"].clone(),
     );
-    restore.insert(
-        "client_budget_guard".to_string(),
-        client_budget_guard.clone(),
-    );
+    restore.remove("client_budget_guard");
+    restore.remove("client_budget_target_percent");
     restore.insert("startup_next_action".to_string(), startup_next_action);
     restore.insert(
         "startup_next_action_summary".to_string(),
@@ -4095,12 +3988,6 @@ async fn refresh_startup_restore_bundle_with_live_lease(
     overlay_execctl_active_lease(&mut refreshed_bundle, live_active_lease);
     overlay_task_graph_restore_projection(db, &mut refreshed_bundle, project, namespace).await?;
     overlay_workspace_restore_pack(&mut refreshed_bundle);
-    let client_budget_guard =
-        token_budget::collect_live_current_session_budget_guard(db, Some(&refreshed_bundle))
-            .await
-            .unwrap_or_else(|error| fallback_client_budget_guard_from_error(&error.to_string()));
-    overlay_client_budget_guard(&mut refreshed_bundle, &client_budget_guard);
-    overlay_workspace_restore_pack(&mut refreshed_bundle);
     Ok(refreshed_bundle)
 }
 
@@ -4299,6 +4186,50 @@ fn inferred_restore_thread_id(events: &[ObservabilitySnapshotRecord]) -> Option<
     inferred
 }
 
+fn restore_snapshot_has_legacy_provider_budget_state(restore: &Value) -> bool {
+    if restore["client_budget_guard"].is_object()
+        || restore["client_budget_target_percent"].is_number()
+    {
+        return true;
+    }
+    if matches!(
+        restore["startup_next_action"]["action_kind"].as_str(),
+        Some("rotate_chat_for_client_budget" | "wait_for_global_client_budget_recovery")
+    ) {
+        return true;
+    }
+    if restore["recent_actions"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["event_kind"].as_str() == Some("client_budget_target_update")
+                || matches!(
+                    item["action_kind"].as_str(),
+                    Some(
+                        "rotate_chat_for_client_budget" | "wait_for_global_client_budget_recovery"
+                    )
+                )
+        })
+    }) {
+        return true;
+    }
+    restore["materialized_notes"]
+        .as_array()
+        .is_some_and(|items| {
+            items.iter().filter_map(Value::as_str).any(|note| {
+                let note = note.trim();
+                [
+                    "Client-budget advisory signal:",
+                    "Client-budget guard:",
+                    "Последний запрос в модель:",
+                    "Лимит клиента сейчас:",
+                    "Последний observed лимит клиента:",
+                    "Client budget target =",
+                ]
+                .iter()
+                .any(|prefix| note.starts_with(prefix))
+            })
+        })
+}
+
 fn restore_snapshot_matches_latest_relevant_events(
     snapshot_payload: &Value,
     events: &[ObservabilitySnapshotRecord],
@@ -4307,6 +4238,11 @@ fn restore_snapshot_matches_latest_relevant_events(
         return false;
     }
     let restore = &snapshot_payload["working_state_restore"];
+    if restore_snapshot_has_legacy_provider_budget_state(restore) {
+        // Force one generic rebuild to migrate legacy provider telemetry and
+        // target events out of cached working-state restore state.
+        return false;
+    }
     let latest_event = &events[0].payload["working_state_event"];
     let latest_event_id = latest_event["event_id"].as_str().unwrap_or_default();
     let restore_latest_event_id = restore["recent_actions"]
@@ -4584,14 +4520,6 @@ fn compose_restore_bundle(
         namespace["code"].as_str().unwrap_or_default(),
     );
     let required_task_refs = required_task_refs_integrity["refs"].clone();
-    let client_budget_target_percent = events
-        .iter()
-        .find_map(|snapshot| {
-            snapshot.payload["working_state_event"]["client_budget_target_percent"]
-                .as_u64()
-                .and_then(normalize_client_budget_target_percent)
-        })
-        .unwrap_or(DEFAULT_CLIENT_BUDGET_TARGET_PERCENT);
     let pending_return_summary = summarize_pending_return_queue(&pending_return_queue);
     let restore_freshness_state =
         if now_epoch_ms.saturating_sub(latest_recorded_at) > 15 * 60 * 1000 {
@@ -4640,17 +4568,15 @@ fn compose_restore_bundle(
         &required_task_set,
     );
     execctl_resume_contract["required_task_refs"] = required_task_refs.clone();
-    execctl_resume_contract["required_task_refs_integrity"] =
-        required_task_refs_integrity.clone();
+    execctl_resume_contract["required_task_refs_integrity"] = required_task_refs_integrity.clone();
     let execctl_resume_state = task_graph_resume_state_from_contract(&execctl_resume_contract);
     let execctl_resume_contract_summary =
         summarize_execctl_resume_contract(&execctl_resume_contract);
-    let client_budget_guard = default_client_budget_guard();
     let startup_next_action = build_startup_next_action(
         &current_goal,
         &next_step,
         &execctl_resume_contract,
-        &client_budget_guard,
+        &Value::Null,
         project["code"].as_str(),
         namespace["code"].as_str(),
         project["repo_root"].as_str(),
@@ -4685,12 +4611,10 @@ fn compose_restore_bundle(
             "recent_actions": recent_actions,
             "pending_return_queue": pending_return_queue,
             "pending_return_summary": pending_return_summary,
-            "client_budget_target_percent": client_budget_target_percent,
             "execctl_resume_state": execctl_resume_state,
             "execctl_resume_contract": execctl_resume_contract,
             "execctl_resume_contract_summary": execctl_resume_contract_summary,
             "required_return_task": execctl_resume_contract["required_return_task"].clone(),
-            "client_budget_guard": client_budget_guard,
             "startup_next_action": startup_next_action,
             "startup_next_action_summary": startup_next_action_summary,
             "project_task_tree": project_task_tree,
@@ -5137,6 +5061,10 @@ fn select_relevant_events(
             let node = &snapshot.payload["working_state_event"];
             node["project"]["code"].as_str() == Some(project_code)
                 && node["namespace"]["code"].as_str() == Some(namespace_code)
+                // Provider target changes are explicit operator telemetry, not
+                // generic memory/workline events. The provider report reads
+                // these records through its own scoped query.
+                && node["event_kind"].as_str() != Some("client_budget_target_update")
         })
         .collect::<Vec<_>>();
     if project_events.is_empty() {
@@ -5909,7 +5837,10 @@ fn set_required_task_refs_graph_validation(
         "source_truth_tables": ["ami.task_nodes", "ami.task_events"],
         "truth_claim": false,
     });
-    restore.insert("required_task_refs_integrity".to_string(), integrity.clone());
+    restore.insert(
+        "required_task_refs_integrity".to_string(),
+        integrity.clone(),
+    );
     if let Some(contract) = restore
         .get_mut("execctl_resume_contract")
         .and_then(Value::as_object_mut)
@@ -5926,7 +5857,10 @@ fn derive_required_task_refs_from_pending_queue(
     project_code: &str,
     namespace_code: &str,
 ) -> Value {
-    let Some(queue) = pending_return_queue.as_array().filter(|items| !items.is_empty()) else {
+    let Some(queue) = pending_return_queue
+        .as_array()
+        .filter(|items| !items.is_empty())
+    else {
         return required_task_refs_result(
             "not_required",
             "pending_return_queue_empty",
@@ -5996,13 +5930,14 @@ fn derive_required_task_refs_from_pending_queue(
 
     let parent_event = linked_parent_events[0];
     let parent_event_kind = parent_event["event_kind"].as_str().unwrap_or_default();
-    let current_scope = authoritative_event["agent_scope"].as_str().unwrap_or_default();
+    let current_scope = authoritative_event["agent_scope"]
+        .as_str()
+        .unwrap_or_default();
     let parent_scope = parent_event["agent_scope"].as_str().unwrap_or_default();
     let parent_headline = parent_event["headline"].as_str().unwrap_or_default().trim();
     let queued_headline = parent_ref["headline"].as_str().unwrap_or_default().trim();
-    let parent_next_step = normalize_next_step_hint(
-        parent_event["next_step_hint"].as_str().unwrap_or_default(),
-    );
+    let parent_next_step =
+        normalize_next_step_hint(parent_event["next_step_hint"].as_str().unwrap_or_default());
     let queued_next_step =
         normalize_next_step_hint(parent_ref["next_step"].as_str().unwrap_or_default());
     if parent_event_kind != "continuity_handoff"
@@ -6230,7 +6165,6 @@ fn semantic_handoff_replay_authoritative_event(
         "open_questions": restore["open_questions"].clone(),
         "materialized_notes": restore["materialized_notes"].clone(),
         "pending_return_queue": restore["pending_return_queue"].clone(),
-        "client_budget_target_percent": restore["client_budget_target_percent"].clone(),
         "last_command": restore["last_command"].clone(),
         "last_results_summary": restore["last_results_summary"].clone(),
         "local_path": local_path,
@@ -7404,8 +7338,14 @@ fn task_graph_required_task_refs_blocking_reason(
         let detail = refs_integrity["reason"].as_str().unwrap_or("unknown");
         return Some(format!("required_task_refs_integrity_blocked:{detail}"));
     }
-    let refs = restore["required_task_refs"].as_array().cloned().unwrap_or_default();
-    let task_set = restore["required_task_set"].as_array().cloned().unwrap_or_default();
+    let refs = restore["required_task_refs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let task_set = restore["required_task_set"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let return_required = restore["execctl_resume_contract"]["resume_state"].as_str()
         == Some("return_required")
         || restore["required_return_task"].is_object();
@@ -7471,7 +7411,9 @@ fn task_graph_required_task_refs_blocking_reason(
             return Some(format!("required_task_ref_source_event_mismatch:{task_id}"));
         }
         if record.event_count <= 0 {
-            return Some(format!("required_task_ref_has_no_physical_task_event:{task_id}"));
+            return Some(format!(
+                "required_task_ref_has_no_physical_task_event:{task_id}"
+            ));
         }
         if !task_graph_record_is_graph_native(record) {
             return Some(format!("required_task_ref_not_graph_native:{task_id}"));
@@ -7535,10 +7477,7 @@ fn task_graph_projection_control_invariant_report(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let client_budget_guard = restore
-        .get("client_budget_guard")
-        .cloned()
-        .unwrap_or_else(default_client_budget_guard);
+    let client_budget_guard = Value::Null;
     let current_contract = if restore["execctl_resume_contract"].is_object() {
         restore["execctl_resume_contract"].clone()
     } else {
@@ -8189,7 +8128,11 @@ async fn overlay_task_graph_restore_projection(
         .is_some_and(|items| !items.is_empty());
     set_required_task_refs_graph_validation(
         restore,
-        if has_required_task_refs { "valid" } else { "not_required" },
+        if has_required_task_refs {
+            "valid"
+        } else {
+            "not_required"
+        },
         if has_required_task_refs {
             "ordered_required_task_refs_match_current_graph_native_nodes_and_have_task_events"
         } else {
@@ -8274,69 +8217,6 @@ fn overlay_execctl_active_lease(bundle: &mut Value, active_lease: Option<&ExecCt
     if let Some(summary) = summarize_execctl_active_lease(&lease_value) {
         restore.insert("execctl_active_lease_summary".to_string(), json!(summary));
     }
-}
-
-fn overlay_client_budget_guard(bundle: &mut Value, client_budget_guard: &Value) {
-    let Some(restore) = bundle
-        .get_mut("working_state_restore")
-        .and_then(Value::as_object_mut)
-    else {
-        return;
-    };
-    restore.insert(
-        "client_budget_guard".to_string(),
-        client_budget_guard.clone(),
-    );
-    let current_goal = restore["current_goal"]
-        .as_str()
-        .unwrap_or("ещё нет данных")
-        .to_string();
-    let next_step = restore["next_step"]
-        .as_str()
-        .unwrap_or("ещё нет данных")
-        .to_string();
-    let contract = restore
-        .get("execctl_resume_contract")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let startup_next_action = build_startup_next_action(
-        &current_goal,
-        &next_step,
-        &contract,
-        client_budget_guard,
-        restore["project"]["code"].as_str(),
-        restore["namespace"]["code"].as_str(),
-        restore["project"]["repo_root"].as_str(),
-    );
-    let startup_next_action_summary = summarize_startup_next_action(&startup_next_action);
-    restore.insert("startup_next_action".to_string(), startup_next_action);
-    if let Some(summary) = startup_next_action_summary {
-        restore.insert("startup_next_action_summary".to_string(), json!(summary));
-    }
-}
-
-fn default_client_budget_guard() -> Value {
-    json!({
-        "source": "dashboard_current_session_budget_guard_v2",
-        "status": "unknown",
-        "status_label": "нет данных",
-        "should_rotate_chat_now": false,
-        "should_rotate_chat_soon": false,
-        "full_turn_savings_proven": false,
-        "note": "client-budget guard ещё не materialized"
-    })
-}
-
-fn fallback_client_budget_guard_from_error(error: &str) -> Value {
-    let mut guard = default_client_budget_guard();
-    if let Some(node) = guard.as_object_mut() {
-        node.insert("status".to_string(), json!("unknown"));
-        node.insert(
-            "note".to_string(),
-            json!(format!("client-budget guard не materialized: {error}")),
-        );
-    }
-    guard
 }
 
 fn build_durable_project_task_ledger(
@@ -9014,7 +8894,7 @@ fn build_startup_next_action(
     current_goal: &str,
     next_step: &str,
     contract: &Value,
-    client_budget_guard: &Value,
+    _client_budget_guard: &Value,
     project_code: Option<&str>,
     namespace_code: Option<&str>,
     repo_root: Option<&str>,
@@ -9049,10 +8929,10 @@ fn build_startup_next_action(
     let required_task_refs_status = required_task_refs_integrity["status"]
         .as_str()
         .unwrap_or("unknown");
-    let required_task_refs_graph_status = required_task_refs_integrity["graph_validation"]["status"]
-        .as_str()
-        .unwrap_or("not_checked");
-    let _ = client_budget_guard;
+    let required_task_refs_graph_status =
+        required_task_refs_integrity["graph_validation"]["status"]
+            .as_str()
+            .unwrap_or("not_checked");
     let _ = project_code;
     let _ = namespace_code;
     let _ = repo_root;
@@ -10940,6 +10820,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_provider_budget_fields_invalidate_generic_restore_cache() {
+        let legacy = json!({
+            "client_budget_guard": {
+                "status_label": "rotate now"
+            },
+            "client_budget_target_percent": 50,
+            "startup_next_action": {
+                "action_kind": "wait_for_global_client_budget_recovery"
+            },
+            "materialized_notes": ["Client budget target = 50%."]
+        });
+        assert!(super::restore_snapshot_has_legacy_provider_budget_state(
+            &legacy
+        ));
+
+        let generic = json!({
+            "current_goal": "Continue the memory graph audit.",
+            "startup_next_action": {
+                "action_kind": "resume_required_return_task"
+            },
+            "recent_actions": [
+                {
+                    "event_kind": "continuity_handoff",
+                    "headline": "Continue the memory graph audit."
+                }
+            ],
+            "materialized_notes": ["Preserve the exact required-return task."]
+        });
+        assert!(!super::restore_snapshot_has_legacy_provider_budget_state(
+            &generic
+        ));
+    }
+
+    #[test]
     fn select_relevant_events_prefers_exact_agent_scope() {
         let exact = fake_snapshot("art", "continuity", "art::primary", "session-a", "exact", 2);
         let shared = fake_snapshot("art", "continuity", "shared", "session-b", "shared", 1);
@@ -10953,6 +10867,64 @@ mod tests {
         assert_eq!(
             selected[0].payload["working_state_event"]["headline"],
             json!("exact")
+        );
+    }
+
+    #[test]
+    fn select_relevant_events_excludes_provider_target_events_from_generic_restore() {
+        let latest_context = fake_snapshot_with_kind(FakeSnapshotSpec {
+            project_code: "art",
+            namespace_code: "continuity",
+            agent_scope: "art::primary",
+            session_id: "session-b",
+            event_kind: "retrieval_context_pack",
+            headline: "latest-context",
+            next_step_hint: "Continue the workline.",
+            summary: "Generic retrieval event.",
+            offset: 6,
+        });
+        let provider_target = fake_snapshot_with_kind(FakeSnapshotSpec {
+            project_code: "art",
+            namespace_code: "continuity",
+            agent_scope: "art::primary",
+            session_id: "session-b",
+            event_kind: "client_budget_target_update",
+            headline: "provider target update",
+            next_step_hint: "Provider-only target change.",
+            summary: "Client budget target set to 50%.",
+            offset: 5,
+        });
+        let previous_handoff = fake_snapshot_with_kind(FakeSnapshotSpec {
+            project_code: "art",
+            namespace_code: "continuity",
+            agent_scope: "art::primary",
+            session_id: "session-a",
+            event_kind: "continuity_handoff",
+            headline: "previous-handoff",
+            next_step_hint: "Preserve the required return.",
+            summary: "Generic active workline.",
+            offset: 4,
+        });
+
+        let selected = select_relevant_events(
+            vec![latest_context, provider_target, previous_handoff],
+            "art",
+            "continuity",
+            "art::primary",
+        );
+
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|snapshot| {
+            snapshot.payload["working_state_event"]["event_kind"].as_str()
+                != Some("client_budget_target_update")
+        }));
+        assert_eq!(
+            selected[0].payload["working_state_event"]["headline"],
+            json!("latest-context")
+        );
+        assert_eq!(
+            selected[1].payload["working_state_event"]["headline"],
+            json!("previous-handoff")
         );
     }
 
@@ -13783,21 +13755,6 @@ mod tests {
 
         assert_eq!(action["action_kind"], json!("resume_required_return_task"));
         assert_eq!(action["blocking"], json!(true));
-    }
-
-    #[test]
-    fn fallback_client_budget_guard_uses_dashboard_live_source() {
-        let guard = fallback_client_budget_guard_from_error("test drift");
-        assert_eq!(
-            guard["source"],
-            json!("dashboard_current_session_budget_guard_v2")
-        );
-        assert_eq!(guard["status"], json!("unknown"));
-        assert!(
-            guard["note"]
-                .as_str()
-                .is_some_and(|value| value.contains("test drift"))
-        );
     }
 
     proptest! {
@@ -17264,10 +17221,9 @@ mod tests {
                 "before_write",
             );
         }
-        let write_status =
-            super::record_context_pack_event(&client, &payload, "verify_context_pack")
-                .await
-                .expect("record context pack event");
+        let write_status = super::record_context_pack_event(&client, &payload)
+            .await
+            .expect("record context pack event");
         unsafe {
             std::env::remove_var("AMAI_TEST_FORCE_RESTORE_PACK_CREATE_FAILURE");
         }
@@ -17300,6 +17256,22 @@ mod tests {
         assert_eq!(
             persisted_payload["working_state_event"]["source_kind"],
             json!("context_pack")
+        );
+        assert_eq!(
+            persisted_payload["working_state_event"]["turn_id"],
+            Value::Null
+        );
+        assert_eq!(
+            persisted_payload["working_state_event"]["query_type"],
+            Value::Null
+        );
+        assert_eq!(
+            persisted_payload["working_state_event"]["token_source_kind"],
+            Value::Null
+        );
+        assert_eq!(
+            persisted_payload["working_state_event"]["traffic_class"],
+            Value::Null
         );
     }
 

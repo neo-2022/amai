@@ -1,11 +1,11 @@
 use super::{
     COMPACT_CLIENT_BUDGET_REQUEST_MAX_CACHE_AGE_MS, ObserveCache, ObserveState,
     benchmark_contamination_value, build_continuity_correctness_model, build_degradation_model,
-    cache_snapshot_age_ms, cached_client_live_meter_state, client_live_meter_refresh_needed,
-    compact_client_budget_snapshot_cache_too_old, dashboard_live_summary_api_handler,
-    dashboard_page_handler, evaluate_sla, expired_retention_candidates, load_profile,
-    merge_thread_bound_client_budget_snapshot_into_base_snapshot, normalized_thread_id_hint,
-    profile_thresholds_json, render_prometheus_metrics, select_latest_clean_benchmark_snapshot,
+    cache_snapshot_age_ms, cached_client_live_meter_state, cached_dashboard_payload,
+    client_live_meter_refresh_needed, compact_client_budget_snapshot_cache_too_old,
+    dashboard_live_summary_api_handler, dashboard_page_handler, evaluate_sla,
+    expired_retention_candidates, load_profile, normalized_thread_id_hint, profile_thresholds_json,
+    render_prometheus_metrics, select_latest_clean_benchmark_snapshot,
 };
 use crate::codex_threads::{
     RecentClientThreadRecord, RolloutClientMeterObservation, RolloutJsonlToleranceSummary,
@@ -152,66 +152,6 @@ async fn collect_qdrant_live_falls_back_to_single_discovered_collection() {
     server.abort();
 }
 
-#[test]
-fn merge_keeps_richer_base_live_response_latency_when_thread_surface_is_empty() {
-    let base_snapshot = json!({
-        "token_budget_report": {
-            "token_budget_report": {
-                "live_response_latency": {
-                    "current_session": {
-                        "sample_count": 91,
-                        "latency_slices": [
-                            {"state": "hot", "sample_count": 47},
-                            {"state": "cold", "sample_count": 44}
-                        ]
-                    },
-                    "rolling_window": {
-                        "sample_count": 92,
-                        "latency_slices": [
-                            {"state": "hot", "sample_count": 48},
-                            {"state": "cold", "sample_count": 44}
-                        ]
-                    }
-                }
-            }
-        }
-    });
-    let thread_bound_snapshot = json!({
-        "token_budget_report": {
-            "token_budget_report": {
-                "live_response_latency": {
-                    "current_session": {
-                        "sample_count": 0,
-                        "latency_slices": []
-                    },
-                    "rolling_window": {
-                        "sample_count": 0,
-                        "latency_slices": []
-                    }
-                }
-            }
-        }
-    });
-
-    let merged = merge_thread_bound_client_budget_snapshot_into_base_snapshot(
-        &base_snapshot,
-        &thread_bound_snapshot,
-    );
-
-    assert_eq!(
-            merged["token_budget_report"]["token_budget_report"]["live_response_latency"]
-                ["current_session"]["sample_count"]
-                .as_u64(),
-            Some(91)
-        );
-    assert_eq!(
-            merged["token_budget_report"]["token_budget_report"]["live_response_latency"]
-                ["rolling_window"]["sample_count"]
-                .as_u64(),
-            Some(92)
-        );
-}
-
 fn test_observe_state(cache: ObserveCache) -> ObserveState {
     ObserveState {
         dashboard_refresh_ms: 1000,
@@ -252,7 +192,7 @@ fn host_current_thread_control_window_targeting_allows_single_visible_target_thr
 }
 
 #[tokio::test]
-async fn dashboard_page_route_keeps_live_summary_contract_without_cached_bootstrap_payload() {
+async fn dashboard_page_route_uses_provider_neutral_contract_without_cached_bootstrap_payload() {
     let payload = json!({
         "meta": {
             "package_version": "0.1.0"
@@ -295,8 +235,11 @@ async fn dashboard_page_route_keeps_live_summary_contract_without_cached_bootstr
         .await
         .expect("body bytes");
     let html = String::from_utf8(body.to_vec()).expect("html");
-    assert!(html.contains("/api/dashboard-live-summary"));
-    assert!(html.contains("syncDashboardLiveSummary"));
+    assert!(!html.contains("/api/dashboard-live-summary"));
+    assert!(!html.contains("syncDashboardLiveSummary"));
+    assert!(!html.contains("/api/client-budget-live"));
+    assert!(!html.contains("syncClientBudgetLiveRows"));
+    assert!(!html.contains("fetchClientBudgetLivePayload"));
     assert!(!html.contains("/api/active-agent-budget-live"));
     assert!(!html.contains("syncActiveAgentBudgetLiveCard"));
     assert!(!html.contains("fetchActiveAgentBudgetLivePayload"));
@@ -429,6 +372,49 @@ async fn dashboard_route_returns_warmup_envelope_while_refresh_in_progress() {
         payload["warnings"][0],
         json!("Панель ещё прогревается: первый live snapshot не готов.")
     );
+}
+
+#[tokio::test]
+async fn generic_cached_dashboard_strips_legacy_provider_surfaces() {
+    let cache = ObserveCache {
+        dashboard_payload: Some(json!({
+            "headline": {
+                "status": "pass",
+                "token_value": "LEGACY_PROVIDER_HEADLINE_SENTINEL"
+            },
+            "hero_cards": [{ "value": "LEGACY_PROVIDER_HERO_SENTINEL" }],
+            "client_budget_live": {
+                "rows": [{ "value": "LEGACY_PROVIDER_ROW_SENTINEL" }]
+            },
+            "top_cards": [],
+            "service_cards": []
+        })),
+        snapshot: Some(json!({
+            "active_agent_budget": { "agents": [{ "agent_scope": "provider-sentinel" }] },
+            "token_budget_report": {
+                "token_budget_report": {
+                    "current_session": { "total_saved_tokens": 12345 }
+                }
+            }
+        })),
+        ..ObserveCache::default()
+    };
+    let state = test_observe_state(cache);
+    let payload = cached_dashboard_payload(&state)
+        .await
+        .expect("provider-neutral cached dashboard payload");
+
+    assert_eq!(payload["hero_cards"], json!([]));
+    assert!(payload["client_budget_live"].is_null());
+    assert_eq!(payload["headline"]["token_title"], "Показатели токенов");
+    assert_eq!(payload["headline"]["token_value"], "обновляются по запросу");
+    assert_eq!(payload["headline"]["token_scope"], "отдельная аналитика");
+    let serialized = serde_json::to_string(&payload).expect("serialize generic dashboard");
+    assert!(!serialized.contains("provider-sentinel"));
+    assert!(!serialized.contains("12345"));
+    assert!(!serialized.contains("LEGACY_PROVIDER_HEADLINE_SENTINEL"));
+    assert!(!serialized.contains("LEGACY_PROVIDER_HERO_SENTINEL"));
+    assert!(!serialized.contains("LEGACY_PROVIDER_ROW_SENTINEL"));
 }
 
 #[tokio::test]
@@ -1204,14 +1190,14 @@ fn legacy_active_agent_payload_matches_live_summary_bundle_on_same_snapshot() {
     )
     .expect("live summary payload");
 
-    assert_eq!(
-        legacy_payload["card"]["value"].as_str(),
-        live_summary["active_agent_card"]["value"].as_str()
+    assert!(legacy_payload["card"].is_object());
+    assert!(legacy_payload["card"]["agent_blocks"].is_array());
+    assert!(
+        legacy_payload["card"]["agent_blocks"][0]
+            .get("agent_scope")
+            .is_none()
     );
-    assert_eq!(
-        legacy_payload["card"]["agent_blocks"],
-        live_summary["active_agent_card"]["agent_blocks"]
-    );
+    assert!(live_summary["active_agent_card"].is_null());
 }
 
 #[test]
@@ -1260,50 +1246,8 @@ fn host_current_thread_control_window_targeting_denies_ambiguous_multi_window_st
 }
 
 #[test]
-fn prometheus_token_rollups_export_verified_values_by_default() {
+fn prometheus_core_metrics_exclude_tokenomics_rollups() {
     let snapshot = json!({
-        "latest_token_benchmark": {
-            "token_benchmark": {
-                "naive_scope": { "token_count": 100.0 },
-                "context_pack": { "token_count": 20.0 },
-                "savings": {
-                    "saved_tokens": 80.0,
-                    "savings_factor": 5.0,
-                    "savings_percent": 80.0
-                }
-            }
-        },
-        "token_budget_report": {
-            "token_budget_report": {
-                "current_session": {
-                    "verified_effective_saved_tokens": 60.0,
-                    "verified_effective_savings_pct": 75.0,
-                    "total_saved_tokens": 90.0,
-                    "savings_percent": 90.0,
-                    "quality_ok_rate": 70.0,
-                    "fallback_rate": 20.0,
-                    "answer_like_rate": 50.0
-                },
-                "rolling_window": {
-                    "verified_effective_saved_tokens": 120.0,
-                    "verified_effective_savings_pct": 66.0,
-                    "total_saved_tokens": 180.0,
-                    "savings_percent": 88.0,
-                    "quality_ok_rate": 80.0,
-                    "fallback_rate": 10.0,
-                    "answer_like_rate": 40.0
-                },
-                "lifetime": {
-                    "verified_effective_saved_tokens": 240.0,
-                    "verified_effective_savings_pct": 55.0,
-                    "total_saved_tokens": 300.0,
-                    "savings_percent": 77.0,
-                    "quality_ok_rate": 90.0,
-                    "fallback_rate": 5.0,
-                    "answer_like_rate": 35.0
-                }
-            }
-        },
         "sla": {
             "summary": {
                 "pass": 1.0,
@@ -1329,193 +1273,34 @@ fn prometheus_token_rollups_export_verified_values_by_default() {
                 "recovered_useful": 7.0,
                 "fail_closed": 2.0
             }
+        },
+        "token_budget_report": {
+            "token_budget_report": {
+                "current_session": {
+                    "latency_slices": [{
+                        "state": "hot",
+                        "current_latency_ms": 98123.0,
+                        "p50_latency_ms": 98124.0,
+                        "p95_latency_ms": 98125.0,
+                        "p99_latency_ms": 98126.0,
+                        "max_latency_ms": 98127.0,
+                        "sample_count": 98128.0
+                    }]
+                }
+            }
         }
     });
 
     let output = render_prometheus_metrics(&snapshot);
-    assert!(output.contains("amai_tokens_saved_session_total 60"));
-    assert!(output.contains("amai_tokens_savings_percent_window 66"));
-    assert!(output.contains("amai_tokens_raw_saved_session_total 90"));
-    assert!(output.contains("amai_tokens_quality_ok_rate_lifetime 90"));
-    assert!(output.contains("amai_tokens_answer_like_rate_window 40"));
+    assert!(!output.contains("amai_tokens_"));
+    assert!(!output.contains("amai_retrieval_live_"));
+    assert!(!output.contains("98123"));
     assert!(output.contains("amai_degradation_unknown_total 9"));
     assert!(output.contains("amai_degradation_fail_closed_total 5"));
     assert!(output.contains("amai_degradation_graceful_fallback_total 6"));
     assert!(output.contains("amai_continuity_verified_probes_total 9"));
     assert!(output.contains("amai_continuity_recovered_useful_total 7"));
     assert!(output.contains("amai_continuity_fail_closed_total 2"));
-}
-
-#[test]
-fn merge_thread_bound_snapshot_preserves_full_dashboard_thresholds() {
-    let base_snapshot = json!({
-        "thresholds": {
-            "dashboard": {
-                "timing_format": {
-                    "switch_to_nanoseconds_below_ms": 0.001
-                }
-            }
-        },
-        "sla": {
-            "summary": {
-                "critical": 0
-            }
-        },
-        "token_budget_report": {
-            "token_budget_report": {
-                "headline": {
-                    "title": "Burn guard: экономия",
-                    "value_percent": 42.0
-                },
-                "current_session": {
-                    "savings_percent": 25.0
-                },
-                "rolling_window": {
-                    "verified_effective_saved_tokens": 7154
-                },
-                "lifetime": {
-                    "verified_effective_saved_tokens": 13844711
-                },
-                "statement_previews": {
-                    "current_session": {
-                        "client_limit_meter_alignment": {
-                            "alignment_state": "same_meter_equivalent"
-                        }
-                    },
-                    "rolling_window": {
-                        "scope_label": "окно"
-                    },
-                    "lifetime": {
-                        "scope_label": "всё время"
-                    }
-                }
-            }
-        },
-        "latest_repo_working_state_restore": {
-            "working_state_restore": {
-                "current_goal": "full snapshot"
-            }
-        }
-    });
-    let thread_bound_snapshot = json!({
-        "token_budget_report": {
-            "token_budget_report": {
-                "surface": "dashboard_current_session_budget_only",
-                "current_session": {
-                    "savings_percent": 70.0
-                },
-                "statement_previews": {
-                    "current_session": {
-                        "client_limit_meter_alignment": {
-                            "alignment_state": "same_meter_equivalent"
-                        }
-                    }
-                }
-            }
-        },
-        "latest_repo_working_state_restore": {
-            "working_state_restore": {
-                "current_goal": "thread bound snapshot"
-            }
-        }
-    });
-
-    let merged = merge_thread_bound_client_budget_snapshot_into_base_snapshot(
-        &base_snapshot,
-        &thread_bound_snapshot,
-    );
-
-    assert_eq!(
-        merged["thresholds"]["dashboard"]["timing_format"]["switch_to_nanoseconds_below_ms"]
-            .as_f64(),
-        Some(0.001)
-    );
-    assert_eq!(merged["sla"]["summary"]["critical"].as_u64(), Some(0));
-    assert_eq!(
-        merged["token_budget_report"]["token_budget_report"]["current_session"]["savings_percent"]
-            .as_f64(),
-        Some(70.0)
-    );
-    assert_eq!(
-        merged["token_budget_report"]["token_budget_report"]["headline"]["value_percent"].as_f64(),
-        Some(42.0)
-    );
-    assert_eq!(
-            merged["token_budget_report"]["token_budget_report"]["rolling_window"]
-                ["verified_effective_saved_tokens"]
-                .as_i64(),
-            Some(7154)
-        );
-    assert_eq!(
-            merged["token_budget_report"]["token_budget_report"]["lifetime"]
-                ["verified_effective_saved_tokens"]
-                .as_i64(),
-            Some(13844711)
-        );
-    assert_eq!(
-            merged["token_budget_report"]["token_budget_report"]["statement_previews"]
-                ["rolling_window"]["scope_label"]
-                .as_str(),
-            Some("окно")
-        );
-    assert_eq!(
-            merged["token_budget_report"]["token_budget_report"]["statement_previews"]["lifetime"]
-                ["scope_label"]
-                .as_str(),
-            Some("всё время")
-        );
-    assert_eq!(
-        merged["latest_repo_working_state_restore"]["working_state_restore"]["current_goal"]
-            .as_str(),
-        Some("thread bound snapshot")
-    );
-}
-
-#[test]
-fn overlay_live_active_agent_surfaces_replaces_cached_agent_card_data() {
-    let snapshot = json!({
-        "agent_scope_activity": {
-            "active_now_scopes": []
-        },
-        "active_agent_budget": {
-            "agents": [
-                {
-                    "agent_label": "Amai",
-                    "personal_client_limit": {
-                        "value_text": "основное окно остаётся 44.00%, расширенное окно остаётся 23.00%"
-                    }
-                }
-            ]
-        }
-    });
-
-    let merged = super::overlay_live_active_agent_surfaces(
-        snapshot,
-        json!({
-            "active_now_scopes": [
-                { "owner_thread_id": "thread-amai" }
-            ]
-        }),
-        json!({
-            "agents": [
-                {
-                    "agent_label": "Amai",
-                    "personal_client_limit": {
-                        "value_text": "основное окно остаётся 42.00%, расширенное окно остаётся 22.00%"
-                    }
-                }
-            ]
-        }),
-    );
-
-    assert_eq!(
-        merged["active_agent_budget"]["agents"][0]["personal_client_limit"]["value_text"].as_str(),
-        Some("основное окно остаётся 42.00%, расширенное окно остаётся 22.00%")
-    );
-    assert_eq!(
-        merged["agent_scope_activity"]["active_now_scopes"][0]["owner_thread_id"].as_str(),
-        Some("thread-amai")
-    );
 }
 
 #[test]

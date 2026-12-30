@@ -15,7 +15,8 @@ pub async fn bootstrap_stack(cfg: &AppConfig) -> Result<()> {
 
     let qdrant_client = retry_async("qdrant bootstrap", 30, Duration::from_secs(2), || async {
         let client = qdrant::connect(cfg)?;
-        qdrant::bootstrap_collections(&client, cfg).await?;
+        let mut alias_lock_db = postgres::connect_admin(cfg).await?;
+        qdrant::bootstrap_collections(&client, cfg, &mut alias_lock_db).await?;
         Ok(client)
     })
     .await?;

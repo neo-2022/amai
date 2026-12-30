@@ -147,19 +147,6 @@ struct InstallMetricsSummary {
     retrieval_cold_p95_ms: Option<f64>,
     load_hot_qps: Option<f64>,
     parser_coverage_ratio: Option<f64>,
-    token_savings_percent: Option<f64>,
-    token_savings_factor: Option<f64>,
-    token_saved_session_total: Option<u64>,
-    token_saved_window_total: Option<u64>,
-    token_saved_lifetime_total: Option<u64>,
-    token_savings_percent_session: Option<f64>,
-    token_savings_percent_window: Option<f64>,
-    token_savings_percent_lifetime: Option<f64>,
-    token_window_label: Option<String>,
-    token_headline_title: Option<String>,
-    token_headline_value_percent: Option<f64>,
-    token_headline_saved_tokens: Option<i64>,
-    token_headline_scope_label: Option<String>,
     latest_retrieval_included_reasons: Option<String>,
     latest_retrieval_excluded_reasons: Option<String>,
 }
@@ -903,53 +890,6 @@ pub async fn run(args: &BootstrapOnboardingArgs) -> Result<()> {
                     "- Parser coverage: {}",
                     format_ratio_percent(metrics.parser_coverage_ratio)
                 );
-                println!(
-                    "- Token savings: {} ({})",
-                    format_percent_value(metrics.token_savings_percent),
-                    format_factor(metrics.token_savings_factor)
-                );
-                if metrics.token_headline_title.is_some()
-                    || metrics.token_headline_value_percent.is_some()
-                    || metrics.token_headline_saved_tokens.is_some()
-                {
-                    println!(
-                        "- Главный KPI по токенам: {} — {} и {} токенов ({})",
-                        metrics
-                            .token_headline_title
-                            .as_deref()
-                            .unwrap_or("ещё нет данных"),
-                        format_percent_value(metrics.token_headline_value_percent),
-                        format_i64(metrics.token_headline_saved_tokens),
-                        metrics
-                            .token_headline_scope_label
-                            .as_deref()
-                            .unwrap_or("рабочее окно")
-                    );
-                }
-                if metrics.token_saved_session_total.is_some()
-                    || metrics.token_saved_window_total.is_some()
-                    || metrics.token_saved_lifetime_total.is_some()
-                {
-                    println!(
-                        "- Сэкономлено токенов за текущую сессию: {} ({})",
-                        format_u64(metrics.token_saved_session_total),
-                        format_percent_value(metrics.token_savings_percent_session)
-                    );
-                    println!(
-                        "- Сэкономлено токенов за {}: {} ({})",
-                        metrics
-                            .token_window_label
-                            .as_deref()
-                            .unwrap_or("текущее окно"),
-                        format_u64(metrics.token_saved_window_total),
-                        format_percent_value(metrics.token_savings_percent_window)
-                    );
-                    println!(
-                        "- Сэкономлено токенов за всё время: {} ({})",
-                        format_u64(metrics.token_saved_lifetime_total),
-                        format_percent_value(metrics.token_savings_percent_lifetime)
-                    );
-                }
                 if let Some(value) = &metrics.latest_retrieval_included_reasons {
                     println!("- Почему последний собранный контекст что-то включил: {value}");
                 }
@@ -2029,6 +1969,9 @@ pub(crate) fn inspect_startup_artifacts(repo_root: &Path) -> Result<Option<Start
         let instruction_references_required_summary_fields =
             content.contains("required_summary_fields");
         let instruction_references_restored_obligations = content.contains("restored_obligations");
+        let graph_fields_marked_shadow_only = content.contains("shadow/operator-only")
+            && content.contains("не ожидай их в model-visible startup summary")
+            && content.contains("snapshot-consistency gates");
         (
             Some(content.contains(&format!(
                 "startup_contract_sha256 = \"{expected_contract_sha}\""
@@ -2073,26 +2016,10 @@ pub(crate) fn inspect_startup_artifacts(repo_root: &Path) -> Result<Option<Start
                 content.contains("он должен нести `continuity_startup_summary`")
                     || content.contains("он обязан нести `continuity_startup_summary`"),
             ),
-            Some(
-                content.contains("project_task_tree")
-                    || instruction_references_required_summary_fields
-                    || instruction_references_restored_obligations,
-            ),
-            Some(
-                content.contains("project_task_tree_summary")
-                    || instruction_references_required_summary_fields
-                    || instruction_references_restored_obligations,
-            ),
-            Some(
-                content.contains("project_task_ledger")
-                    || instruction_references_required_summary_fields
-                    || instruction_references_restored_obligations,
-            ),
-            Some(
-                content.contains("project_task_ledger_summary")
-                    || instruction_references_required_summary_fields
-                    || instruction_references_restored_obligations,
-            ),
+            Some(graph_fields_marked_shadow_only && content.contains("project_task_tree")),
+            Some(graph_fields_marked_shadow_only && content.contains("project_task_tree_summary")),
+            Some(graph_fields_marked_shadow_only && content.contains("project_task_ledger")),
+            Some(graph_fields_marked_shadow_only && content.contains("project_task_ledger_summary")),
             Some(content.contains("startup_execution_gate")),
             Some(content.contains("continuity_startup_state.sh --repo-root")),
             Some(
@@ -2674,48 +2601,6 @@ async fn collect_install_metrics_summary(cfg: &config::AppConfig) -> Result<Inst
         load_hot_qps: snapshot["latest_retrieval_load_hot"]["load_verification"]["qps"].as_f64(),
         parser_coverage_ratio:
             snapshot["latest_index_project"]["index_project"]["parser_coverage_ratio"].as_f64(),
-        token_savings_percent:
-            snapshot["latest_token_benchmark"]["token_benchmark"]["savings"]["savings_percent"]
-                .as_f64(),
-        token_savings_factor:
-            snapshot["latest_token_benchmark"]["token_benchmark"]["savings"]["savings_factor"]
-                .as_f64(),
-        token_saved_session_total: snapshot["token_budget_report"]["token_budget_report"]
-            ["current_session"]["total_saved_tokens"]
-            .as_u64(),
-        token_saved_window_total: snapshot["token_budget_report"]["token_budget_report"]
-            ["rolling_window"]["total_saved_tokens"]
-            .as_u64(),
-        token_saved_lifetime_total: snapshot["token_budget_report"]["token_budget_report"]
-            ["lifetime"]["total_saved_tokens"]
-            .as_u64(),
-        token_savings_percent_session: snapshot["token_budget_report"]["token_budget_report"]
-            ["current_session"]["savings_percent"]
-            .as_f64(),
-        token_savings_percent_window: snapshot["token_budget_report"]["token_budget_report"]
-            ["rolling_window"]["savings_percent"]
-            .as_f64(),
-        token_savings_percent_lifetime: snapshot["token_budget_report"]["token_budget_report"]
-            ["lifetime"]["savings_percent"]
-            .as_f64(),
-        token_window_label: snapshot["token_budget_report"]["token_budget_report"]["profile"]
-            ["rolling_window_hours"]
-            .as_u64()
-            .map(|hours| format!("{hours} ч")),
-        token_headline_title: snapshot["token_budget_report"]["token_budget_report"]["headline"]
-            ["title"]
-            .as_str()
-            .map(ToOwned::to_owned),
-        token_headline_value_percent: snapshot["token_budget_report"]["token_budget_report"]
-            ["headline"]["value_percent"]
-            .as_f64(),
-        token_headline_saved_tokens: snapshot["token_budget_report"]["token_budget_report"]
-            ["headline"]["saved_tokens"]
-            .as_i64(),
-        token_headline_scope_label: snapshot["token_budget_report"]["token_budget_report"]
-            ["headline"]["scope_label"]
-            .as_str()
-            .map(ToOwned::to_owned),
         latest_retrieval_included_reasons: working_state_reason_summary(
             &snapshot,
             "included_reasons_summary",
@@ -2819,8 +2704,6 @@ fn has_post_install_runtime_metrics(metrics: &InstallMetricsSummary) -> bool {
     metrics.retrieval_hot_p95_ms.is_some()
         || metrics.retrieval_cold_p95_ms.is_some()
         || metrics.load_hot_qps.is_some()
-        || metrics.token_savings_percent.is_some()
-        || metrics.token_saved_lifetime_total.is_some()
 }
 
 fn format_ms(value: Option<f64>) -> String {
@@ -2832,12 +2715,6 @@ fn format_ms(value: Option<f64>) -> String {
 fn format_ratio_percent(value: Option<f64>) -> String {
     value
         .map(|number| format!("{:.2}%", number * 100.0))
-        .unwrap_or_else(|| "ещё нет данных".to_string())
-}
-
-fn format_percent_value(value: Option<f64>) -> String {
-    value
-        .map(|number| format!("{number:.2}%"))
         .unwrap_or_else(|| "ещё нет данных".to_string())
 }
 
@@ -2859,21 +2736,9 @@ fn format_u64(value: Option<u64>) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn format_i64(value: Option<i64>) -> String {
-    value
-        .map(|number| number.to_string())
-        .unwrap_or_else(|| "?".to_string())
-}
-
 fn format_qps(value: Option<f64>) -> String {
     value
         .map(|number| format!("{number:.2} qps"))
-        .unwrap_or_else(|| "ещё нет данных".to_string())
-}
-
-fn format_factor(value: Option<f64>) -> String {
-    value
-        .map(|number| format!("{number:.2}x меньше токенов"))
         .unwrap_or_else(|| "ещё нет данных".to_string())
 }
 
@@ -7348,10 +7213,10 @@ fn render_startup_instruction_body(
             "3. После startup проверь runtime artifact `{runtime_state_relative_path}`: `workspace_runtime_state_artifact_version` должен быть `{runtime_state_artifact_version}`, его пишет `{runtime_state_written_by_tool}`, он обязан нести `{runtime_state_source_summary_field}`. Fallback: `{startup_state_fallback_shell_command} --repo-root \"{repo_root_display}\" --json`. Stale-success guard (`detect_after_any_success = {stale_success_detect_after_any_success_text}`, `local_cli_unavailable_blocks_report = {stale_success_local_cli_unavailable_blocks_report_text}`, `local_cli_success_replaces_stale_mcp_success = {stale_success_replaces_mcp_success_text}`): при SHA/`agent_workflow_guard`/`workflow_promotion_state`/event-match/`gate_semantics_consistent` drift = `stale_embedded_mcp_session`; use local payload in the same session and не требуй reconnect как нормальный шаг. Reconnect helper остаётся только diagnostic fallback для повторного transport/runtime failure."
         ),
         format!(
-            "4. В runtime artifact смотри только `{startup_execution_gate_field}`, `{resume_state_field}`, `{resume_contract_field}`, `{resume_obligation_field}`, `{startup_next_action_field}`, `{active_lease_field}`. Restore бери из `required_summary_fields`, obligations из `restored_obligations`. Fail-closed, если `{gate_semantics_consistent_field} != true` (`gate_semantics_consistent_true_required = {gate_semantics_consistent_true_required_text}`), `{startup_execution_gate_field}.{gate_must_follow_field} != true`, `{startup_execution_gate_field}.{gate_unrelated_work_allowed_field} != false`, `{startup_execution_gate_field}.{gate_prompt_read_field} != true` или `{startup_execution_gate_field}.{gate_no_silent_drop_field} != true`."
+            "4. В runtime artifact смотри только `{startup_execution_gate_field}`, `{resume_state_field}`, `{resume_contract_field}`, `{resume_obligation_field}`, `{startup_next_action_field}`, `{active_lease_field}`. Публичные поля бери из `required_summary_fields`, obligations из `restored_obligations`; приватные runtime-only refs/status бери только из `runtime_state_artifact.private_runtime_summary_fields` (они не входят в public MCP summary). Fail-closed, если `{gate_semantics_consistent_field} != true` (`gate_semantics_consistent_true_required = {gate_semantics_consistent_true_required_text}`), `{startup_execution_gate_field}.{gate_must_follow_field} != true`, `{startup_execution_gate_field}.{gate_unrelated_work_allowed_field} != false`, `{startup_execution_gate_field}.{gate_prompt_read_field} != true` или `{startup_execution_gate_field}.{gate_no_silent_drop_field} != true`."
         ),
         format!(
-            "5. Resume law: если `{startup_execution_gate_field}.{gate_required_action_kind_field} == \"{required_action_kind}\"`, `{startup_next_action_field}.action_kind == \"{required_action_kind}\"` (`must_resume_required_return_task_before_unrelated_work = {must_resume_before_unrelated_text}`) или `{active_lease_field}.{active_lease_owner_state_field} == \"{previous_session_owner_value}\"` (`previous_session_owner_must_follow_startup_next_action = {previous_session_owner_must_follow_startup_next_action_text}`), follow startup_next_action first. `no_silent_drop = {no_silent_drop_text}`. Для resume смотри `execctl_active_lease_summary`, `required_return_task`, `required_task_set`, `required_task_set_summary`, `project_task_tree`, `project_task_tree_summary`, `project_task_ledger`, `project_task_ledger_summary`."
+            "5. Resume law: если `{startup_execution_gate_field}.{gate_required_action_kind_field} == \"{required_action_kind}\"`, `{startup_next_action_field}.action_kind == \"{required_action_kind}\"` (`must_resume_required_return_task_before_unrelated_work = {must_resume_before_unrelated_text}`) или `{active_lease_field}.{active_lease_owner_state_field} == \"{previous_session_owner_value}\"` (`previous_session_owner_must_follow_startup_next_action = {previous_session_owner_must_follow_startup_next_action_text}`), follow startup_next_action first. `no_silent_drop = {no_silent_drop_text}`. Для resume смотри только machine-readable ExecCtl поля: `execctl_active_lease_summary`, `required_return_task`, `required_task_set`, `required_task_set_summary`, `startup_next_action` и gate. Graph fields (`project_task_tree`, `project_task_tree_summary`, `project_task_ledger`, `project_task_ledger_summary`, `task_graph_projection_validation`) остаются shadow/operator-only до прохождения principal/ACL и snapshot-consistency gates; не ожидай их в model-visible startup summary или persisted runtime artifact."
         ),
         "5a. Если пользователь явно переключил задачу, это новый active workline немедленно: сначала materialize `continuity_handoff` для новой линии, затем продолжай только от неё; старую незавершённую линию, если она ещё не закрыта, паркуй в `pending_return_queue`, не продолжай её по инерции и не проси пользователя повторять указание."
             .to_string(),
@@ -7443,7 +7308,8 @@ fn render_startup_agent_contract_artifact(
             "gate_semantics_consistent_field": contract["runtime_state_artifact"]["gate_semantics_consistent_field"].clone(),
             "written_by_tool": contract["runtime_state_artifact"]["written_by_tool"].clone(),
             "inspection_fallback_cli_command": contract["runtime_state_artifact"]["inspection_fallback_cli"]["command"].clone(),
-            "inspection_fallback_cli_shell_command": contract["runtime_state_artifact"]["inspection_fallback_cli"]["shell_command"].clone()
+            "inspection_fallback_cli_shell_command": contract["runtime_state_artifact"]["inspection_fallback_cli"]["shell_command"].clone(),
+            "private_runtime_summary_fields": contract["runtime_state_artifact"]["private_runtime_summary_fields"].clone()
         },
         "agent_workflow_guard": contract["agent_workflow_guard"].clone(),
         "required_summary_fields": contract["required_summary_fields"].clone(),
@@ -9593,7 +9459,7 @@ AMI_DEFAULT_RETRIEVAL_MODE=local_strict
         );
         assert_eq!(
             payload["startup_contract"]["contract_version"],
-            json!("continuity-startup-contract-v20")
+            json!("continuity-startup-contract-v22")
         );
         assert_eq!(
             payload["startup_contract"]["tool_runtime_reconcile"]["error_class"],

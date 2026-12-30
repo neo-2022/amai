@@ -390,6 +390,11 @@ impl Drop for AdvisoryLock {
 }
 
 pub(crate) fn lock_nonblocking(path: &Path) -> Result<AdvisoryLock> {
+    try_lock_nonblocking(path)?
+        .ok_or_else(|| anyhow!("advisory lock is already held: {}", path.display()))
+}
+
+pub(crate) fn try_lock_nonblocking(path: &Path) -> Result<Option<AdvisoryLock>> {
     #[cfg(not(unix))]
     {
         let _ = path;
@@ -461,6 +466,12 @@ pub(crate) fn lock_nonblocking(path: &Path) -> Result<AdvisoryLock> {
         if read_result.is_err() || line != format!("LOCKED{}", char::from(10)) {
             child.stdin.take();
             let status = child.wait().ok();
+            if status
+                .as_ref()
+                .is_some_and(|status| status.code() == Some(1))
+            {
+                return Ok(None);
+            }
             bail!(
                 "failed to acquire advisory lock {} (flock status: {:?})",
                 lock_path.display(),
@@ -471,10 +482,10 @@ pub(crate) fn lock_nonblocking(path: &Path) -> Result<AdvisoryLock> {
             .stdin
             .take()
             .ok_or_else(|| anyhow!("flock lock lifetime pipe is unavailable"))?;
-        Ok(AdvisoryLock {
+        Ok(Some(AdvisoryLock {
             child,
             stdin: Some(stdin),
-        })
+        }))
     }
 }
 
@@ -605,7 +616,14 @@ mod tests {
             lock_nonblocking(&path).is_err(),
             "second lock must fail closed"
         );
+        assert!(
+            try_lock_nonblocking(&path)
+                .expect("contention is not a lock-system error")
+                .is_none(),
+            "nonblocking try-lock must distinguish ordinary contention from lock failure"
+        );
         drop(first);
+        assert!(try_lock_nonblocking(&path).unwrap().is_some());
         let second = lock_nonblocking(&path).expect("lock released on drop");
         drop(second);
         fs::remove_dir_all(&temp).ok();

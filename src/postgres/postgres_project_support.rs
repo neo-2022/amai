@@ -189,6 +189,39 @@ pub(super) async fn ensure_app_role(client: &Client, cfg: &AppConfig) -> Result<
             ELSE
                 ALTER ROLE {user} LOGIN PASSWORD {password};
             END IF;
+            ALTER ROLE {user}
+                LOGIN
+                PASSWORD {password}
+                NOSUPERUSER
+                NOCREATEDB
+                NOCREATEROLE
+                NOREPLICATION
+                NOBYPASSRLS
+                NOINHERIT;
+        END
+        $$;
+
+        DO $$
+        DECLARE membership_row record;
+        BEGIN
+            FOR membership_row IN
+                SELECT granted_role.rolname
+                FROM pg_auth_members membership
+                INNER JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+                INNER JOIN pg_roles member_role ON member_role.oid = membership.member
+                WHERE member_role.rolname = '{raw_user}'
+            LOOP
+                EXECUTE format('REVOKE %I FROM %I', membership_row.rolname, '{raw_user}');
+            END LOOP;
+            FOR membership_row IN
+                SELECT member_role.rolname
+                FROM pg_auth_members membership
+                INNER JOIN pg_roles member_role ON member_role.oid = membership.member
+                INNER JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+                WHERE granted_role.rolname = '{raw_user}'
+            LOOP
+                EXECUTE format('REVOKE %I FROM %I', '{raw_user}', membership_row.rolname);
+            END LOOP;
         END
         $$;
 
@@ -209,6 +242,568 @@ pub(super) async fn ensure_app_role(client: &Client, cfg: &AppConfig) -> Result<
         .batch_execute(&role_sql)
         .await
         .context("failed to create/grant app role")?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_indexer_writer_role(
+    client: &Client,
+    database_name: &str,
+    role_name: &str,
+    role_password: &str,
+) -> Result<()> {
+    let user = sql_ident(role_name)?;
+    let db = sql_ident(database_name)?;
+    let password = sql_literal(role_password);
+    let role_sql = format!(
+        r#"
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{raw_user}') THEN
+                CREATE ROLE {user} LOGIN PASSWORD {password};
+            END IF;
+            ALTER ROLE {user}
+                LOGIN
+                PASSWORD {password}
+                NOSUPERUSER
+                NOCREATEDB
+                NOCREATEROLE
+                NOREPLICATION
+                NOBYPASSRLS
+                NOINHERIT;
+        END
+        $$;
+
+        DO $$
+        DECLARE membership_row record;
+        BEGIN
+            FOR membership_row IN
+                SELECT granted_role.rolname
+                FROM pg_auth_members membership
+                INNER JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+                INNER JOIN pg_roles member_role ON member_role.oid = membership.member
+                WHERE member_role.rolname = '{raw_user}'
+            LOOP
+                EXECUTE format('REVOKE %I FROM %I', membership_row.rolname, '{raw_user}');
+            END LOOP;
+            FOR membership_row IN
+                SELECT member_role.rolname
+                FROM pg_auth_members membership
+                INNER JOIN pg_roles member_role ON member_role.oid = membership.member
+                INNER JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+                WHERE granted_role.rolname = '{raw_user}'
+            LOOP
+                EXECUTE format('REVOKE %I FROM %I', '{raw_user}', membership_row.rolname);
+            END LOOP;
+        END
+        $$;
+
+        REVOKE ALL PRIVILEGES ON DATABASE {db} FROM {user};
+        GRANT CONNECT ON DATABASE {db} TO {user};
+        REVOKE ALL PRIVILEGES ON SCHEMA ami FROM {user};
+        GRANT USAGE ON SCHEMA ami TO {user};
+        REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ami FROM {user};
+        REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ami FROM {user};
+        ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM {user};
+        ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM {user};
+        ALTER DEFAULT PRIVILEGES IN SCHEMA ami REVOKE ALL ON TABLES FROM {user};
+        ALTER DEFAULT PRIVILEGES IN SCHEMA ami REVOKE ALL ON SEQUENCES FROM {user};
+        DO $$
+        DECLARE default_acl_row record;
+        BEGIN
+            FOR default_acl_row IN
+                SELECT owner_role.rolname AS owner_name,
+                       schema_name.nspname AS schema_name,
+                       defaults.defaclobjtype
+                FROM pg_default_acl defaults
+                INNER JOIN pg_roles owner_role ON owner_role.oid = defaults.defaclrole
+                LEFT JOIN pg_namespace schema_name ON schema_name.oid = defaults.defaclnamespace
+                CROSS JOIN LATERAL aclexplode(COALESCE(defaults.defaclacl, '{{}}'::aclitem[])) acl
+                WHERE acl.grantee = (SELECT oid FROM pg_roles WHERE rolname = '{raw_user}')
+                  AND defaults.defaclobjtype IN ('r', 'S')
+                  AND (defaults.defaclnamespace = 0 OR schema_name.nspname = 'ami')
+            LOOP
+                IF default_acl_row.schema_name IS NULL THEN
+                    EXECUTE format(
+                        'ALTER DEFAULT PRIVILEGES FOR ROLE %I REVOKE ALL ON %s FROM %I',
+                        default_acl_row.owner_name,
+                        CASE WHEN default_acl_row.defaclobjtype = 'r' THEN 'TABLES' ELSE 'SEQUENCES' END,
+                        '{raw_user}'
+                    );
+                ELSE
+                    EXECUTE format(
+                        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON %s FROM %I',
+                        default_acl_row.owner_name,
+                        default_acl_row.schema_name,
+                        CASE WHEN default_acl_row.defaclobjtype = 'r' THEN 'TABLES' ELSE 'SEQUENCES' END,
+                        '{raw_user}'
+                    );
+                END IF;
+            END LOOP;
+        END
+        $$;
+        DO $$
+        DECLARE grant_row record;
+        BEGIN
+            FOR grant_row IN
+                SELECT table_schema, table_name, column_name, privilege_type
+                FROM information_schema.column_privileges
+                WHERE table_schema = 'ami' AND grantee = '{raw_user}'
+            LOOP
+                IF grant_row.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
+                    EXECUTE format(
+                        'REVOKE %s (%I) ON TABLE %I.%I FROM %I',
+                        grant_row.privilege_type,
+                        grant_row.column_name,
+                        grant_row.table_schema,
+                        grant_row.table_name,
+                        '{raw_user}'
+                    );
+                END IF;
+            END LOOP;
+        END
+        $$;
+        GRANT SELECT ON ami.projects TO {user};
+        GRANT UPDATE (updated_at) ON ami.projects TO {user};
+        GRANT SELECT, INSERT ON ami.namespaces TO {user};
+        GRANT UPDATE (display_name, retrieval_mode, updated_at) ON ami.namespaces TO {user};
+        GRANT SELECT, INSERT, DELETE ON ami.code_documents TO {user};
+        GRANT UPDATE (
+            project_id, repo_root, absolute_path, language, source_kind,
+            git_commit_sha, file_sha256, line_count, byte_count, content,
+            metrics, structure, imports, exports, diagnostics, metadata, indexed_at
+        ) ON ami.code_documents TO {user};
+        GRANT SELECT, INSERT, DELETE ON ami.code_symbols TO {user};
+        GRANT SELECT, INSERT, DELETE ON ami.code_chunks TO {user};
+        "#,
+        raw_user = role_name.replace(char::from(39), "''"),
+    );
+    client
+        .batch_execute(&role_sql)
+        .await
+        .context("failed to provision least-privilege code-index writer role")?;
+
+    let role_state = client
+        .query_one(
+            r#"
+            SELECT role.rolsuper,
+                   role.rolcreatedb,
+                   role.rolcreaterole,
+                   role.rolreplication,
+                   role.rolbypassrls,
+                   role.rolinherit,
+                   EXISTS (
+                       SELECT 1 FROM pg_auth_members membership
+                       WHERE membership.member = role.oid OR membership.roleid = role.oid
+                   ) AS has_role_memberships,
+                   EXISTS (
+                       SELECT 1 FROM pg_shdepend ownership
+                       WHERE ownership.refclassid = 'pg_authid'::regclass
+                         AND ownership.refobjid = role.oid
+                         AND ownership.deptype = 'o'
+                         AND ownership.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   ) AS owns_database_objects,
+                   EXISTS (
+                       SELECT 1
+                       FROM pg_default_acl defaults
+                       CROSS JOIN LATERAL aclexplode(COALESCE(defaults.defaclacl, '{}'::aclitem[])) acl
+                       WHERE (defaults.defaclnamespace = 0 OR defaults.defaclnamespace = 'ami'::regnamespace)
+                         AND (
+                             acl.grantee = role.oid
+                             OR (
+                                 acl.grantee = 0
+                                 AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'USAGE')
+                             )
+                         )
+                   ) AS has_default_privileges,
+                   role.rolcanlogin
+            FROM pg_roles role
+            WHERE role.rolname = $1
+            "#,
+            &[&role_name],
+        )
+        .await
+        .context("failed to verify least-privilege code-index writer role")?;
+    for index in 0..9 {
+        anyhow::ensure!(
+            !role_state.get::<_, bool>(index),
+            "code-index writer role {role_name} has an unexpected elevated capability, membership or owned object at flag {index}"
+        );
+    }
+    anyhow::ensure!(
+        role_state.get::<_, bool>(9),
+        "code-index writer role {role_name} must be LOGIN-enabled"
+    );
+    Ok(())
+}
+
+const EVIDENCE_TRIGGER_OWNER_ADVISORY_LOCK_KEY: i64 = 0x414d414945564944;
+static EVIDENCE_TRIGGER_OWNER_PROVISIONING_MUTEX: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn ensure_evidence_trigger_owner_role(client: &Client) -> Result<()> {
+    let _process_guard = EVIDENCE_TRIGGER_OWNER_PROVISIONING_MUTEX.lock().await;
+    client
+        .batch_execute(
+            "BEGIN; SET LOCAL statement_timeout = '30s'; SET LOCAL lock_timeout = '10s';",
+        )
+        .await
+        .context("failed to begin serialized evidence-trigger owner reconciliation transaction")?;
+    if let Err(error) = ensure_evidence_trigger_owner_role_in_transaction_locked(client).await {
+        let rollback = client.batch_execute("ROLLBACK").await;
+        if let Err(rollback_error) = rollback {
+            return Err(error).context(format!(
+                "evidence-trigger owner reconciliation failed and rollback also failed: {rollback_error}"
+            ));
+        }
+        return Err(error);
+    }
+    client
+        .batch_execute("COMMIT")
+        .await
+        .context("failed to commit serialized evidence-trigger owner reconciliation transaction")
+}
+
+pub(crate) async fn ensure_evidence_trigger_owner_role_in_transaction(
+    client: &Client,
+) -> Result<()> {
+    let _process_guard = EVIDENCE_TRIGGER_OWNER_PROVISIONING_MUTEX.lock().await;
+    ensure_evidence_trigger_owner_role_in_transaction_locked(client).await
+}
+
+async fn ensure_evidence_trigger_owner_role_in_transaction_locked(client: &Client) -> Result<()> {
+    client
+        .query_one(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&EVIDENCE_TRIGGER_OWNER_ADVISORY_LOCK_KEY],
+        )
+        .await
+        .context("failed to acquire evidence-trigger owner transaction advisory lock")?;
+    const ROLE_NAME: &str = "amai_evidence_trigger_owner";
+    let role = sql_ident(ROLE_NAME)?;
+    let database_name: String = client
+        .query_one("SELECT current_database()", &[])
+        .await
+        .context("failed to identify database for evidence-trigger owner provisioning")?
+        .get(0);
+    let database = sql_ident(&database_name)?;
+    let role_sql = format!(
+        r#"
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{raw_role}') THEN
+                CREATE ROLE {role}
+                    NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+                    NOREPLICATION NOBYPASSRLS NOINHERIT;
+            END IF;
+            ALTER ROLE {role}
+                NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+                NOREPLICATION NOBYPASSRLS NOINHERIT;
+        END
+        $$;
+
+        DO $$
+        DECLARE membership_row record;
+        BEGIN
+            FOR membership_row IN
+                SELECT granted_role.rolname
+                FROM pg_auth_members membership
+                INNER JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+                INNER JOIN pg_roles member_role ON member_role.oid = membership.member
+                WHERE member_role.rolname = '{raw_role}'
+            LOOP
+                EXECUTE format('REVOKE %I FROM %I', membership_row.rolname, '{raw_role}');
+            END LOOP;
+            FOR membership_row IN
+                SELECT member_role.rolname
+                FROM pg_auth_members membership
+                INNER JOIN pg_roles member_role ON member_role.oid = membership.member
+                INNER JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+                WHERE granted_role.rolname = '{raw_role}'
+            LOOP
+                EXECUTE format('REVOKE %I FROM %I', '{raw_role}', membership_row.rolname);
+            END LOOP;
+        END
+        $$;
+
+        REVOKE ALL PRIVILEGES ON DATABASE {database} FROM {role};
+        REVOKE ALL PRIVILEGES ON SCHEMA ami FROM {role};
+        GRANT USAGE ON SCHEMA ami TO {role};
+        REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ami FROM {role};
+        REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ami FROM {role};
+        REVOKE ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA ami FROM {role};
+        ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM {role};
+        ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM {role};
+        ALTER DEFAULT PRIVILEGES IN SCHEMA ami REVOKE ALL ON TABLES FROM {role};
+        ALTER DEFAULT PRIVILEGES IN SCHEMA ami REVOKE ALL ON SEQUENCES FROM {role};
+
+        DO $$
+        DECLARE default_acl_row record;
+        BEGIN
+            FOR default_acl_row IN
+                SELECT owner_role.rolname AS owner_name,
+                       schema_name.nspname AS schema_name,
+                       defaults.defaclobjtype
+                FROM pg_default_acl defaults
+                INNER JOIN pg_roles owner_role ON owner_role.oid = defaults.defaclrole
+                LEFT JOIN pg_namespace schema_name ON schema_name.oid = defaults.defaclnamespace
+                CROSS JOIN LATERAL aclexplode(COALESCE(defaults.defaclacl, '{{}}'::aclitem[])) acl
+                WHERE acl.grantee = (SELECT oid FROM pg_roles WHERE rolname = '{raw_role}')
+                  AND defaults.defaclobjtype IN ('r', 'S')
+                  AND (defaults.defaclnamespace = 0 OR schema_name.nspname = 'ami')
+            LOOP
+                IF default_acl_row.schema_name IS NULL THEN
+                    EXECUTE format(
+                        'ALTER DEFAULT PRIVILEGES FOR ROLE %I REVOKE ALL ON %s FROM %I',
+                        default_acl_row.owner_name,
+                        CASE WHEN default_acl_row.defaclobjtype = 'r' THEN 'TABLES' ELSE 'SEQUENCES' END,
+                        '{raw_role}'
+                    );
+                ELSE
+                    EXECUTE format(
+                        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON %s FROM %I',
+                        default_acl_row.owner_name,
+                        default_acl_row.schema_name,
+                        CASE WHEN default_acl_row.defaclobjtype = 'r' THEN 'TABLES' ELSE 'SEQUENCES' END,
+                        '{raw_role}'
+                    );
+                END IF;
+            END LOOP;
+        END
+        $$;
+
+        DO $$
+        DECLARE grant_row record;
+        BEGIN
+            FOR grant_row IN
+                SELECT table_schema, table_name, column_name, privilege_type
+                FROM information_schema.column_privileges
+                WHERE grantee = '{raw_role}'
+            LOOP
+                IF grant_row.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
+                    EXECUTE format(
+                        'REVOKE %s (%I) ON TABLE %I.%I FROM %I',
+                        grant_row.privilege_type,
+                        grant_row.column_name,
+                        grant_row.table_schema,
+                        grant_row.table_name,
+                        '{raw_role}'
+                    );
+                END IF;
+            END LOOP;
+        END
+        $$;
+
+        GRANT SELECT ON
+            ami.projects,
+            ami.namespaces,
+            ami.memory_items,
+            ami.memory_provenance,
+            ami.code_documents,
+            ami.code_symbols,
+            ami.task_nodes,
+            ami.evidence_nodes,
+            ami.task_evidence_edges,
+            ami.task_evidence_edge_events,
+            ami.evidence_nodes_currentness,
+            ami.task_evidence_edges_currentness
+        TO {role};
+        GRANT INSERT ON
+            ami.evidence_nodes,
+            ami.task_evidence_edges,
+            ami.task_evidence_edge_events
+        TO {role};
+        -- SELECT FOR SHARE requires UPDATE on at least one column of each locked
+        -- source table. The NOLOGIN function-owner role receives only inert columns;
+        -- its fixed SECURITY DEFINER routines never update these source records.
+        GRANT UPDATE (updated_at) ON ami.memory_items TO {role};
+        GRANT UPDATE (created_at) ON ami.memory_provenance TO {role};
+        GRANT UPDATE (indexed_at) ON ami.code_documents TO {role};
+        GRANT UPDATE (metadata) ON ami.code_symbols TO {role};
+
+        GRANT EXECUTE ON FUNCTION ami.capture_evidence_entity(text, uuid, uuid, uuid, uuid) TO {role};
+        GRANT EXECUTE ON FUNCTION ami.audit_stale_evidence_entity(text, uuid, uuid, uuid, uuid) TO {role};
+        GRANT EXECUTE ON FUNCTION ami.evidence_entity_revision(text, uuid, uuid, uuid, uuid) TO {role};
+        GRANT EXECUTE ON FUNCTION ami.lock_evidence_entity(text, uuid, uuid, uuid, uuid) TO {role};
+        GRANT EXECUTE ON FUNCTION ami.automatic_artifact_ref_is_selective(uuid, uuid, uuid, text) TO {role};
+        GRANT EXECUTE ON FUNCTION ami.insert_automatic_task_evidence_edge(uuid, uuid, text, text) TO {role};
+
+        GRANT CREATE ON SCHEMA ami TO {role};
+        ALTER FUNCTION ami.auto_capture_canonical_evidence() OWNER TO {role};
+        ALTER FUNCTION ami.auto_audit_deleted_evidence_source() OWNER TO {role};
+        REVOKE ALL ON FUNCTION ami.auto_capture_canonical_evidence() FROM PUBLIC;
+        REVOKE ALL ON FUNCTION ami.auto_audit_deleted_evidence_source() FROM PUBLIC;
+        REVOKE CREATE ON SCHEMA ami FROM {role};
+        "#,
+        raw_role = ROLE_NAME.replace(char::from(39), "''"),
+    );
+    client
+        .batch_execute(&role_sql)
+        .await
+        .context("failed to provision the isolated evidence-trigger function owner")?;
+
+    let role_state = client
+        .query_one(
+            r#"
+            SELECT
+                role.rolcanlogin,
+                role.rolsuper OR role.rolcreatedb OR role.rolcreaterole
+                    OR role.rolreplication OR role.rolbypassrls OR role.rolinherit
+                    OR has_database_privilege(role.rolname, current_database(), 'CREATE'),
+                EXISTS (
+                    SELECT 1 FROM pg_auth_members membership
+                    WHERE membership.member = role.oid OR membership.roleid = role.oid
+                ),
+                has_schema_privilege(role.rolname, 'ami', 'CREATE'),
+                NOT has_schema_privilege(role.rolname, 'ami', 'USAGE'),
+                EXISTS (
+                    SELECT 1 FROM pg_shdepend ownership
+                    WHERE ownership.refclassid = 'pg_authid'::regclass
+                      AND ownership.refobjid = role.oid
+                      AND ownership.deptype = 'o'
+                      AND ownership.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                      AND NOT (
+                          ownership.classid = 'pg_proc'::regclass
+                          AND ownership.objid IN (
+                              to_regprocedure('ami.auto_capture_canonical_evidence()'),
+                              to_regprocedure('ami.auto_audit_deleted_evidence_source()')
+                          )
+                      )
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_default_acl defaults
+                    CROSS JOIN LATERAL aclexplode(COALESCE(defaults.defaclacl, '{}'::aclitem[])) acl
+                    WHERE (defaults.defaclnamespace = 0 OR defaults.defaclnamespace = 'ami'::regnamespace)
+                      AND (
+                          acl.grantee = role.oid
+                          OR (
+                              acl.grantee = 0
+                              AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'USAGE')
+                          )
+                      )
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_class object_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = object_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND object_row.relkind = 'S'
+                      AND (
+                          has_sequence_privilege(role.rolname, object_row.oid, 'SELECT')
+                          OR has_sequence_privilege(role.rolname, object_row.oid, 'USAGE')
+                          OR has_sequence_privilege(role.rolname, object_row.oid, 'UPDATE')
+                      )
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_class object_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = object_row.relnamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND object_row.relkind IN ('r', 'p', 'v', 'm', 'f')
+                      AND (
+                          has_table_privilege(role.rolname, object_row.oid, 'SELECT')
+                              <> (object_row.relname IN (
+                                  'projects', 'namespaces', 'memory_items', 'memory_provenance',
+                                  'code_documents', 'code_symbols', 'task_nodes', 'evidence_nodes',
+                                  'task_evidence_edges', 'task_evidence_edge_events',
+                                  'evidence_nodes_currentness', 'task_evidence_edges_currentness'
+                              ))
+                          OR has_table_privilege(role.rolname, object_row.oid, 'INSERT')
+                              <> (object_row.relname IN (
+                                  'evidence_nodes', 'task_evidence_edges', 'task_evidence_edge_events'
+                              ))
+                          OR has_table_privilege(role.rolname, object_row.oid, 'UPDATE')
+                          OR has_table_privilege(role.rolname, object_row.oid, 'DELETE')
+                          OR has_table_privilege(role.rolname, object_row.oid, 'TRUNCATE')
+                          OR has_table_privilege(role.rolname, object_row.oid, 'REFERENCES')
+                          OR has_table_privilege(role.rolname, object_row.oid, 'TRIGGER')
+                      )
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM information_schema.column_privileges privilege
+                    WHERE privilege.grantee = role.rolname
+                      AND privilege.privilege_type = 'UPDATE'
+                      AND NOT (
+                          (privilege.table_schema = 'ami' AND privilege.table_name = 'memory_items' AND privilege.column_name = 'updated_at')
+                          OR (privilege.table_schema = 'ami' AND privilege.table_name = 'memory_provenance' AND privilege.column_name = 'created_at')
+                          OR (privilege.table_schema = 'ami' AND privilege.table_name = 'code_documents' AND privilege.column_name = 'indexed_at')
+                          OR (privilege.table_schema = 'ami' AND privilege.table_name = 'code_symbols' AND privilege.column_name = 'metadata')
+                      )
+                ),
+                (
+                    SELECT count(*)
+                    FROM information_schema.column_privileges privilege
+                    WHERE privilege.grantee = role.rolname
+                      AND privilege.privilege_type = 'UPDATE'
+                      AND privilege.table_schema = 'ami'
+                      AND (
+                          (privilege.table_name = 'memory_items' AND privilege.column_name = 'updated_at')
+                          OR (privilege.table_name = 'memory_provenance' AND privilege.column_name = 'created_at')
+                          OR (privilege.table_name = 'code_documents' AND privilege.column_name = 'indexed_at')
+                          OR (privilege.table_name = 'code_symbols' AND privilege.column_name = 'metadata')
+                      )
+                ) <> 4,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_proc function_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = function_row.pronamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND function_row.proname = 'auto_capture_canonical_evidence'
+                      AND function_row.proowner = role.oid
+                      AND function_row.prosecdef
+                      AND function_row.proconfig @> ARRAY['search_path=pg_catalog, ami']::text[]
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_proc function_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = function_row.pronamespace
+                    WHERE namespace_row.nspname = 'ami'
+                      AND function_row.proname = 'auto_audit_deleted_evidence_source'
+                      AND function_row.proowner = role.oid
+                      AND function_row.prosecdef
+                      AND function_row.proconfig @> ARRAY['search_path=pg_catalog, ami']::text[]
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_proc function_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = function_row.pronamespace
+                    CROSS JOIN LATERAL aclexplode(
+                        COALESCE(function_row.proacl, acldefault('f', function_row.proowner))
+                    ) acl
+                    WHERE namespace_row.nspname = 'ami'
+                      AND function_row.proname IN (
+                          'auto_capture_canonical_evidence',
+                          'auto_audit_deleted_evidence_source'
+                      )
+                      AND acl.grantee = 0
+                      AND acl.privilege_type = 'EXECUTE'
+                )
+            FROM pg_roles role
+            WHERE role.rolname = $1
+            "#,
+            &[&ROLE_NAME],
+        )
+        .await
+        .context("failed to verify the isolated evidence-trigger function owner")?;
+    for index in 0..11 {
+        anyhow::ensure!(
+            !role_state.get::<_, bool>(index),
+            "evidence-trigger owner role {ROLE_NAME} violates the least-privilege contract at flag {index}"
+        );
+    }
+    anyhow::ensure!(
+        role_state.get::<_, bool>(11),
+        "evidence-trigger owner role {ROLE_NAME} must own the SECURITY DEFINER capture routine with a fixed search_path"
+    );
+    anyhow::ensure!(
+        role_state.get::<_, bool>(12),
+        "evidence-trigger owner role {ROLE_NAME} must own the SECURITY DEFINER stale-audit routine with a fixed search_path"
+    );
+    anyhow::ensure!(
+        !role_state.get::<_, bool>(13),
+        "evidence-trigger SECURITY DEFINER routines must not be executable by PUBLIC"
+    );
     Ok(())
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT;
 use anyhow::Error;
 use tokio_postgres::{GenericClient, error::SqlState};
 
@@ -52,6 +53,18 @@ impl ReplaceDocumentIndexError {
     }
 }
 
+fn ensure_document_qdrant_point_id_count_is_bounded(
+    document_id: Uuid,
+    observed_count: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        observed_count <= MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT,
+        "document {document_id} has more than the supported {} Qdrant point IDs; refusing unbounded cleanup reconciliation",
+        MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT
+    );
+    Ok(())
+}
+
 fn classify_commit_error(error: tokio_postgres::Error) -> ReplaceDocumentIndexError {
     if let Some(db_error) = error.as_db_error() {
         let sqlstate_code = Some(db_error.code().code().to_string());
@@ -64,6 +77,13 @@ fn classify_commit_error(error: tokio_postgres::Error) -> ReplaceDocumentIndexEr
         return ReplaceDocumentIndexError::commit_outcome_unknown(sqlstate_code, error.into());
     }
     ReplaceDocumentIndexError::commit_outcome_unknown(None, error.into())
+}
+
+#[cfg(test)]
+pub(crate) fn classify_commit_error_for_tests(
+    error: tokio_postgres::Error,
+) -> ReplaceDocumentIndexError {
+    classify_commit_error(error)
 }
 
 fn extract_sqlstate_code(error: &Error) -> Option<String> {
@@ -165,6 +185,19 @@ pub(crate) async fn replace_document_index_with_document_id_detailed(
         transaction_started.elapsed().as_millis(),
         &format!("relative_path={}", document.relative_path),
     );
+    let project_root_guard_started = Instant::now();
+    lock_project_repo_root_for_index_mutation(
+        &transaction,
+        document.project_id,
+        &document.repo_root,
+    )
+    .await
+    .map_err(ReplaceDocumentIndexError::before_commit)?;
+    super::observability_profile_log(
+        "replace_document_index.project_root_guard",
+        project_root_guard_started.elapsed().as_millis(),
+        &format!("relative_path={}", document.relative_path),
+    );
     let document_id = replace_document_index_with_document_id_in_client(
         &transaction,
         document,
@@ -188,6 +221,63 @@ pub(crate) async fn replace_document_index_with_document_id_detailed(
         &format!("relative_path={}", document.relative_path),
     );
     Ok(document_id)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredProjectRootChanged {
+    pub(crate) project_id: Uuid,
+    pub(crate) expected_repo_root: String,
+    pub(crate) observed_repo_root: Option<String>,
+}
+
+impl std::fmt::Display for RegisteredProjectRootChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.observed_repo_root.as_deref() {
+            Some(observed_repo_root) => write!(
+                formatter,
+                "registered project root changed before index mutation for project {}: expected {}, observed {}; refusing stale mutation",
+                self.project_id, self.expected_repo_root, observed_repo_root
+            ),
+            None => write!(
+                formatter,
+                "registered project root disappeared before index mutation for project {}: expected {}; refusing stale mutation",
+                self.project_id, self.expected_repo_root
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegisteredProjectRootChanged {}
+
+/// Hold a shared lock on the registered project row through the caller's
+/// bounded index-lifecycle transaction (document publication, stale deletion, or
+/// derived Edge Cache repair). Project-root updates use an UPDATE of this row and
+/// therefore cannot race the guarded mutation.
+pub(crate) async fn lock_project_repo_root_for_index_mutation<C>(
+    client: &C,
+    project_id: Uuid,
+    expected_repo_root: &str,
+) -> Result<()>
+where
+    C: GenericClient + Sync,
+{
+    let row = client
+        .query_opt(
+            "SELECT repo_root FROM ami.projects WHERE project_id = $1 FOR SHARE",
+            &[&project_id],
+        )
+        .await
+        .context("failed to lock the registered project root for index mutation")?;
+    let observed_repo_root = row.map(|row| row.get::<_, String>(0));
+    if observed_repo_root.as_deref() != Some(expected_repo_root) {
+        return Err(RegisteredProjectRootChanged {
+            project_id,
+            expected_repo_root: expected_repo_root.to_string(),
+            observed_repo_root,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -358,6 +448,12 @@ where
 
     let insert_chunks_started = Instant::now();
     for chunk in chunks {
+        let chunk_content = code_chunk_source_slice(
+            &document.content,
+            &document.relative_path,
+            chunk.start_byte,
+            chunk.end_byte,
+        )?;
         client
             .execute(
                 r#"
@@ -383,7 +479,7 @@ where
                     &chunk.end_line,
                     &chunk.start_byte,
                     &chunk.end_byte,
-                    &chunk.content,
+                    &chunk_content,
                     &chunk.metadata,
                 ],
             )
@@ -402,26 +498,168 @@ where
     Ok(document_id)
 }
 
-pub async fn list_document_qdrant_point_ids(
-    client: &Client,
+fn code_chunk_source_slice<'a>(
+    document_content: &'a str,
+    relative_path: &str,
+    start_byte: i32,
+    end_byte: i32,
+) -> anyhow::Result<&'a str> {
+    let chunk_start = usize::try_from(start_byte)
+        .map_err(|_| anyhow::anyhow!("negative code chunk start byte for {relative_path}"))?;
+    let chunk_end = usize::try_from(end_byte)
+        .map_err(|_| anyhow::anyhow!("negative code chunk end byte for {relative_path}"))?;
+    document_content
+        .get(chunk_start..chunk_end)
+        .filter(|content| !content.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "code chunk source span is invalid during PostgreSQL publication: {} [{}..{}]",
+                relative_path,
+                chunk_start,
+                chunk_end
+            )
+        })
+}
+
+#[derive(Debug, Clone)]
+pub struct QdrantOrphanCleanupScopeIdentity {
+    pub project_code: String,
+    pub namespace_code: String,
+    pub document_project_id: Option<Uuid>,
+    pub document_namespace_id: Option<Uuid>,
+    pub document_relative_path: Option<String>,
+}
+
+pub async fn ensure_qdrant_cleanup_tables_have_full_visibility<C>(client: &C) -> Result<()>
+where
+    C: GenericClient + Sync,
+{
+    // The cleanup replay interprets an absent PostgreSQL document as permission
+    // to prune every Qdrant point for that document. RLS-filtered SELECTs must
+    // therefore fail closed rather than masquerade as a genuinely missing row.
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.row_security_active('ami.projects'::regclass) OR pg_catalog.row_security_active('ami.namespaces'::regclass) OR pg_catalog.row_security_active('ami.code_documents'::regclass) OR pg_catalog.row_security_active('ami.code_chunks'::regclass)",
+            &[],
+        )
+        .await
+        .context("failed to verify row visibility for Qdrant cleanup reconciliation")?;
+    anyhow::ensure!(
+        !row.get::<_, bool>(0),
+        "Qdrant cleanup reconciliation requires unrestricted row visibility; row-level security is active on a required PostgreSQL table"
+    );
+    Ok(())
+}
+
+pub async fn qdrant_orphan_cleanup_scope_identity<C>(
+    client: &C,
+    project_id: Uuid,
+    namespace_id: Uuid,
+    document_id: Uuid,
+) -> Result<Option<QdrantOrphanCleanupScopeIdentity>>
+where
+    C: GenericClient + Sync,
+{
+    let row = client
+        .query_opt(
+            r#"
+            SELECT
+                p.code,
+                n.code,
+                d.project_id,
+                d.namespace_id,
+                d.relative_path
+            FROM ami.projects p
+            JOIN ami.namespaces n
+              ON n.project_id = p.project_id
+            LEFT JOIN ami.code_documents d
+              ON d.document_id = $3
+            WHERE p.project_id = $1
+              AND n.namespace_id = $2
+            "#,
+            &[&project_id, &namespace_id, &document_id],
+        )
+        .await
+        .context("failed to verify durable Qdrant cleanup marker scope identity")?;
+    Ok(row.map(|row| QdrantOrphanCleanupScopeIdentity {
+        project_code: row.get(0),
+        namespace_code: row.get(1),
+        document_project_id: row.get(2),
+        document_namespace_id: row.get(3),
+        document_relative_path: row.get(4),
+    }))
+}
+
+pub async fn list_document_qdrant_point_ids<C>(
+    client: &C,
     project_id: Uuid,
     namespace_id: Uuid,
     document_id: Uuid,
     collection_alias: &str,
-) -> Result<Vec<Uuid>> {
+) -> Result<Vec<Uuid>>
+where
+    C: GenericClient + Sync,
+{
+    // A document generation is capped at MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT.
+    // Read at most one row beyond that ceiling so corrupted or legacy oversized
+    // generations fail closed without materializing an unbounded ID vector.
+    const POINT_ID_LOOKUP_LIMIT: i64 = MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT as i64 + 1;
     let rows = client
         .query(
-            "SELECT qdrant_point_id FROM ami.code_chunks WHERE project_id = $1 AND namespace_id = $2 AND document_id = $3 AND qdrant_collection_alias = $4 AND qdrant_point_id IS NOT NULL ORDER BY qdrant_point_id",
-            &[&project_id, &namespace_id, &document_id, &collection_alias],
+            "SELECT qdrant_point_id FROM ami.code_chunks WHERE project_id = $1 AND namespace_id = $2 AND document_id = $3 AND qdrant_collection_alias = $4 AND qdrant_point_id IS NOT NULL ORDER BY qdrant_point_id LIMIT $5",
+            &[
+                &project_id,
+                &namespace_id,
+                &document_id,
+                &collection_alias,
+                &POINT_ID_LOOKUP_LIMIT,
+            ],
         )
         .await
         .context("failed to list current Qdrant point IDs for code document")?;
+    ensure_document_qdrant_point_id_count_is_bounded(document_id, rows.len())?;
     let mut point_ids = rows
         .into_iter()
         .filter_map(|row| row.get::<_, Option<Uuid>>(0))
         .collect::<Vec<_>>();
     point_ids.sort_unstable();
     Ok(point_ids)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamespaceDocumentIndexMetadata {
+    pub relative_path: String,
+    pub file_sha256: String,
+    pub repo_root: String,
+    pub absolute_path: String,
+}
+
+pub(crate) async fn list_namespace_document_index_metadata_for_paths(
+    client: &Client,
+    namespace_id: Uuid,
+    relative_paths: &[String],
+) -> Result<Vec<NamespaceDocumentIndexMetadata>> {
+    if relative_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    const METADATA_LOOKUP_PAGE_SIZE: usize = 128;
+    let mut documents = Vec::new();
+    for path_page in relative_paths.chunks(METADATA_LOOKUP_PAGE_SIZE) {
+        let rows = client
+            .query(
+                "SELECT relative_path, COALESCE(file_sha256, ''), COALESCE(repo_root, ''), COALESCE(absolute_path, '') FROM ami.code_documents WHERE namespace_id = $1 AND relative_path = ANY($2::text[]) ORDER BY relative_path",
+                &[&namespace_id, &path_page],
+            )
+            .await
+            .context("failed to list code document identity metadata for a bounded indexing path page")?;
+        documents.extend(rows.into_iter().map(|row| NamespaceDocumentIndexMetadata {
+            relative_path: row.get(0),
+            file_sha256: row.get(1),
+            repo_root: row.get(2),
+            absolute_path: row.get(3),
+        }));
+    }
+    Ok(documents)
 }
 
 pub async fn list_namespace_document_hashes_for_paths(
@@ -478,11 +716,14 @@ pub async fn list_namespace_documents_except_paths_page(
         .collect())
 }
 
-pub async fn delete_namespace_document(
-    client: &Client,
+pub async fn delete_namespace_document<C>(
+    client: &C,
     namespace_id: Uuid,
     document_id: Uuid,
-) -> Result<u64> {
+) -> Result<u64>
+where
+    C: GenericClient + Sync,
+{
     client
         .execute(
             "DELETE FROM ami.code_documents WHERE namespace_id = $1 AND document_id = $2",
@@ -581,6 +822,47 @@ pub async fn get_stack_meta(client: &Client, key: &str) -> Result<Option<Value>>
 #[cfg(test)]
 mod replace_document_index_error_phase_tests {
     use super::*;
+
+    #[test]
+    fn document_qdrant_point_id_lookup_rejects_oversized_generation() {
+        let document_id = Uuid::from_u128(42);
+        ensure_document_qdrant_point_id_count_is_bounded(
+            document_id,
+            MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT,
+        )
+        .expect("the exact document point cap must be accepted");
+        let error = ensure_document_qdrant_point_id_count_is_bounded(
+            document_id,
+            MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT + 1,
+        )
+        .expect_err("one point above the cap must fail closed");
+        assert!(format!("{error:#}").contains(&document_id.to_string()));
+        assert!(format!("{error:#}").contains("unbounded cleanup reconciliation"));
+    }
+
+    #[test]
+    fn code_chunk_content_is_derived_from_document_source_span() {
+        let source = "fn first() {}\nfn second() {}";
+        assert_eq!(
+            code_chunk_source_slice(source, "src/lib.rs", 0, 14).expect("first chunk"),
+            "fn first() {}\n"
+        );
+        assert_eq!(
+            code_chunk_source_slice(source, "src/lib.rs", 14, source.len() as i32)
+                .expect("second chunk"),
+            "fn second() {}"
+        );
+
+        let unicode = "я🙂";
+        assert_eq!(
+            code_chunk_source_slice(unicode, "src/unicode.rs", 0, 6).expect("UTF-8 span"),
+            unicode
+        );
+        assert!(code_chunk_source_slice(unicode, "src/unicode.rs", 0, 1).is_err());
+        assert!(code_chunk_source_slice(source, "src/lib.rs", -1, 2).is_err());
+        assert!(code_chunk_source_slice(source, "src/lib.rs", 0, 0).is_err());
+        assert!(code_chunk_source_slice(source, "src/lib.rs", 0, 999).is_err());
+    }
 
     #[test]
     fn commit_sqlstate_statement_completion_unknown_is_not_definite_rollback() {

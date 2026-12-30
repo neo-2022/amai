@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_postgres::config::{Host, SslMode};
-use tokio_postgres::{Client, Config as PostgresConfig, NoTls, Row};
+use tokio_postgres::{Client, Config as PostgresConfig, GenericClient, NoTls, Row};
 use uuid::Uuid;
 
 pub(crate) const BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY: i64 = 0x414d41495f736368;
@@ -31,6 +31,81 @@ pub(crate) fn execctl_task_lease_advisory_lock_key(namespace_id: Uuid, agent_sco
     let mut bytes = [0_u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     i64::from_be_bytes(bytes)
+}
+
+pub(crate) fn qdrant_point_id_advisory_lock_key(point_id: Uuid) -> i64 {
+    // Alias-independent so aliases targeting the same physical collection share
+    // a lock. Hash collisions only add contention; they cannot permit overwrites.
+    let mut hasher = Sha256::new();
+    hasher.update(b"amai:qdrant-point-id-reservation:v1:");
+    hasher.update(point_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+pub(crate) fn qdrant_alias_binding_advisory_lock_key(alias: &str) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"amai:qdrant-alias-binding:v1:");
+    hasher.update(alias.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+pub(crate) fn qdrant_alias_binding_advisory_lock_keys(aliases: &[&str]) -> Vec<i64> {
+    let mut keys = aliases
+        .iter()
+        .map(|alias| qdrant_alias_binding_advisory_lock_key(alias))
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+pub(crate) fn qdrant_point_id_advisory_lock_keys(point_ids: &[Uuid]) -> Vec<i64> {
+    let mut keys = point_ids
+        .iter()
+        .copied()
+        .map(qdrant_point_id_advisory_lock_key)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+pub(crate) async fn ensure_qdrant_point_ids_unclaimed<C>(
+    client: &C,
+    collection_alias: &str,
+    point_ids: &[Uuid],
+) -> Result<()>
+where
+    C: GenericClient + Sync,
+{
+    if point_ids.is_empty() {
+        return Ok(());
+    }
+    // Alias-to-physical-collection mappings are not yet proven canonical. Until
+    // that contract is established, reject a UUID already referenced under any
+    // alias; this is conservative but prevents cross-alias ownership ambiguity.
+    let row = client
+        .query_opt(
+            "SELECT qdrant_point_id, qdrant_collection_alias FROM ami.code_chunks WHERE qdrant_point_id = ANY($1::uuid[]) LIMIT 1",
+            &[&point_ids],
+        )
+        .await
+        .context("failed to check PostgreSQL ownership of staged Qdrant point IDs")?;
+    if let Some(row) = row {
+        let point_id: Uuid = row.get(0);
+        let existing_alias: Option<String> = row.get(1);
+        anyhow::bail!(
+            "refusing Qdrant upsert: point ID {point_id} is already referenced by PostgreSQL (existing collection alias: {} ; requested alias: {collection_alias})",
+            existing_alias.as_deref().unwrap_or("<null>")
+        );
+    }
+    Ok(())
 }
 
 #[path = "postgres/postgres_bootstrap_runtime.rs"]
@@ -118,9 +193,17 @@ pub use self::postgres_evidence_graph::{
 };
 pub use self::postgres_import_packets::*;
 pub use self::postgres_index_maintenance::*;
+pub(crate) use self::postgres_index_maintenance::{
+    RegisteredProjectRootChanged, lock_project_repo_root_for_index_mutation,
+};
+#[cfg(test)]
+pub(crate) mod index_maintenance_test_support {
+    pub(crate) use super::postgres_index_maintenance::classify_commit_error_for_tests;
+}
 pub use self::postgres_inserts::*;
 use self::postgres_internal_structs::*;
 pub use self::postgres_link_inserts::*;
+pub(crate) use self::postgres_memory_access::ensure_mcp_memory_principal_with_mode;
 #[cfg(test)]
 pub(crate) use self::postgres_memory_access::memory_card_delete_allowed;
 pub(crate) use self::postgres_memory_access::{
@@ -129,13 +212,11 @@ pub(crate) use self::postgres_memory_access::{
 };
 pub use self::postgres_memory_access::{
     MemoryCardForgetSource, configured_cli_memory_principal_code, configured_memory_principal_code,
-    ensure_cli_memory_principal, ensure_mcp_memory_principal,
-    forget_memory_card_with_admission, memory_card_read_allowed,
+    ensure_cli_memory_principal, ensure_mcp_memory_principal, forget_memory_card_with_admission,
+    mcp_principal_requires_existing_only, memory_card_read_allowed,
     memory_principal_can_write_scope, memory_principal_matches_project_workspace,
-    mcp_principal_requires_existing_only, require_existing_mcp_memory_principal,
-    validate_memory_principal_code,
+    require_existing_mcp_memory_principal, validate_memory_principal_code,
 };
-pub(crate) use self::postgres_memory_access::ensure_mcp_memory_principal_with_mode;
 pub use self::postgres_memory_edges_conflicts::*;
 pub use self::postgres_memory_relation_edges::*;
 pub use self::postgres_memory_runtime::*;
@@ -337,8 +418,13 @@ where
 
 #[cfg(test)]
 mod advisory_unlock_result_tests {
-    use super::advisory_unlock_result;
+    use super::{
+        advisory_unlock_result, qdrant_alias_binding_advisory_lock_key,
+        qdrant_alias_binding_advisory_lock_keys, qdrant_point_id_advisory_lock_key,
+        qdrant_point_id_advisory_lock_keys,
+    };
     use anyhow::anyhow;
+    use uuid::Uuid;
 
     #[test]
     fn advisory_unlock_result_accepts_true() {
@@ -357,6 +443,66 @@ mod advisory_unlock_result_tests {
         let error = advisory_unlock_result(Err(anyhow!("driver failed")), "release lock")
             .expect_err("driver error must pass through");
         assert!(format!("{error:#}").contains("driver failed"));
+    }
+
+    #[test]
+    fn qdrant_alias_binding_lock_key_is_stable_and_alias_scoped() {
+        let alias = "code_chunks_active";
+        assert_eq!(
+            qdrant_alias_binding_advisory_lock_key(alias),
+            qdrant_alias_binding_advisory_lock_key(alias)
+        );
+        assert_ne!(
+            qdrant_alias_binding_advisory_lock_key(alias),
+            qdrant_alias_binding_advisory_lock_key("memory_cards_active")
+        );
+        assert_ne!(
+            qdrant_alias_binding_advisory_lock_key(alias),
+            qdrant_point_id_advisory_lock_key(Uuid::from_u128(0x1234))
+        );
+    }
+
+    #[test]
+    fn qdrant_alias_binding_lock_keys_are_sorted_and_deduplicated() {
+        let first = "code_chunks_active";
+        let second = "memory_cards_active";
+        let mut expected = vec![
+            qdrant_alias_binding_advisory_lock_key(first),
+            qdrant_alias_binding_advisory_lock_key(second),
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            qdrant_alias_binding_advisory_lock_keys(&[second, first, second]),
+            expected
+        );
+    }
+
+    #[test]
+    fn qdrant_point_id_lock_key_is_stable_and_point_scoped() {
+        let point_id = Uuid::from_u128(0x1234);
+        assert_eq!(
+            qdrant_point_id_advisory_lock_key(point_id),
+            qdrant_point_id_advisory_lock_key(point_id)
+        );
+        assert_ne!(
+            qdrant_point_id_advisory_lock_key(point_id),
+            qdrant_point_id_advisory_lock_key(Uuid::from_u128(0x1235))
+        );
+    }
+
+    #[test]
+    fn qdrant_point_id_lock_keys_are_sorted_and_deduplicated() {
+        let first = Uuid::from_u128(0x1234);
+        let second = Uuid::from_u128(0x1235);
+        let mut expected = vec![
+            qdrant_point_id_advisory_lock_key(first),
+            qdrant_point_id_advisory_lock_key(second),
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            qdrant_point_id_advisory_lock_keys(&[second, first, second]),
+            expected
+        );
     }
 }
 

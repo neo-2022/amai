@@ -1,4 +1,3 @@
-use super::dashboard_hero_cards::compact_token_hero_card;
 use super::*;
 
 pub fn build_payload(
@@ -11,6 +10,16 @@ pub fn build_payload(
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let install_state = dashboard_context::load_install_state(&repo_root).unwrap_or(None);
     let machine = collect_machine_summary(&repo_root).ok();
+    let resource_snapshot = collect_resource_snapshot();
+    let resource_policy =
+        std::fs::read_to_string(repo_root.join("state/maintenance/resource-governor-policy.json"))
+            .ok()
+            .and_then(|content| serde_json::from_str::<Value>(&content).ok());
+    let resource_infrastructure = std::fs::read_to_string(
+        repo_root.join("state/maintenance/resource-governor-infrastructure.json"),
+    )
+    .ok()
+    .and_then(|content| serde_json::from_str::<Value>(&content).ok());
     let base_url = browser_base_url(bind);
     let captured_at_epoch_ms = snapshot["captured_at_epoch_ms"]
         .as_u64()
@@ -40,12 +49,19 @@ pub fn build_payload(
             "observe_refresh_slowest_stage_ms": observe_refresh_slowest_stage_ms,
         },
         "headline": build_headline(snapshot, captured_at_epoch_ms),
-        "hero_cards": build_hero_cards(snapshot),
+        "hero_cards": [],
         "top_cards": top_cards,
         "live_compare_card": live_compare_card,
         "benchmark_cards": build_benchmark_cards(snapshot),
-        "client_budget_live": client_budget_live_payload(snapshot),
-        "machine_cards": build_machine_cards(snapshot, machine.as_ref(), install_state.as_ref()),
+        "client_budget_live": Value::Null,
+        "machine_cards": build_machine_cards(
+            snapshot,
+            machine.as_ref(),
+            Some(&resource_snapshot),
+            resource_policy.as_ref(),
+            resource_infrastructure.as_ref(),
+            install_state.as_ref(),
+        ),
         "service_cards": build_service_cards(snapshot),
         "warnings": build_warnings(snapshot, machine.as_ref()),
         "glossary": build_glossary(),
@@ -81,8 +97,7 @@ pub fn build_live_summary_payload(
             "observe_refresh_slowest_stage_ms": observe_refresh_slowest_stage_ms,
         },
         "headline": build_headline(snapshot, captured_at_epoch_ms),
-        "active_agent_card": build_active_agent_budget_session_card(snapshot)
-            .map(compact_token_hero_card),
+        "active_agent_card": Value::Null,
         "top_cards": build_top_cards(snapshot),
         "service_cards": build_service_cards(snapshot),
     }))
@@ -132,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn live_summary_payload_keeps_headline_and_active_agent_card_on_one_surface() {
+    fn live_summary_payload_excludes_provider_budget_aggregation() {
         let snapshot = json!({
             "captured_at_epoch_ms": 1774239286880u64,
             "observe_refresh": {
@@ -301,29 +316,9 @@ mod tests {
             .expect("payload");
         assert_eq!(
             payload["headline"]["token_value"].as_str(),
-            Some("Amai savings: без Amai 2000, с Amai 1200, экономия 800 (40.00%)")
+            Some("обновляются по запросу")
         );
-        assert_eq!(
-            payload["active_agent_card"]["value"].as_str(),
-            Some("Amai savings: без Amai 2000, с Amai 1200, экономия 800 (40.00%)")
-        );
-        assert_eq!(
-            payload["active_agent_card"]["presentation_variant"].as_str(),
-            Some("active_agent_budget_grouped_v3")
-        );
-        let blocks = payload["active_agent_card"]["agent_blocks"]
-            .as_array()
-            .expect("agent blocks");
-        assert!(blocks[0]["agent_tooltip"].is_null());
-        assert!(blocks[0].get("agent_scope").is_none());
-        assert_eq!(blocks[0]["kpi_label"].as_str(), Some("Экономия:"));
-        assert!(
-            blocks[0]["kpi_tooltip"]
-                .as_str()
-                .is_some_and(|value| value.contains("честная пара без Amai / с Amai"))
-        );
-        assert!(blocks[0].get("pressure_value").is_none());
-        assert!(blocks[0].get("pressure_tooltip").is_none());
+        assert!(payload["active_agent_card"].is_null());
         let top_cards = payload["top_cards"].as_array().expect("top cards");
         assert_eq!(top_cards.len(), 2);
         assert_eq!(top_cards[0]["title"].as_str(), Some("Скорость ответа"));
@@ -413,6 +408,7 @@ mod tests {
             payload["live_compare_card"]["title"].as_str(),
             Some("Скорость ответа")
         );
-        assert!(payload["client_budget_live"].is_object());
+        assert!(payload["hero_cards"].as_array().is_some_and(Vec::is_empty));
+        assert!(payload["client_budget_live"].is_null());
     }
 }

@@ -24428,8 +24428,8 @@ async fn replace_document_index_upserts_single_document_and_preserves_namespace_
     let project = get_project_by_code(&client, "project_alpha")
         .await
         .expect("project_alpha");
-    let repo_root = format!("/tmp/postgres_doc_index_{suffix}");
-    std::fs::create_dir_all(format!("{repo_root}/src")).expect("repo root");
+    let repo_root = project.repo_root.clone();
+    std::fs::create_dir_all(format!("{repo_root}/src")).expect("registered project root");
     let absolute_path = format!("{repo_root}/src/lib.rs");
 
     let first_doc = DocumentRecord {
@@ -24471,7 +24471,6 @@ async fn replace_document_index_upserts_single_document_and_preserves_namespace_
         end_line: 1,
         start_byte: 0,
         end_byte: 16,
-        content: "pub fn first() {}".to_string(),
         metadata: json!({"revision":1}),
     }];
 
@@ -24517,7 +24516,6 @@ async fn replace_document_index_upserts_single_document_and_preserves_namespace_
         end_line: 1,
         start_byte: 0,
         end_byte: 17,
-        content: "pub fn second() {}".to_string(),
         metadata: json!({"revision":2}),
     }];
 
@@ -24562,8 +24560,8 @@ async fn replace_document_index_with_document_id_preserves_existing_document_ide
     let project = get_project_by_code(&client, "project_alpha")
         .await
         .expect("project_alpha");
-    let repo_root = format!("/tmp/postgres_doc_index_identity_{suffix}");
-    std::fs::create_dir_all(format!("{repo_root}/src")).expect("repo root");
+    let repo_root = project.repo_root.clone();
+    std::fs::create_dir_all(format!("{repo_root}/src")).expect("registered project root");
     let absolute_path = format!("{repo_root}/src/lib.rs");
     let relative_path = "src/lib.rs".to_string();
 
@@ -24739,6 +24737,139 @@ async fn bootstrap_schema_marks_app_role_grants_current() {
         assert!(
             repaired,
             "bootstrap schema must repair drift in app role default privileges"
+        );
+
+        let inherited_role = format!("amai_app_membership_drift_{}", Uuid::new_v4().simple());
+        let membership_drift_sql = format!(
+            "CREATE ROLE {inherited_role} NOLOGIN; GRANT {inherited_role} TO {user};"
+        );
+        let membership_repair_sql = format!("DROP ROLE {inherited_role};");
+        let (membership_drift_detected, membership_repaired) = with_postgres_advisory_lock(
+            &client,
+            BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY,
+            "failed to acquire app role membership test lock",
+            "failed to release app role membership test lock",
+            || async {
+                client.batch_execute(&membership_drift_sql).await?;
+                let drift_detected = app_role_is_current(&client, &cfg).await?;
+                bootstrap_schema(&client, &cfg).await?;
+                let repaired = app_role_is_current(&client, &cfg).await?;
+                client.batch_execute(&membership_repair_sql).await?;
+                Ok((drift_detected, repaired))
+            },
+        )
+        .await
+        .expect("app role membership drift test lock");
+        assert!(
+            !membership_drift_detected,
+            "app role sentinel must detect role memberships that permit SET ROLE"
+        );
+        assert!(
+            membership_repaired,
+            "bootstrap must revoke unexpected role memberships from the app role"
+        );
+
+        let external_member = format!("amai_app_external_member_{}", Uuid::new_v4().simple());
+        let reverse_membership_sql = format!(
+            "CREATE ROLE {external_member} NOLOGIN; GRANT {user} TO {external_member};"
+        );
+        let reverse_membership_cleanup_sql = format!("DROP ROLE {external_member};");
+        let (reverse_drift_detected, reverse_membership_repaired) =
+            with_postgres_advisory_lock(
+                &client,
+                BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY,
+                "failed to acquire reverse app role membership test lock",
+                "failed to release reverse app role membership test lock",
+                || async {
+                    client.batch_execute(&reverse_membership_sql).await?;
+                    let drift_detected = app_role_is_current(&client, &cfg).await?;
+                    bootstrap_schema(&client, &cfg).await?;
+                    let repaired = app_role_is_current(&client, &cfg).await?;
+                    client.batch_execute(&reverse_membership_cleanup_sql).await?;
+                    Ok((drift_detected, repaired))
+                },
+            )
+            .await
+            .expect("reverse app role membership drift test lock");
+        assert!(
+            !reverse_drift_detected,
+            "app role sentinel must detect when the read-only role is granted to another role"
+        );
+        assert!(
+            reverse_membership_repaired,
+            "bootstrap must revoke grants of the app role to other roles"
+        );
+
+        let owned_table = format!("ami_app_owned_object_{}", Uuid::new_v4().simple());
+        let create_owned_table_sql = format!(
+            "CREATE TABLE ami.{owned_table} (id bigint); ALTER TABLE ami.{owned_table} OWNER TO {user};"
+        );
+        let drop_owned_table_sql = format!("DROP TABLE IF EXISTS ami.{owned_table};");
+        let (ownership_drift_detected, ownership_still_blocked) = with_postgres_advisory_lock(
+            &client,
+            BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY,
+            "failed to acquire app role object ownership test lock",
+            "failed to release app role object ownership test lock",
+            || async {
+                client.batch_execute(&create_owned_table_sql).await?;
+                let drift_detected = app_role_is_current(&client, &cfg).await?;
+                bootstrap_schema(&client, &cfg).await?;
+                let still_blocked = app_role_is_current(&client, &cfg).await?;
+                client.batch_execute(&drop_owned_table_sql).await?;
+                Ok((drift_detected, still_blocked))
+            },
+        )
+        .await
+        .expect("app role owned-object drift test lock");
+        assert!(
+            !ownership_drift_detected,
+            "app role sentinel must detect schema objects owned by the read-only role"
+        );
+        assert!(
+            !ownership_still_blocked,
+            "bootstrap must fail closed instead of silently transferring app-role-owned objects"
+        );
+
+        let privilege_attribute_drift = format!("ALTER ROLE {user} BYPASSRLS INHERIT;");
+        let (privilege_drift_detected, privilege_attributes_repaired) =
+            with_postgres_advisory_lock(
+                &client,
+                BOOTSTRAP_SCHEMA_ADVISORY_LOCK_KEY,
+                "failed to acquire app role attribute test lock",
+                "failed to release app role attribute test lock",
+                || async {
+                    client.batch_execute(&privilege_attribute_drift).await?;
+                    let drift_detected = app_role_is_current(&client, &cfg).await?;
+                    bootstrap_schema(&client, &cfg).await?;
+                    let repaired = app_role_is_current(&client, &cfg).await?;
+                    Ok((drift_detected, repaired))
+                },
+            )
+            .await
+            .expect("app role privilege-attribute drift test lock");
+        assert!(
+            !privilege_drift_detected,
+            "app role sentinel must detect BYPASSRLS and INHERIT privilege drift"
+        );
+        assert!(
+            privilege_attributes_repaired,
+            "bootstrap schema must repair app role attributes to NOINHERIT/NOBYPASSRLS and non-privileged role flags"
+        );
+        let role_attributes = client
+            .query_one(
+                "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolinherit FROM pg_roles WHERE rolname = $1",
+                &[&cfg.app_db_user],
+            )
+            .await
+            .expect("read app role privilege attributes");
+        assert!(
+            !(role_attributes.get::<_, bool>(0)
+                || role_attributes.get::<_, bool>(1)
+                || role_attributes.get::<_, bool>(2)
+                || role_attributes.get::<_, bool>(3)
+                || role_attributes.get::<_, bool>(4)
+                || role_attributes.get::<_, bool>(5)),
+            "app role must have no elevated attributes and must be NOINHERIT"
         );
 
         let drop_legacy_restore_index_sql =

@@ -4,7 +4,7 @@ use crate::cli::{
 };
 use crate::{
     benchmark_matrix, compatibility, config, continuity, memory_task_matrix, observe, postgres,
-    profiles, retrieval, verify, working_state,
+    profiles, retrieval, working_state,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -529,14 +529,221 @@ fn remove_client_config_inner(
     })
 }
 
+fn continuity_startup_has_forbidden_public_graph_key(value: &Value) -> Option<&'static str> {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "canonical_eval",
+        "project_task_tree",
+        "project_task_tree_summary",
+        "project_task_ledger",
+        "project_task_ledger_summary",
+        "task_graph_projection_validation",
+        "required_task_refs",
+        "required_task_refs_integrity",
+        "required_task_refs_summary",
+        "evidence_refs",
+        "evidence_node_id",
+        "source_event_ref",
+        "source_event_id",
+        "artifact_ref",
+        "message_ref",
+        "evidence_span",
+        "snippet",
+        "task_id",
+        "task_ids",
+        "skill_id",
+        "skill_owner_scope",
+        "skill_execution_card",
+        "skill_execution_card_summary",
+        "skill_card_id",
+        "skill_patch_parent_id",
+        "skill_merge_group_id",
+        "skill_source_event_ids",
+        "skill_artifact_refs",
+        "skill_evidence_span",
+        "graph_projection",
+        "task_graph_projection",
+        "repo_root",
+        "graph_validation",
+        "nodes",
+        "edges",
+        "root_task_id",
+        "task_node_id",
+        "task_edge_id",
+        "graph_node_id",
+        "graph_edge_id",
+        "source_truth_tables",
+        "projection_source",
+        "projection_kind",
+        "projection_validation",
+        "owner_session_id",
+        "owner_thread_id",
+        "current_thread_id",
+        "thread_id",
+        "session_id",
+        "agent_scope",
+        "project_id",
+        "namespace_id",
+    ];
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if let Some(forbidden) = FORBIDDEN_KEYS
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate == key.as_str())
+                {
+                    return Some(forbidden);
+                }
+                if let Some(found) = continuity_startup_has_forbidden_public_graph_key(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(continuity_startup_has_forbidden_public_graph_key),
+        _ => None,
+    }
+}
+
+fn continuity_startup_has_unexpected_public_root_key(value: &Value) -> Option<String> {
+    const ALLOWED_ROOT_KEYS: &[&str] = &[
+        "continuity_startup",
+        "chat_start_restore",
+        "delivery_surface_restore",
+        "working_state_restore",
+        "tool_runtime_reconcile",
+        "continuity_startup_summary",
+    ];
+    let object = value.as_object()?;
+    object
+        .keys()
+        .find(|key| !ALLOWED_ROOT_KEYS.contains(&key.as_str()))
+        .cloned()
+}
+
+fn validate_startup_tool_result(continuity_startup: &Value, expected_project: &str) -> Result<()> {
+    if !continuity_startup.is_object() {
+        return Err(anyhow!(
+            "MCP continuity startup result must be a structured object"
+        ));
+    }
+    if let Some(field) = continuity_startup_has_unexpected_public_root_key(continuity_startup) {
+        return Err(anyhow!(
+            "MCP continuity startup exposed unexpected public root field {field}"
+        ));
+    }
+    for field in [
+        "continuity_startup",
+        "chat_start_restore",
+        "delivery_surface_restore",
+        "continuity_startup_summary",
+    ] {
+        if !continuity_startup[field].is_object() {
+            return Err(anyhow!(
+                "MCP continuity startup omitted required public object {field}"
+            ));
+        }
+    }
+    if continuity_startup.get("working_state_restore").is_none() {
+        return Err(anyhow!(
+            "MCP continuity startup omitted required public field working_state_restore"
+        ));
+    }
+    if !continuity_startup["working_state_restore"].is_null()
+        && !continuity_startup["working_state_restore"].is_object()
+    {
+        return Err(anyhow!(
+            "MCP continuity startup working_state_restore must be an object or null"
+        ));
+    }
+    if continuity_startup.get("tool_runtime_reconcile").is_none() {
+        return Err(anyhow!(
+            "MCP continuity startup omitted required public field tool_runtime_reconcile"
+        ));
+    }
+    if !continuity_startup["tool_runtime_reconcile"].is_null() {
+        return Err(anyhow!(
+            "MCP continuity startup exposed untyped tool_runtime_reconcile data"
+        ));
+    }
+    for field in ["chat_start_restore", "delivery_surface_restore"] {
+        if continuity_startup[field]["prompt_text"]
+            .as_str()
+            .is_some_and(|prompt| {
+                prompt
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("Карточка:"))
+            })
+        {
+            return Err(anyhow!(
+                "MCP continuity startup exposed a non-principal-bound skill card in {field}.prompt_text"
+            ));
+        }
+    }
+    let summary = &continuity_startup["continuity_startup_summary"];
+    if summary["project_code"].as_str() != Some(expected_project) {
+        return Err(anyhow!(
+            "MCP continuity startup lost primary project {expected_project}"
+        ));
+    }
+    if summary["prompt_text_present"].as_bool() != Some(true) {
+        return Err(anyhow!(
+            "MCP continuity startup did not materialize chat_start_restore.prompt_text"
+        ));
+    }
+    if let Some(field) = continuity_startup_has_forbidden_public_graph_key(continuity_startup) {
+        return Err(anyhow!(
+            "MCP continuity startup exposed non-admitted public graph field {field}"
+        ));
+    }
+    if !summary["startup_next_action"].is_object() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface startup_next_action"
+        ));
+    }
+    if !summary["startup_execution_gate"].is_object() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface startup_execution_gate"
+        ));
+    }
+    if summary.get("required_return_task").is_none() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface required_return_task"
+        ));
+    }
+    if !summary["required_task_set"].is_array() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface required_task_set"
+        ));
+    }
+    if summary.get("required_task_set_summary").is_none() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface required_task_set_summary"
+        ));
+    }
+    if summary["execctl_active_lease_summary"].as_str().is_none() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface execctl_active_lease_summary"
+        ));
+    }
+    if !summary["execctl_active_lease"].is_object() {
+        return Err(anyhow!(
+            "MCP continuity startup did not surface execctl_active_lease"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()> {
     compatibility::assert_supported(cfg).await?;
-    let proof_delivery_source_kind = if args.context.delivery_source_kind.trim().is_empty()
-        || args.context.delivery_source_kind == "live_context_pack"
+    let proof_delivery_source_kind = if args.context.token_source_kind.trim().is_empty()
+        || args.context.token_source_kind == "live_context_pack"
     {
         "proof_mcp_context_pack".to_string()
     } else {
-        args.context.delivery_source_kind.clone()
+        args.context.token_source_kind.clone()
     };
 
     for client in [
@@ -1601,91 +1808,7 @@ pub async fn run_smoke_proof(cfg: &AppConfig, args: &VerifyMcpArgs) -> Result<()
         )
         .await
         .context("MCP amai_continuity_startup failed")?;
-    if continuity_startup["continuity_startup_summary"]["project_code"].as_str()
-        != Some(args.context.project.as_str())
-    {
-        return Err(anyhow!(
-            "MCP continuity startup lost primary project {}",
-            args.context.project
-        ));
-    }
-    if continuity_startup["continuity_startup_summary"]["prompt_text_present"].as_bool()
-        != Some(true)
-    {
-        return Err(anyhow!(
-            "MCP continuity startup did not materialize chat_start_restore.prompt_text"
-        ));
-    }
-    if continuity_startup["continuity_startup_summary"]["project_task_tree_summary"]
-        .as_str()
-        .is_none()
-    {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface project_task_tree_summary"
-        ));
-    }
-    if !continuity_startup["continuity_startup_summary"]["project_task_tree"].is_object() {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface project_task_tree"
-        ));
-    }
-    if continuity_startup["continuity_startup_summary"]["project_task_ledger_summary"]
-        .as_str()
-        .is_none()
-    {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface project_task_ledger_summary"
-        ));
-    }
-    if !continuity_startup["continuity_startup_summary"]["project_task_ledger"].is_object() {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface project_task_ledger"
-        ));
-    }
-    if !continuity_startup["continuity_startup_summary"]["startup_next_action"].is_object() {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface startup_next_action"
-        ));
-    }
-    if !continuity_startup["continuity_startup_summary"]["startup_execution_gate"].is_object() {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface startup_execution_gate"
-        ));
-    }
-    if continuity_startup["continuity_startup_summary"]
-        .get("required_return_task")
-        .is_none()
-    {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface required_return_task"
-        ));
-    }
-    if !continuity_startup["continuity_startup_summary"]["required_task_set"].is_array() {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface required_task_set"
-        ));
-    }
-    if continuity_startup["continuity_startup_summary"]
-        .get("required_task_set_summary")
-        .is_none()
-    {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface required_task_set_summary"
-        ));
-    }
-    if continuity_startup["continuity_startup_summary"]["execctl_active_lease_summary"]
-        .as_str()
-        .is_none()
-    {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface execctl_active_lease_summary"
-        ));
-    }
-    if !continuity_startup["continuity_startup_summary"]["execctl_active_lease"].is_object() {
-        return Err(anyhow!(
-            "MCP continuity startup did not surface execctl_active_lease"
-        ));
-    }
+    validate_startup_tool_result(&continuity_startup, &args.context.project)?;
 
     let preflight = session
         .tool_call("amai_stack_preflight", json!({ "profile": "default" }))
@@ -2842,6 +2965,18 @@ async fn tool_continuity_startup(
     let public_payload = continuity::compact_continuity_startup_public_payload(&payload);
     let summary = continuity_startup_summary(&payload);
     let summary_json = continuity_startup_summary_json(&payload);
+    let structured_content = json!({
+        "continuity_startup": public_payload["continuity_startup"].clone(),
+        "chat_start_restore": public_payload["chat_start_restore"].clone(),
+        "delivery_surface_restore": public_payload["delivery_surface_restore"].clone(),
+        "working_state_restore": public_payload["working_state_restore"].clone(),
+        "tool_runtime_reconcile": public_payload["tool_runtime_reconcile"].clone(),
+        "continuity_startup_summary": summary_json
+    });
+    validate_startup_tool_result(
+        &structured_content,
+        args.project.as_deref().unwrap_or(&summary.project_code),
+    )?;
     Ok(tool_result(
         format!(
             "continuity startup :: {}::{} headline={} next_step={} execctl={} pending_return={}",
@@ -2855,14 +2990,7 @@ async fn tool_continuity_startup(
                 .as_deref()
                 .unwrap_or_else(|| summary.pending_return_summary.as_deref().unwrap_or("none")),
         ),
-        json!({
-            "continuity_startup": public_payload["continuity_startup"].clone(),
-            "chat_start_restore": public_payload["chat_start_restore"].clone(),
-            "delivery_surface_restore": public_payload["delivery_surface_restore"].clone(),
-            "working_state_restore": public_payload["working_state_restore"].clone(),
-            "tool_runtime_reconcile": public_payload["tool_runtime_reconcile"].clone(),
-            "continuity_startup_summary": summary_json
-        }),
+        structured_content,
     ))
 }
 
@@ -3186,7 +3314,7 @@ async fn continuity_startup_reconcile_via_local_subprocess(
         .arg("--namespace")
         .arg(&args.namespace)
         .arg("--token-source-kind")
-        .arg(&args.token_source_kind)
+        .arg(&args.delivery_source_kind)
         .arg("--skip-live-client-budget-guard")
         .arg("--internal-raw-json")
         .arg("--json")
@@ -3725,7 +3853,6 @@ fn context_pack_tool_result_payload(
     }
 }
 
-
 async fn tool_memory_matrix(cfg: &AppConfig, args: MemoryMatrixToolArgs) -> Result<Value> {
     compatibility::assert_supported(cfg).await?;
     let payload = memory_task_matrix::collect_matrix(cfg, &args.to_verify_args()).await?;
@@ -4240,13 +4367,31 @@ struct ContinuityStartupSummary {
     required_return_task: Value,
     required_task_set: Value,
     required_task_set_summary: Option<String>,
-    project_task_tree: Value,
-    project_task_tree_summary: Option<String>,
-    project_task_ledger: Value,
-    project_task_ledger_summary: Option<String>,
-    task_graph_projection_validation: Value,
     included_reasons_summary: Option<String>,
     excluded_reasons_summary: Option<String>,
+}
+
+fn public_startup_prompt_text_present(payload: &Value) -> bool {
+    continuity::compact_start_restore_for_startup_output(&payload["chat_start_restore"])
+        ["prompt_text"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn startup_execution_gate_for_public_payload(payload: &Value) -> Value {
+    let source = if payload["startup_execution_gate"].is_object() {
+        payload["startup_execution_gate"].clone()
+    } else {
+        fallback_startup_execution_gate(payload)
+    };
+    let mut gate = public_startup_execution_gate(&source);
+    if let Some(object) = gate.as_object_mut() {
+        object.insert(
+            "must_read_prompt_text_before_reply".to_string(),
+            Value::Bool(public_startup_prompt_text_present(payload)),
+        );
+    }
+    gate
 }
 
 fn fallback_startup_execution_gate(payload: &Value) -> Value {
@@ -4286,9 +4431,7 @@ fn fallback_startup_execution_gate(payload: &Value) -> Value {
         "lease_owner_state": lease_owner_state,
         "must_follow_startup_next_action": must_follow,
         "unrelated_work_allowed": !must_follow,
-        "must_read_prompt_text_before_reply": payload["chat_start_restore"]["prompt_text"]
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty()),
+        "must_read_prompt_text_before_reply": public_startup_prompt_text_present(payload),
         "required_action_kind_when_resume_required": required_action_kind,
         "no_silent_drop": resume_enforcement["no_silent_drop"]
             .as_bool()
@@ -4304,8 +4447,187 @@ fn normalize_execctl_resume_state_text(value: Option<&str>) -> String {
     }
 }
 
+fn startup_summary_string_array(value: &Value) -> Value {
+    let Some(items) = value.as_array() else {
+        return Value::Null;
+    };
+    if items.iter().any(|item| item.as_str().is_none()) {
+        return Value::Null;
+    }
+    Value::Array(
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|item| Value::String(item.to_string()))
+            .collect(),
+    )
+}
+
+fn copy_startup_summary_strings(
+    source: &Value,
+    target: &mut serde_json::Map<String, Value>,
+    fields: &[&str],
+) {
+    for field in fields {
+        if let Some(value) = source.get(*field).and_then(Value::as_str) {
+            target.insert((*field).to_string(), Value::String(value.to_string()));
+        }
+    }
+}
+
+fn copy_startup_summary_bools(
+    source: &Value,
+    target: &mut serde_json::Map<String, Value>,
+    fields: &[&str],
+) {
+    for field in fields {
+        if let Some(value) = source.get(*field).and_then(Value::as_bool) {
+            target.insert((*field).to_string(), Value::Bool(value));
+        }
+    }
+}
+
+fn copy_startup_summary_u64s(
+    source: &Value,
+    target: &mut serde_json::Map<String, Value>,
+    fields: &[&str],
+) {
+    for field in fields {
+        if let Some(value) = source.get(*field).and_then(Value::as_u64) {
+            target.insert((*field).to_string(), json!(value));
+        }
+    }
+}
+
+fn public_startup_execctl_resume_obligation(value: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    copy_startup_summary_strings(
+        value,
+        &mut compact,
+        &[
+            "resume_state",
+            "active_task_headline",
+            "required_return_headline",
+            "required_return_next_step",
+            "required_task_set_summary",
+        ],
+    );
+    copy_startup_summary_bools(value, &mut compact, &["no_silent_drop"]);
+    copy_startup_summary_u64s(
+        value,
+        &mut compact,
+        &["pending_return_count", "required_task_set_count"],
+    );
+    if value.get("required_task_set").is_some() {
+        compact.insert(
+            "required_task_set".to_string(),
+            startup_summary_string_array(&value["required_task_set"]),
+        );
+    }
+    Value::Object(compact)
+}
+
+fn public_startup_execution_gate(value: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    copy_startup_summary_strings(
+        value,
+        &mut compact,
+        &[
+            "gate_version",
+            "action_kind",
+            "resume_state",
+            "required_return_task_headline",
+            "required_return_task_next_step",
+            "lease_owner_state",
+            "required_action_kind_when_resume_required",
+        ],
+    );
+    copy_startup_summary_bools(
+        value,
+        &mut compact,
+        &[
+            "blocking",
+            "required_return_task_present",
+            "required_task_set_present",
+            "must_preserve_required_task_set",
+            "must_follow_startup_next_action",
+            "unrelated_work_allowed",
+            "must_read_prompt_text_before_reply",
+            "no_silent_drop",
+        ],
+    );
+    copy_startup_summary_u64s(value, &mut compact, &["required_task_set_count"]);
+    Value::Object(compact)
+}
+
+fn public_startup_next_action(value: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    copy_startup_summary_strings(
+        value,
+        &mut compact,
+        &[
+            "action_version",
+            "action_kind",
+            "reason",
+            "resume_state",
+            "headline",
+            "next_step",
+            "required_task_set_summary",
+        ],
+    );
+    copy_startup_summary_bools(
+        value,
+        &mut compact,
+        &["blocking", "no_silent_drop", "preserves_return_obligation"],
+    );
+    if value.get("required_task_set").is_some() {
+        compact.insert(
+            "required_task_set".to_string(),
+            startup_summary_string_array(&value["required_task_set"]),
+        );
+    }
+    Value::Object(compact)
+}
+
+fn public_startup_active_lease(value: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    copy_startup_summary_strings(
+        value,
+        &mut compact,
+        &[
+            "lease_version",
+            "lease_owner_state",
+            "lease_owner_state_scope",
+            "lease_thread_binding_state",
+            "lease_state",
+            "source_kind",
+            "headline",
+            "next_step",
+            "storage_lane",
+        ],
+    );
+    Value::Object(compact)
+}
+
+fn public_startup_required_return_task(value: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    copy_startup_summary_strings(
+        value,
+        &mut compact,
+        &[
+            "headline",
+            "next_step",
+            "resume_state",
+            "task_role",
+            "task_state",
+        ],
+    );
+    Value::Object(compact)
+}
+
 fn continuity_startup_summary(payload: &Value) -> ContinuityStartupSummary {
-    let required_task_set = payload["chat_start_restore"]["required_task_set"].clone();
+    let required_task_set =
+        startup_summary_string_array(&payload["chat_start_restore"]["required_task_set"]);
     let required_task_set_summary = payload["chat_start_restore"]["required_task_set_summary"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -4362,9 +4684,7 @@ fn continuity_startup_summary(payload: &Value) -> ContinuityStartupSummary {
         thread_count: payload["chat_start_restore"]["thread_count"]
             .as_u64()
             .unwrap_or_default(),
-        prompt_text_present: payload["chat_start_restore"]["prompt_text"]
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty()),
+        prompt_text_present: public_startup_prompt_text_present(payload),
         execctl_resume_state,
         pending_return_summary: payload["chat_start_restore"]["pending_return_summary"]
             .as_str()
@@ -4375,36 +4695,36 @@ fn continuity_startup_summary(payload: &Value) -> ContinuityStartupSummary {
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .map(ToOwned::to_owned),
-        execctl_resume_obligation,
-        startup_execution_gate: if payload["startup_execution_gate"].is_object() {
-            payload["startup_execution_gate"].clone()
-        } else {
-            fallback_startup_execution_gate(payload)
-        },
-        startup_next_action: if payload["chat_start_restore"]["startup_next_action"].is_object() {
-            payload["chat_start_restore"]["startup_next_action"].clone()
-        } else {
-            json!({
-                "action_version": "startup-next-action-v1",
-                "action_kind": "continue_active_workline",
-                "blocking": false,
-                "reason": "active_workline_restored",
-                "resume_state": payload["chat_start_restore"]["execctl_resume_state"]
-                    .as_str()
-                    .unwrap_or("clear"),
-                "no_silent_drop": true,
-                "headline": payload["chat_start_restore"]["headline"].as_str().unwrap_or(""),
-                "next_step": payload["chat_start_restore"]["next_step"].as_str().unwrap_or(""),
-                "required_task_set": required_task_set.clone(),
-                "required_task_set_summary": required_task_set_summary,
-            })
-        },
+        execctl_resume_obligation: public_startup_execctl_resume_obligation(
+            &execctl_resume_obligation,
+        ),
+        startup_execution_gate: startup_execution_gate_for_public_payload(payload),
+        startup_next_action: public_startup_next_action(
+            &if payload["chat_start_restore"]["startup_next_action"].is_object() {
+                payload["chat_start_restore"]["startup_next_action"].clone()
+            } else {
+                json!({
+                    "action_version": "startup-next-action-v1",
+                    "action_kind": "continue_active_workline",
+                    "blocking": false,
+                    "reason": "active_workline_restored",
+                    "resume_state": payload["chat_start_restore"]["execctl_resume_state"]
+                        .as_str()
+                        .unwrap_or("clear"),
+                    "no_silent_drop": true,
+                    "headline": payload["chat_start_restore"]["headline"].as_str().unwrap_or(""),
+                    "next_step": payload["chat_start_restore"]["next_step"].as_str().unwrap_or(""),
+                    "required_task_set": required_task_set.clone(),
+                    "required_task_set_summary": required_task_set_summary,
+                })
+            },
+        ),
         startup_next_action_summary: payload["chat_start_restore"]["startup_next_action_summary"]
             .as_str()
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned),
         execctl_active_lease: if payload["chat_start_restore"]["execctl_active_lease"].is_object() {
-            payload["chat_start_restore"]["execctl_active_lease"].clone()
+            public_startup_active_lease(&payload["chat_start_restore"]["execctl_active_lease"])
         } else {
             Value::Null
         },
@@ -4413,36 +4733,14 @@ fn continuity_startup_summary(payload: &Value) -> ContinuityStartupSummary {
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned),
         required_return_task: if payload["chat_start_restore"]["required_return_task"].is_object() {
-            payload["chat_start_restore"]["required_return_task"].clone()
+            public_startup_required_return_task(
+                &payload["chat_start_restore"]["required_return_task"],
+            )
         } else {
             Value::Null
         },
         required_task_set,
         required_task_set_summary,
-        project_task_tree: if payload["chat_start_restore"]["project_task_tree"].is_object() {
-            payload["chat_start_restore"]["project_task_tree"].clone()
-        } else {
-            Value::Null
-        },
-        project_task_tree_summary: payload["chat_start_restore"]["project_task_tree_summary"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned),
-        project_task_ledger: if payload["chat_start_restore"]["project_task_ledger"].is_object() {
-            payload["chat_start_restore"]["project_task_ledger"].clone()
-        } else {
-            Value::Null
-        },
-        project_task_ledger_summary: payload["chat_start_restore"]["project_task_ledger_summary"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned),
-        task_graph_projection_validation:
-            if payload["chat_start_restore"]["task_graph_projection_validation"].is_object() {
-                payload["chat_start_restore"]["task_graph_projection_validation"].clone()
-            } else {
-                Value::Null
-            },
         included_reasons_summary: payload["chat_start_restore"]["included_reasons_summary"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -4476,16 +4774,46 @@ pub(crate) fn continuity_startup_summary_json(payload: &Value) -> Value {
         "required_return_task": summary.required_return_task,
         "required_task_set": summary.required_task_set,
         "required_task_set_summary": summary.required_task_set_summary,
-        "required_task_refs": payload["chat_start_restore"]["required_task_refs"],
-        "required_task_refs_integrity": payload["chat_start_restore"]["required_task_refs_integrity"],
-        "project_task_tree": summary.project_task_tree,
-        "project_task_tree_summary": summary.project_task_tree_summary,
-        "project_task_ledger": summary.project_task_ledger,
-        "project_task_ledger_summary": summary.project_task_ledger_summary,
-        "task_graph_projection_validation": summary.task_graph_projection_validation,
         "included_reasons_summary": summary.included_reasons_summary,
         "excluded_reasons_summary": summary.excluded_reasons_summary,
     })
+}
+
+pub(crate) fn continuity_startup_runtime_summary_json(payload: &Value) -> Value {
+    let mut summary = continuity_startup_summary_json(payload);
+    let refs_count = payload["chat_start_restore"]["required_task_refs"]
+        .as_array()
+        .map(|refs| refs.len());
+    let integrity = &payload["chat_start_restore"]["required_task_refs_integrity"];
+    let runtime_refs_summary = json!({
+        "count": refs_count,
+        "integrity_status": integrity["status"].as_str(),
+        "graph_validation_status": integrity["graph_validation"]["status"].as_str(),
+    });
+    if let Some(object) = summary.as_object_mut() {
+        object.insert(
+            "required_task_refs_summary".to_string(),
+            runtime_refs_summary,
+        );
+        if let Some(source_event_id) =
+            payload["chat_start_restore"]["execctl_active_lease"]["source_event_id"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+        {
+            if let Some(lease) = object
+                .get_mut("execctl_active_lease")
+                .and_then(Value::as_object_mut)
+            {
+                lease.insert("source_event_id".to_string(), json!(source_event_id));
+            }
+        }
+        // Preserve legacy schema-presence keys as null, not graph content.
+        object.insert("project_task_tree".to_string(), Value::Null);
+        object.insert("project_task_tree_summary".to_string(), Value::Null);
+        object.insert("project_task_ledger".to_string(), Value::Null);
+        object.insert("project_task_ledger_summary".to_string(), Value::Null);
+    }
+    summary
 }
 
 fn memory_matrix_summary(payload: &Value) -> MemoryMatrixSummary {
@@ -4620,6 +4948,10 @@ async fn tool_warm_cache(cfg: &AppConfig, args: WarmCacheToolArgs) -> Result<Val
             limit_semantic_chunks: args.limit_semantic_chunks,
             at_epoch_ms: None,
             token_source_kind: "proof_warmup_context_pack".to_string(),
+            client_prompt_tokens: None,
+            assistant_generation_tokens: None,
+            tool_overhead_tokens: None,
+            continuity_restore_tokens: None,
         };
         let stats = retrieval::execute_context_pack(cfg, &mut db, &context, true).await?;
         warmed.push(json!({
@@ -5634,7 +5966,7 @@ fn protocol_manifest() -> Value {
         "default_retrieval_mode": "local_strict",
         "startup_contracts": {
             "project_chat_startup": {
-                "contract_version": "continuity-startup-contract-v20",
+                "contract_version": "continuity-startup-contract-v22",
                 "tool": "amai_continuity_startup",
                 "prompt": "amai-continuity-startup",
                 "purpose": "project-scoped continuity restore plus live client-budget discipline before each substantive reply on a new, resumed, or ongoing work surface",
@@ -5694,6 +6026,11 @@ fn protocol_manifest() -> Value {
                     }
                 },
                 "runtime_state_artifact": {
+                    "private_runtime_summary_fields": [
+                        "required_task_refs_summary.count",
+                        "required_task_refs_summary.integrity_status",
+                        "required_task_refs_summary.graph_validation_status"
+                    ],
                     "workspace_runtime_state_relative_path": ".amai/continuity/project-chat-startup-state.json",
                     "workspace_runtime_state_artifact_version": "workspace-startup-runtime-state-v4",
                     "written_by_tool": "amai_continuity_startup",
@@ -5818,11 +6155,7 @@ fn protocol_manifest() -> Value {
                     "execctl_active_lease_summary",
                     "required_return_task",
                     "required_task_set",
-                    "required_task_set_summary",
-                    "project_task_tree",
-                    "project_task_tree_summary",
-                    "project_task_ledger",
-                    "project_task_ledger_summary"
+                    "required_task_set_summary"
                 ],
                 "restored_obligations": [
                     "active_workline",
@@ -5836,11 +6169,7 @@ fn protocol_manifest() -> Value {
                     "execctl_active_lease_summary",
                     "required_return_task",
                     "required_task_set",
-                    "required_task_set_summary",
-                    "project_task_tree",
-                    "project_task_tree_summary",
-                    "project_task_ledger",
-                    "project_task_ledger_summary"
+                    "required_task_set_summary"
                 ],
                 "resume_enforcement": {
                     "contract_field": "execctl_resume_contract_summary",
@@ -6066,7 +6395,6 @@ fn tool_definitions() -> Vec<Value> {
                 "openWorldHint": false
             }
         }),
-        json!({
         json!({
             "name": "amai_memory_matrix",
             "description": "Run the canonical measured memory matrix for Amai and return product-eval verdicts.",
@@ -8551,20 +8879,23 @@ fn validate_tool_request_arguments(
 #[cfg(test)]
 mod tests {
     use super::{
-        ContextPackSummary, ContextPackToolArgs, ContinuityStartupToolArgs, McpConfigArgs,
-        McpError, append_working_state_warning_to_compact_summary, benchmark_coverage_summary,
-        context_pack_contains_primary_project, context_pack_input_schema, context_pack_summary,
+        ContextPackSummary, ContinuityStartupToolArgs, McpConfigArgs, McpError,
+        append_working_state_warning_to_compact_summary, benchmark_coverage_summary,
+        context_pack_contains_primary_project, context_pack_summary,
         context_pack_tool_result_payload, context_pack_tool_stats_block, context_pack_tool_summary,
         continuity_handoff_input_schema, continuity_startup_input_schema,
-        continuity_startup_summary, force_local_strict_retrieval_mode, inject_proof_tool_arguments,
-        mcp_tool_error_result, memory_matrix_summary, new_mcp_proof_thread_id,
+        continuity_startup_summary, continuity_startup_summary_json,
+        continuity_startup_runtime_summary_json, force_local_strict_retrieval_mode,
+        inject_proof_tool_arguments, mcp_tool_error_result, memory_matrix_summary,
+        new_mcp_proof_thread_id, public_startup_prompt_text_present,
+        startup_execution_gate_for_public_payload, validate_startup_tool_result,
         normalized_server_name, observe_snapshot_matrix_summary, observe_snapshot_summary,
         prompt_result, protocol_manifest, render_client_config, resolve_launcher,
         snapshot_has_only_ignored_critical_metrics, stack_preflight_summary, summarize_codes,
-        summarize_namespace_modes, tool_result,
-        validate_initialize_protocol_version, validate_tool_request_arguments,
-        verify_mcp_scope_label, verify_mcp_scope_requires_memory_matrix,
-        verify_mcp_scope_requires_warm_cache, warm_cache_summary,
+        summarize_namespace_modes, tool_result, validate_initialize_protocol_version,
+        validate_tool_request_arguments, verify_mcp_scope_label,
+        verify_mcp_scope_requires_memory_matrix, verify_mcp_scope_requires_warm_cache,
+        warm_cache_summary,
     };
     use crate::cli::VerifyMcpScope;
     use crate::config::AppConfig;
@@ -10822,7 +11153,7 @@ mod tests {
         );
         assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["contract_version"].as_str(),
-            Some("continuity-startup-contract-v20")
+            Some("continuity-startup-contract-v22")
         );
         assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["must_call_before_substantive_work"].as_bool(),
@@ -10872,25 +11203,35 @@ mod tests {
                 .any(|field| field.as_str() == Some("required_return_task"))
         );
         assert!(
-            startup_required_fields
+            !startup_required_fields
                 .iter()
-                .any(|field| field.as_str() == Some("project_task_tree"))
+                .any(|field| field.as_str() == Some("required_task_refs_summary")),
+            "private runtime refs summary must not be listed as a public MCP summary field"
         );
-        assert!(
-            startup_required_fields
-                .iter()
-                .any(|field| field.as_str() == Some("project_task_tree_summary"))
+        assert_eq!(
+            manifest["startup_contracts"]["project_chat_startup"]["runtime_state_artifact"]["private_runtime_summary_fields"],
+            json!([
+                "required_task_refs_summary.count",
+                "required_task_refs_summary.integrity_status",
+                "required_task_refs_summary.graph_validation_status"
+            ])
         );
-        assert!(
-            startup_required_fields
-                .iter()
-                .any(|field| field.as_str() == Some("project_task_ledger"))
-        );
-        assert!(
-            startup_required_fields
-                .iter()
-                .any(|field| field.as_str() == Some("project_task_ledger_summary"))
-        );
+        for excluded_graph_field in [
+            "project_task_tree",
+            "project_task_tree_summary",
+            "project_task_ledger",
+            "project_task_ledger_summary",
+            "task_graph_projection_validation",
+            "required_task_refs",
+            "required_task_refs_integrity",
+        ] {
+            assert!(
+                !startup_required_fields
+                    .iter()
+                    .any(|field| field.as_str() == Some(excluded_graph_field)),
+                "public startup contract must not require {excluded_graph_field}"
+            );
+        }
         assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["runtime_state_artifact"]
                 ["workspace_runtime_state_artifact_version"]
@@ -11374,7 +11715,7 @@ mod tests {
         let expected_target_pattern = continuity::client_budget_target_chat_command_pattern();
         assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["contract_version"].as_str(),
-            Some("continuity-startup-contract-v20")
+            Some("continuity-startup-contract-v22")
         );
         assert_eq!(
             manifest["startup_contracts"]["project_chat_startup"]["live_client_budget_enforcement"]
@@ -11632,7 +11973,36 @@ mod tests {
     }
 
     #[test]
-    fn continuity_startup_summary_surfaces_execctl_and_prompt_state() {
+    fn public_startup_prompt_presence_uses_card_redacted_text() {
+        let payload = json!({
+            "chat_start_restore": {
+                "prompt_text": "Карточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        assert!(!public_startup_prompt_text_present(&payload));
+        assert_eq!(
+            startup_execution_gate_for_public_payload(&payload)["must_read_prompt_text_before_reply"],
+            json!(false)
+        );
+
+        let payload = json!({
+            "chat_start_restore": {
+                "prompt_text": "CHAT_START_RESTORE\nКарточка: PRIVATE_SKILL_ONLY_SENTINEL"
+            }
+        });
+        assert!(public_startup_prompt_text_present(&payload));
+        assert_eq!(
+            continuity::compact_start_restore_for_startup_output(&payload["chat_start_restore"])["prompt_text"],
+            json!("CHAT_START_RESTORE")
+        );
+        assert_eq!(
+            startup_execution_gate_for_public_payload(&payload)["must_read_prompt_text_before_reply"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn continuity_startup_summary_redacts_graph_fields_and_preserves_execctl_state() {
         let payload = json!({
             "continuity_startup": {
                 "project": { "code": "art" },
@@ -11653,56 +12023,122 @@ mod tests {
                     "pending_return_count": 1,
                     "active_task_headline": "Continue runtime auto-start guarantees.",
                     "required_return_headline": "Same-meter spend control",
-                    "required_return_next_step": "Materialize live assistant generation source."
+                    "required_return_next_step": "Materialize live assistant generation source.",
+                    "required_task_set": [{"task_id": "OBLIGATION_GRAPH_TASK_SET_SENTINEL"}],
+                    "required_task_refs": [{"task_id": "OBLIGATION_GRAPH_TASK_SENTINEL"}],
+                    "evidence_refs": [{"snippet": "OBLIGATION_GRAPH_SNIPPET_SENTINEL"}]
                 },
                 "startup_execution_gate": {
                     "gate_version": "startup-execution-gate-v1",
                     "action_kind": "resume_required_return_task",
                     "must_follow_startup_next_action": true,
-                    "unrelated_work_allowed": false
+                    "unrelated_work_allowed": false,
+                    "required_task_refs_count": 1,
+                    "required_task_refs_integrity_status": "resolved",
+                    "required_task_refs_graph_validation_status": "valid",
+                    "graph_validation": {"snippet": "GATE_GRAPH_SNIPPET_SENTINEL"}
                 },
                 "startup_next_action": {
                     "action_kind": "resume_required_return_task",
                     "blocking": true,
                     "headline": "Same-meter spend control",
-                    "next_step": "Materialize live assistant generation source."
+                    "next_step": "Materialize live assistant generation source.",
+                    "required_task_set": [{"task_id": "ACTION_GRAPH_TASK_SET_SENTINEL"}],
+                    "required_task_refs": [{"task_id": "ACTION_GRAPH_TASK_SENTINEL"}],
+                    "required_task_refs_integrity": {"evidence_refs": [{"snippet": "ACTION_GRAPH_SNIPPET_SENTINEL"}]},
+                    "action_bundle": {"graph_projection": {"snippet": "ACTION_BUNDLE_GRAPH_SNIPPET_SENTINEL"}}
                 },
                 "startup_next_action_summary": "resume_required_return_task: Same-meter spend control -> Materialize live assistant generation source.",
                 "execctl_active_lease": {
                     "lease_owner_state": "previous_session_owner",
                     "headline": "Continue runtime auto-start guarantees.",
                     "next_step": "Re-enter the active workline.",
-                    "storage_lane": "ami.execctl_task_leases"
+                    "storage_lane": "ami.execctl_task_leases",
+                    "owner_session_id": "LEASE_OWNER_SESSION_SENTINEL",
+                    "owner_thread_id": "LEASE_OWNER_THREAD_SENTINEL",
+                    "agent_scope": "LEASE_AGENT_SCOPE_SENTINEL",
+                    "graph_projection": {"snippet": "LEASE_GRAPH_SNIPPET_SENTINEL"},
+                    "source_event_id": "EXECCTL_SOURCE_EVENT_SENTINEL"
                 },
                 "execctl_active_lease_summary": "previous_session_owner: Continue runtime auto-start guarantees. -> Re-enter the active workline.",
                 "required_return_task": {
                     "headline": "Same-meter spend control",
-                    "next_step": "Materialize live assistant generation source."
+                    "next_step": "Materialize live assistant generation source.",
+                    "task_id": "RETURN_TASK_ID_SENTINEL",
+                    "evidence_refs": [{"snippet": "RETURN_TASK_SNIPPET_SENTINEL"}]
                 },
                 "required_task_set": [
                     "Materialize live assistant generation source.",
                     "Reconcile downstream startup consumers."
                 ],
                 "required_task_set_summary": "2 задач(и): Materialize live assistant generation source.",
+                "required_task_refs": [{
+                    "task_id": "REQUIRED_TASK_REF_SENTINEL",
+                    "authoritative_event_id": "REQUIRED_TASK_EVENT_SENTINEL",
+                    "headline": "Required task ref headline",
+                    "next_step": "Resume the required task",
+                    "sequence": 1,
+                    "queued_at_epoch_ms": 1775412360000u64,
+                    "resume_state": "required",
+                    "queued_reason": "pending_return",
+                    "source_parent_task_id": "REQUIRED_PARENT_TASK_SENTINEL",
+                    "source_parent_event_id": "REQUIRED_PARENT_EVENT_SENTINEL",
+                    "source_parent_kind": "execctl_required_return",
+                    "source_kind": "execctl_task_ledger",
+                    "truth_claim": false,
+                    "evidence_refs": [{"snippet": "REQUIRED_TASK_REF_SNIPPET_SENTINEL"}]
+                }],
+                "required_task_refs_integrity": {
+                    "version": "required-task-refs-integrity-v1",
+                    "status": "resolved",
+                    "reason": "queue_links_verified",
+                    "count": 1,
+                    "truth_claim": false,
+                    "fingerprint": "REQUIRED_TASK_REFS_INTEGRITY_SENTINEL",
+                    "source": {
+                        "parent_task_id": "REQUIRED_PARENT_TASK_SENTINEL",
+                        "parent_event_id": "REQUIRED_PARENT_EVENT_SENTINEL",
+                        "evidence_refs": [{"snippet": "INTEGRITY_SOURCE_SNIPPET_SENTINEL"}]
+                    },
+                    "graph_validation": {
+                        "status": "valid",
+                        "reason": "required_refs_match_graph",
+                        "validated_required_task_refs_count": 1,
+                        "truth_claim": false,
+                        "source_truth_tables": ["ami.task_nodes", "ami.task_events"],
+                        "evidence_refs": [{"snippet": "INTEGRITY_GRAPH_SNIPPET_SENTINEL"}]
+                    }
+                },
                 "project_task_tree": {
                     "open_tasks_count": 2,
                     "nodes": [
-                        {"task_role": "active", "headline": "Continue runtime auto-start guarantees."},
+                        {
+                            "task_role": "active",
+                            "headline": "Continue runtime auto-start guarantees.",
+                            "task_id": "GRAPH_TREE_TASK_ID_SENTINEL",
+                            "evidence_refs": [{
+                                "evidence_node_id": "GRAPH_EVIDENCE_NODE_SENTINEL",
+                                "snippet": "GRAPH_TREE_SNIPPET_SENTINEL"
+                            }]
+                        },
                         {"task_role": "pending_return", "headline": "Same-meter spend control"}
                     ]
                 },
-                "project_task_tree_summary": "active: Continue runtime auto-start guarantees.; pending_return(1): Same-meter spend control -> Materialize live assistant generation source.",
+                "project_task_tree_summary": "GRAPH_TREE_SUMMARY_SENTINEL",
                 "project_task_ledger": {
                     "open_tasks_count": 2,
                     "historical_handoffs_count": 3,
-                    "entries": [
-                        {"task_role": "active", "headline": "Continue runtime auto-start guarantees."}
-                    ]
+                    "entries": [{
+                        "task_role": "active",
+                        "headline": "Continue runtime auto-start guarantees.",
+                        "task_id": "GRAPH_LEDGER_TASK_ID_SENTINEL",
+                        "evidence_refs": [{"snippet": "GRAPH_LEDGER_SNIPPET_SENTINEL"}]
+                    }]
                 },
-                "project_task_ledger_summary": "active: Continue runtime auto-start guarantees.; pending_return(1); historical_handoffs(3)",
+                "project_task_ledger_summary": "GRAPH_LEDGER_SUMMARY_SENTINEL",
                 "task_graph_projection_validation": {
                     "status": "fallback_to_execctl_ledger",
-                    "reason": "legacy_hot_historical_nodes_present",
+                    "reason": "GRAPH_VALIDATION_REASON_SENTINEL",
                     "truth_claim": false
                 },
                 "included_reasons_summary": "exact_documents (1) — Exact layer matched.",
@@ -11777,31 +12213,151 @@ mod tests {
                 .as_deref()
                 .is_some_and(|value| value.contains("2 задач(и)"))
         );
-        assert_eq!(summary.project_task_tree["open_tasks_count"], json!(2));
-        assert!(
-            summary
-                .project_task_tree_summary
-                .as_deref()
-                .is_some_and(|value| value.contains("pending_return(1)"))
+        let public_summary = continuity_startup_summary_json(&payload);
+        for field in [
+            "required_task_refs",
+            "required_task_refs_integrity",
+            "required_task_refs_summary",
+            "project_task_tree",
+            "project_task_tree_summary",
+            "project_task_ledger",
+            "project_task_ledger_summary",
+            "task_graph_projection_validation",
+        ] {
+            assert!(
+                public_summary.get(field).is_none(),
+                "public summary leaked {field}"
+            );
+        }
+        let serialized = serde_json::to_string(&public_summary).expect("serialize public summary");
+        for sentinel in [
+            "REQUIRED_TASK_REF_SENTINEL",
+            "REQUIRED_TASK_REF_SNIPPET_SENTINEL",
+            "REQUIRED_TASK_REFS_INTEGRITY_SENTINEL",
+            "OBLIGATION_GRAPH_TASK_SET_SENTINEL",
+            "OBLIGATION_GRAPH_TASK_SENTINEL",
+            "OBLIGATION_GRAPH_SNIPPET_SENTINEL",
+            "GATE_GRAPH_SNIPPET_SENTINEL",
+            "ACTION_GRAPH_TASK_SET_SENTINEL",
+            "ACTION_GRAPH_TASK_SENTINEL",
+            "ACTION_GRAPH_SNIPPET_SENTINEL",
+            "ACTION_BUNDLE_GRAPH_SNIPPET_SENTINEL",
+            "LEASE_OWNER_SESSION_SENTINEL",
+            "LEASE_OWNER_THREAD_SENTINEL",
+            "LEASE_AGENT_SCOPE_SENTINEL",
+            "LEASE_GRAPH_SNIPPET_SENTINEL",
+            "EXECCTL_SOURCE_EVENT_SENTINEL",
+            "RETURN_TASK_ID_SENTINEL",
+            "RETURN_TASK_SNIPPET_SENTINEL",
+            "GRAPH_TREE_TASK_ID_SENTINEL",
+            "GRAPH_EVIDENCE_NODE_SENTINEL",
+            "GRAPH_TREE_SNIPPET_SENTINEL",
+            "GRAPH_TREE_SUMMARY_SENTINEL",
+            "GRAPH_LEDGER_TASK_ID_SENTINEL",
+            "GRAPH_LEDGER_SNIPPET_SENTINEL",
+            "GRAPH_LEDGER_SUMMARY_SENTINEL",
+            "GRAPH_VALIDATION_REASON_SENTINEL",
+        ] {
+            assert!(
+                !serialized.contains(sentinel),
+                "public summary leaked {sentinel}"
+            );
+        }
+        assert_eq!(
+            public_summary["startup_execution_gate"]["required_action_kind_when_resume_required"],
+            json!("resume_required_return_task")
         );
         assert_eq!(
-            summary.project_task_ledger["historical_handoffs_count"],
-            json!(3)
-        );
-        assert!(
-            summary
-                .project_task_ledger_summary
-                .as_deref()
-                .is_some_and(|value| value.contains("historical_handoffs(3)"))
+            public_summary["execctl_active_lease"]["lease_owner_state"],
+            json!("previous_session_owner")
         );
         assert_eq!(
-            summary.task_graph_projection_validation["status"],
-            json!("fallback_to_execctl_ledger")
+            public_summary["required_return_task"]["headline"],
+            json!("Same-meter spend control")
         );
         assert_eq!(
-            summary.task_graph_projection_validation["truth_claim"],
-            json!(false)
+            public_summary["required_task_set"][0],
+            json!("Materialize live assistant generation source.")
         );
+        assert!(public_summary["execctl_resume_obligation"]["required_task_set"].is_null());
+        assert!(public_summary["startup_next_action"]["required_task_set"].is_null());
+
+        let runtime_summary = continuity_startup_runtime_summary_json(&payload);
+        assert_eq!(
+            runtime_summary["required_task_refs_summary"]["count"],
+            json!(1)
+        );
+        assert_eq!(
+            runtime_summary["required_task_refs_summary"]["integrity_status"],
+            json!("resolved")
+        );
+        assert_eq!(
+            runtime_summary["required_task_refs_summary"]["graph_validation_status"],
+            json!("valid")
+        );
+        assert_eq!(
+            runtime_summary["startup_next_action"]["no_silent_drop"],
+            json!(true)
+        );
+        assert_eq!(
+            runtime_summary["execctl_active_lease"]["source_event_id"],
+            json!("EXECCTL_SOURCE_EVENT_SENTINEL")
+        );
+        for field in [
+            "required_task_refs",
+            "required_task_refs_integrity",
+            "project_task_tree",
+            "project_task_tree_summary",
+            "project_task_ledger",
+            "project_task_ledger_summary",
+            "task_graph_projection_validation",
+        ] {
+            if field.starts_with("project_task_") {
+                assert!(runtime_summary.get(field).is_some());
+                assert!(runtime_summary[field].is_null());
+            } else {
+                assert!(runtime_summary.get(field).is_none());
+            }
+        }
+        let runtime_serialized =
+            serde_json::to_string(&runtime_summary).expect("serialize runtime summary");
+        for sentinel in [
+            "REQUIRED_TASK_REF_SENTINEL",
+            "REQUIRED_TASK_EVENT_SENTINEL",
+            "REQUIRED_TASK_REF_SNIPPET_SENTINEL",
+            "OBLIGATION_GRAPH_TASK_SET_SENTINEL",
+            "OBLIGATION_GRAPH_TASK_SENTINEL",
+            "OBLIGATION_GRAPH_SNIPPET_SENTINEL",
+            "GATE_GRAPH_SNIPPET_SENTINEL",
+            "ACTION_GRAPH_TASK_SET_SENTINEL",
+            "ACTION_GRAPH_TASK_SENTINEL",
+            "ACTION_GRAPH_SNIPPET_SENTINEL",
+            "ACTION_BUNDLE_GRAPH_SNIPPET_SENTINEL",
+            "LEASE_OWNER_SESSION_SENTINEL",
+            "LEASE_OWNER_THREAD_SENTINEL",
+            "LEASE_AGENT_SCOPE_SENTINEL",
+            "LEASE_GRAPH_SNIPPET_SENTINEL",
+            "RETURN_TASK_ID_SENTINEL",
+            "RETURN_TASK_SNIPPET_SENTINEL",
+            "REQUIRED_TASK_REFS_INTEGRITY_SENTINEL",
+            "REQUIRED_PARENT_TASK_SENTINEL",
+            "REQUIRED_PARENT_EVENT_SENTINEL",
+            "INTEGRITY_SOURCE_SNIPPET_SENTINEL",
+            "INTEGRITY_GRAPH_SNIPPET_SENTINEL",
+            "GRAPH_TREE_TASK_ID_SENTINEL",
+            "GRAPH_EVIDENCE_NODE_SENTINEL",
+            "GRAPH_TREE_SNIPPET_SENTINEL",
+            "GRAPH_TREE_SUMMARY_SENTINEL",
+            "GRAPH_LEDGER_TASK_ID_SENTINEL",
+            "GRAPH_LEDGER_SNIPPET_SENTINEL",
+            "GRAPH_LEDGER_SUMMARY_SENTINEL",
+            "GRAPH_VALIDATION_REASON_SENTINEL",
+        ] {
+            assert!(
+                !runtime_serialized.contains(sentinel),
+                "runtime summary leaked {sentinel}"
+            );
+        }
     }
 
     #[test]
@@ -11833,6 +12389,106 @@ mod tests {
         assert!(summary.startup_execution_gate["required_task_set_count"].is_null());
         assert!(summary.startup_execution_gate["required_task_set_present"].is_null());
         assert!(summary.startup_execution_gate["must_preserve_required_task_set"].is_null());
+    }
+
+    #[test]
+    fn validate_startup_tool_result_rejects_nested_graph_payload_outside_summary() {
+        let safe_result = json!({
+            "continuity_startup": {"summary_only": true},
+            "chat_start_restore": {
+                "summary_only": true,
+                "prompt_text": "CHAT_START_RESTORE\nCurrent active line"
+            },
+            "delivery_surface_restore": {
+                "summary_only": true,
+                "prompt_text": "CHAT_START_RESTORE\nCurrent active line"
+            },
+            "working_state_restore": {
+                "summary_only": true,
+                "current_goal": "Current active line",
+                "state_lineage": {"authoritative_event_id": "evt-123"}
+            },
+            "tool_runtime_reconcile": null,
+            "continuity_startup_summary": {
+                "project_code": "amai",
+                "prompt_text_present": true,
+                "startup_next_action": {"action_kind": "continue_active_workline"},
+                "startup_execution_gate": {"action_kind": "continue_active_workline"},
+                "required_return_task": null,
+                "required_task_set": [],
+                "required_task_set_summary": null,
+                "execctl_active_lease": {"lease_owner_state": "same_session_owner"},
+                "execctl_active_lease_summary": "same_session_owner"
+            }
+        });
+        assert!(validate_startup_tool_result(&safe_result, "amai").is_ok());
+
+        for field in ["chat_start_restore", "delivery_surface_restore"] {
+            let mut leaked_prompt_card = safe_result.clone();
+            leaked_prompt_card[field]["prompt_text"] =
+                json!("CHAT_START_RESTORE\nКарточка: PRIVATE_SKILL_PROMPT_SENTINEL");
+            let error = validate_startup_tool_result(&leaked_prompt_card, "amai")
+                .expect_err("non-principal-bound skill text must not cross in prompt aliases");
+            assert!(error.to_string().contains("prompt_text"));
+        }
+
+        let mut leaked_skill_card = safe_result.clone();
+        leaked_skill_card["working_state_restore"]["skill_execution_card"] = json!({
+            "headline": "Procedural card",
+            "evidence_refs": [{"snippet": "SKILL_CARD_EVIDENCE_SNIPPET_SENTINEL"}]
+        });
+        let error = validate_startup_tool_result(&leaked_skill_card, "amai")
+            .expect_err("principal-unverified skill cards must not cross the public MCP boundary");
+        assert!(error.to_string().contains("skill_execution_card"));
+
+        let mut leaked_tree = safe_result.clone();
+        leaked_tree["delivery_surface_restore"]["project_task_tree"] = json!({
+            "nodes": [{"task_id": "DELIVERY_GRAPH_TASK_SENTINEL"}]
+        });
+        let error = validate_startup_tool_result(&leaked_tree, "amai")
+            .expect_err("graph projection must not cross through the delivery alias");
+        assert!(error.to_string().contains("project_task_tree"));
+
+        for forbidden_key in [
+            "canonical_eval",
+            "graph_projection",
+            "task_graph_projection",
+            "repo_root",
+            "source_event_id",
+            "skill_id",
+            "skill_owner_scope",
+            "skill_execution_card",
+            "skill_execution_card_summary",
+        ] {
+            let mut leaked = safe_result.clone();
+            leaked["working_state_restore"][forbidden_key] = json!({
+                "nested": {"sentinel": "PUBLIC_GRAPH_BOUNDARY_SENTINEL"}
+            });
+            let error = validate_startup_tool_result(&leaked, "amai")
+                .expect_err("forbidden graph-related root payload key must fail closed");
+            assert!(error.to_string().contains(forbidden_key));
+        }
+
+        let mut leaked_root = safe_result.clone();
+        leaked_root["unexpected_root_payload"] = json!({"safe_looking": true});
+        let error = validate_startup_tool_result(&leaked_root, "amai")
+            .expect_err("unknown root fields must fail closed");
+        assert!(error.to_string().contains("unexpected_root_payload"));
+
+        let mut missing_working_state = safe_result.clone();
+        missing_working_state
+            .as_object_mut()
+            .expect("structured startup result")
+            .remove("working_state_restore");
+        let error = validate_startup_tool_result(&missing_working_state, "amai")
+            .expect_err("missing working-state field must fail closed");
+        assert!(error.to_string().contains("working_state_restore"));
+
+        let mut leaked_runtime_reconcile = safe_result.clone();
+        leaked_runtime_reconcile["tool_runtime_reconcile"] = json!({"applied": true});
+        let error = validate_startup_tool_result(&leaked_runtime_reconcile, "amai")
+            .expect_err("untyped runtime reconcile data must fail closed");
+        assert!(error.to_string().contains("tool_runtime_reconcile"));
     }
 
     #[test]

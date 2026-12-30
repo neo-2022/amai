@@ -183,7 +183,9 @@ pub async fn require_existing_mcp_memory_principal(
         anyhow::bail!("memory access denied: configured MCP principal is not active");
     }
     if existing_workspace_id != workspace_id {
-        anyhow::bail!("memory access denied: configured MCP principal is bound to a different workspace");
+        anyhow::bail!(
+            "memory access denied: configured MCP principal is bound to a different workspace"
+        );
     }
     Ok(())
 }

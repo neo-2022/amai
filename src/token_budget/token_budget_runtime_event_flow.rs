@@ -529,15 +529,30 @@ pub(super) async fn client_budget_target_percent_for_repo(
     let Ok(project) = postgres::get_project_by_repo_root(db, &repo_root_display).await else {
         return Ok(working_state::default_client_budget_target_percent());
     };
-    let snapshot =
-        postgres::latest_working_state_restore_snapshot_for_project(db, &project.code).await?;
-    Ok(snapshot
-        .as_ref()
-        .map(|value| {
-            working_state::client_budget_target_percent_from_restore_context(
-                &value["working_state_restore"],
-            )
-        })
+    // Provider target is persisted as its own explicit operator event.
+    // Read that event directly instead of coupling provider reporting to the
+    // generic Continuity restore projection.
+    let row = db
+        .query_opt(
+            r#"
+            SELECT payload->'working_state_event'->>'client_budget_target_percent'
+            FROM ami.observability_snapshots
+            WHERE snapshot_kind = 'working_state_event'
+              AND scope_project_code = $1
+              AND payload #>> '{working_state_event,event_kind}' = 'client_budget_target_update'
+            ORDER BY COALESCE(
+                captured_at_epoch_ms,
+                (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
+            ) DESC, created_at DESC
+            LIMIT 1
+            "#,
+            &[&project.code],
+        )
+        .await?;
+    Ok(row
+        .and_then(|row| row.get::<_, Option<String>>(0))
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(working_state::normalize_client_budget_target_percent)
         .unwrap_or_else(working_state::default_client_budget_target_percent))
 }
 

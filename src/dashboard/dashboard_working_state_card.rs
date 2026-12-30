@@ -60,173 +60,6 @@ fn summarize_working_state_result(value: Option<&str>) -> String {
     compact_dashboard_text(Some(raw), 108, "ещё нет данных")
 }
 
-fn working_state_task_graph_projection_status(restore: &Value) -> Option<&str> {
-    restore["task_graph_projection_validation"]["status"]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn working_state_task_graph_projection_is_validated(restore: &Value) -> bool {
-    let validation = &restore["task_graph_projection_validation"];
-    validation["status"].as_str() == Some("valid")
-        && validation["validation_state"].as_str() == Some("valid")
-        && validation["projection_source"].as_str() == Some("graph_first_sql_validated")
-        && validation["truth_claim"].as_bool() == Some(false)
-}
-
-fn russian_count_form<'a>(
-    count: u64,
-    singular: &'a str,
-    paucal: &'a str,
-    plural: &'a str,
-) -> &'a str {
-    let remainder_10 = count % 10;
-    let remainder_100 = count % 100;
-    if remainder_10 == 1 && remainder_100 != 11 {
-        singular
-    } else if (2..=4).contains(&remainder_10) && !(12..=14).contains(&remainder_100) {
-        paucal
-    } else {
-        plural
-    }
-}
-
-fn working_state_task_graph_legacy_debt_summary(validation: &Value) -> Option<String> {
-    let deprecated = validation["deprecated_sql_nodes_count"]
-        .as_u64()
-        .unwrap_or(0);
-    let quarantined = validation["quarantined_sql_nodes_count"]
-        .as_u64()
-        .unwrap_or(0);
-    let excluded_total = validation["projection_excluded_sql_nodes_count"]
-        .as_u64()
-        .unwrap_or(0);
-    if excluded_total == 0 && deprecated == 0 && quarantined == 0 {
-        return None;
-    }
-    let mut parts = Vec::new();
-    if deprecated > 0 {
-        parts.push(format!(
-            "{} {}",
-            format_u64(Some(deprecated)),
-            russian_count_form(deprecated, "устаревший", "устаревших", "устаревших",)
-        ));
-    }
-    if quarantined > 0 {
-        parts.push(format!(
-            "{} {}",
-            format_u64(Some(quarantined)),
-            russian_count_form(quarantined, "карантинный", "карантинных", "карантинных",)
-        ));
-    }
-    if parts.is_empty() {
-        parts.push(format!("{} legacy", format_u64(Some(excluded_total))));
-    }
-    Some(format!("отфильтровано из legacy: {}", parts.join(", ")))
-}
-
-fn working_state_task_graph_projection_operator_summary(restore: &Value) -> Option<String> {
-    let validation = &restore["task_graph_projection_validation"];
-    if !validation.is_object() {
-        return None;
-    }
-    let status = working_state_task_graph_projection_status(restore)?;
-    if working_state_task_graph_projection_is_validated(restore) {
-        if let Some(debt) = working_state_task_graph_legacy_debt_summary(validation) {
-            return Some(format!("validated graph-first projection • {debt}"));
-        }
-        if validation["warnings"]["projection_preview_limited"].as_bool() == Some(true) {
-            return Some("validated graph-first projection • compact preview limited".to_string());
-        }
-        return Some("validated graph-first projection".to_string());
-    }
-    let reason = validation["reason"]
-        .as_str()
-        .map(humanize_identifier)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "причина не surfaced".to_string());
-    Some(format!("{status} • {reason}"))
-}
-
-#[derive(Debug, Clone, Default)]
-struct WorkingStateTaskGraphSurface {
-    validated: bool,
-    requires_attention: bool,
-    operator_summary: Option<String>,
-    note_sentence: Option<String>,
-    tooltip_sentence: Option<String>,
-    status_label: Option<String>,
-    tree_summary: Option<String>,
-    ledger_summary: Option<String>,
-}
-
-fn build_working_state_task_graph_surface(restore: &Value) -> WorkingStateTaskGraphSurface {
-    let mut surface = WorkingStateTaskGraphSurface::default();
-    let Some(operator_summary) = working_state_task_graph_projection_operator_summary(restore)
-    else {
-        return surface;
-    };
-    let validation = &restore["task_graph_projection_validation"];
-    let validated = working_state_task_graph_projection_is_validated(restore);
-    surface.validated = validated;
-    surface.requires_attention = !validated;
-    surface.operator_summary = Some(operator_summary);
-    if validated {
-        surface.tree_summary = restore["project_task_tree_summary"]
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
-        surface.ledger_summary = restore["project_task_ledger_summary"]
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
-        if let Some(debt) = working_state_task_graph_legacy_debt_summary(validation) {
-            surface.note_sentence = Some(format!(
-                "В compact-проекции задач legacy-долг уже отфильтрован: {debt}."
-            ));
-            surface.tooltip_sentence = Some(format!(
-                "Validated graph-first path уже отфильтровал legacy-долг: {debt}."
-            ));
-        } else if validation["warnings"]["projection_preview_limited"].as_bool() == Some(true) {
-            surface.note_sentence = Some(
-                "Полный validated SQL-набор уже дочитан, а compact preview просто ужат до короткой операторской формы."
-                    .to_string(),
-            );
-            surface.tooltip_sentence = Some(
-                "compact preview limited не означает fallback: validated graph-first projection уже materialized."
-                    .to_string(),
-            );
-        }
-        return surface;
-    }
-
-    let reason = validation["reason"]
-        .as_str()
-        .map(humanize_identifier)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "причина не surfaced".to_string());
-    let status = working_state_task_graph_projection_status(restore).unwrap_or("unknown");
-    surface.status_label = Some("граф через fallback".to_string());
-    surface.note_sentence = Some(format!(
-        "Граф задач сейчас идёт не по validated SQL-проекции, а через {status}: {reason}."
-    ));
-    surface.tooltip_sentence = Some(format!(
-        "Task-graph projection сейчас degraded: validated graph-first projection недоступна и surfaced как {status}. Причина: {reason}."
-    ));
-    surface
-}
-
-fn worsen_working_state_status<'a>(current: &'a str, candidate: &'a str) -> &'a str {
-    match candidate {
-        "alert" => "alert",
-        "waiting" if current == "pass" || current == "unknown" => "waiting",
-        _ => current,
-    }
-}
-
 pub(super) fn summarize_working_state_goal(
     value: Option<&str>,
     last_command: Option<&str>,
@@ -495,7 +328,6 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
     let restore_confidence = restore["restore_confidence"]
         .as_str()
         .unwrap_or("preliminary");
-    let task_graph_surface = build_working_state_task_graph_surface(restore);
     let recent_queries = restore["recent_queries"]
         .as_array()
         .map(|items| items.len() as u64)
@@ -554,9 +386,6 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
         _ if events_count.unwrap_or(0) > 0 => "waiting",
         _ => "unknown",
     };
-    if task_graph_surface.requires_attention {
-        status = worsen_working_state_status(status, "alert");
-    }
     if live_turn_activity.is_some() && status == "unknown" {
         status = "waiting";
     }
@@ -575,17 +404,6 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
             "Что дальше",
             next_step.clone(),
             Some("Какой следующий шаг сейчас считается основным."),
-        ),
-        metric_row(
-            "Состояние проекции",
-            compact_dashboard_text(
-                task_graph_surface.operator_summary.as_deref(),
-                108,
-                "ещё нет данных",
-            ),
-            Some(
-                "Показывает, validated ли текущая task-graph truth-проекция и есть ли surfaced legacy-долг или fallback.",
-            ),
         ),
         metric_row(
             "Последний результат",
@@ -630,24 +448,6 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
             Some("Сколько подтверждённых событий уже есть у этой рабочей линии."),
         ),
     ];
-    if task_graph_surface.validated {
-        if let Some(tree_summary) = task_graph_surface.tree_summary.as_deref() {
-            rows.push(metric_row(
-                "Сводка графа",
-                compact_dashboard_text(Some(tree_summary), 108, "ещё нет данных"),
-                Some("Короткая operator-facing сводка по текущей validated task-graph проекции."),
-            ));
-        }
-        if let Some(ledger_summary) = task_graph_surface.ledger_summary.as_deref() {
-            rows.push(metric_row(
-                "Сводка ленты",
-                compact_dashboard_text(Some(ledger_summary), 108, "ещё нет данных"),
-                Some(
-                    "Короткая operator-facing сводка по active/historical state этой рабочей линии.",
-                ),
-            ));
-        }
-    }
     if recent_queries > 0 {
         rows.push(metric_row(
             "Недавние запросы",
@@ -661,18 +461,7 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
     }
 
     let live_turn_note_present = live_turn_note_sentence.is_some();
-    let projection_note_sentence = task_graph_surface.note_sentence.clone();
     let card_note = if let Some(ref note_sentence) = live_turn_note_sentence {
-        format!(
-            "Короткая сводка по текущей работе. Следующий шаг: {}. {}{}",
-            next_step,
-            note_sentence,
-            projection_note_sentence
-                .as_deref()
-                .map(|value| format!(" {value}"))
-                .unwrap_or_default()
-        )
-    } else if let Some(note_sentence) = projection_note_sentence.as_deref() {
         format!(
             "Короткая сводка по текущей работе. Следующий шаг: {}. {}",
             next_step, note_sentence
@@ -695,9 +484,6 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
         Some("Показывает простую сводку по текущей работе в этом репозитории: что делаем, что дальше и на чём сейчас сфокусированы.".to_string()),
         rows,
     );
-    if let Some(status_label) = task_graph_surface.status_label.as_deref() {
-        card = with_status_label(card, status_label);
-    }
     if status == "waiting" {
         let waiting_label = if live_turn_note_sentence
             .as_deref()
@@ -712,11 +498,6 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
         card = with_status_label(card, waiting_label);
     }
     if status != "pass" {
-        let projection_tooltip_suffix = task_graph_surface
-            .tooltip_sentence
-            .as_deref()
-            .map(|value| format!("\n- {value}"))
-            .unwrap_or_default();
         let tooltip = if status == "alert" {
             format!(
                 "Статус требует внимания по следующим причинам:\n- Уверенность в этом рабочем снимке пока {}.\n- Последний локальный снимок сделан {}.\n- Рабочая линия уже содержит {}, но снимок ещё недостаточно устойчив.\n- Следующий обязательный шаг сейчас: {}.",
@@ -724,7 +505,7 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
                 snapshot_age,
                 format_count_with_word(events_count.unwrap_or(0), "событие", "события", "событий"),
                 next_step
-            ) + &projection_tooltip_suffix
+            )
         } else if status == "waiting" {
             if live_turn_note_sentence
                 .as_deref()
@@ -740,7 +521,7 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
                         "событий"
                     ),
                     next_step
-                ) + &projection_tooltip_suffix
+                )
             } else {
                 format!(
                     "Статус пока не может считаться нормальным по следующим причинам:\n- Уверенность в этом рабочем снимке пока {}.\n- Последний локальный снимок сделан {}.\n- Рабочая линия уже содержит {}, но для устойчивого локального снимка нужно больше подтверждённых событий.\n- Следующий обязательный шаг сейчас: {}.",
@@ -753,11 +534,10 @@ pub(super) fn working_state_live_card(snapshot: &Value) -> Value {
                         "событий"
                     ),
                     next_step
-                ) + &projection_tooltip_suffix
+                )
             }
         } else {
             "Статус пока не может считаться нормальным по следующим причинам:\n- Рабочая линия ещё не накопила достаточно надёжный рабочий снимок.\n- Пока панель видит только предварительный или почти пустой след текущей работы.".to_string()
-                + &projection_tooltip_suffix
         };
         card = with_status_tooltip(card, &tooltip);
     }
@@ -1220,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn working_state_card_surfaces_validated_task_graph_debt() {
+    fn working_state_card_redacts_graph_projection_and_preserves_baseline_fields() {
         let snapshot = json!({
             "captured_at_epoch_ms": 1775412360000u64,
             "latest_repo_working_state_restore": {
@@ -1229,15 +1009,15 @@ mod tests {
                     "project": { "code": "amai" },
                     "namespace": { "code": "continuity" },
                     "events_count": 4u64,
-                    "current_goal": "Keep startup and dashboard truth aligned",
-                    "next_step": "Surface excluded legacy debt in the current-work card.",
+                    "current_goal": "Сохранить согласованность состояния запуска и текущей работы",
+                    "next_step": "Показать отфильтрованный долг в карточке текущей работы.",
                     "last_command": "continuity handoff",
-                    "last_results_summary": "graph-first runtime artifact already carries excluded legacy debt",
+                    "last_results_summary": "Предыдущий шаг завершён, рабочая сводка сохранена.",
                     "active_files": [],
                     "recent_queries": [],
                     "restore_confidence": "high",
-                    "project_task_tree_summary": "active: Real Amai work first; open(14); excluded_legacy(2396 deprecated)",
-                    "project_task_ledger_summary": "active: Real Amai work first; open(14); pending_return(0); excluded_legacy(2396 deprecated)",
+                    "project_task_tree_summary": "active: Real Amai work first; open(14); excluded_legacy(2396 deprecated); task_id=TASK_GRAPH_ID_SENTINEL; source_snippet=TREE_SNIPPET_SENTINEL",
+                    "project_task_ledger_summary": "active: Real Amai work first; open(14); pending_return(0); excluded_legacy(2396 deprecated); evidence_ref=EVIDENCE_REF_ID_SENTINEL; existence=EDGE_EXISTS_SENTINEL",
                     "task_graph_projection_validation": {
                         "status": "valid",
                         "validation_state": "valid",
@@ -1245,7 +1025,22 @@ mod tests {
                         "truth_claim": false,
                         "projection_excluded_sql_nodes_count": 2396,
                         "deprecated_sql_nodes_count": 2396,
-                        "quarantined_sql_nodes_count": 0
+                        "quarantined_sql_nodes_count": 0,
+                        "task_id": "TASK_GRAPH_ID_SENTINEL",
+                        "evidence_refs": [
+                            {
+                                "evidence_node_id": "EVIDENCE_NODE_ID_SENTINEL",
+                                "entity_id": "EVIDENCE_ENTITY_ID_SENTINEL",
+                                "entity_revision": 17,
+                                "source_event_ref": "SOURCE_EVENT_REF_SENTINEL",
+                                "artifact_ref": "ARTIFACT_REF_SENTINEL",
+                                "message_ref": "MESSAGE_REF_SENTINEL",
+                                "evidence_span": "EVIDENCE_SPAN_SENTINEL",
+                                "snippet": "EVIDENCE_SNIPPET_SENTINEL",
+                                "exists": true,
+                                "existence_metadata": "EXISTENCE_METADATA_SENTINEL"
+                            }
+                        ]
                     }
                 }
             }
@@ -1254,41 +1049,55 @@ mod tests {
         let card = working_state_live_card(&snapshot);
         assert_eq!(card["status"].as_str(), Some("pass"));
         let rows = card["rows"].as_array().expect("rows");
-        let projection_row = rows
-            .iter()
-            .find(|row| row["label"].as_str() == Some("Состояние проекции"))
-            .expect("projection row");
-        assert!(projection_row["value"].as_str().is_some_and(|value| {
-            value.contains("validated graph-first projection")
-                && value.contains("2396")
-                && value.contains("устаревших")
+        for graph_row in ["Состояние проекции", "Сводка графа", "Сводка ленты"]
+        {
+            assert!(rows
+                .iter()
+                .all(|row| row["label"].as_str() != Some(graph_row)));
+        }
+        let serialized = serde_json::to_string(&card).expect("serialize redacted card");
+        for sentinel in [
+            "validated graph-first projection",
+            "excluded_legacy(2396 deprecated)",
+            "pending_return(0)",
+            "2396",
+            "TASK_GRAPH_ID_SENTINEL",
+            "TREE_SNIPPET_SENTINEL",
+            "EVIDENCE_REF_ID_SENTINEL",
+            "EDGE_EXISTS_SENTINEL",
+            "EVIDENCE_NODE_ID_SENTINEL",
+            "EVIDENCE_ENTITY_ID_SENTINEL",
+            "SOURCE_EVENT_REF_SENTINEL",
+            "ARTIFACT_REF_SENTINEL",
+            "MESSAGE_REF_SENTINEL",
+            "EVIDENCE_SPAN_SENTINEL",
+            "EVIDENCE_SNIPPET_SENTINEL",
+            "EXISTENCE_METADATA_SENTINEL",
+        ] {
+            assert!(
+                !serialized.contains(sentinel),
+                "graph sentinel leaked: {sentinel}"
+            );
+        }
+        assert!(card["value"].as_str().is_some_and(|value| {
+            value.contains("Сохранить согласованность состояния запуска и текущей работы")
         }));
-        let tree_row = rows
-            .iter()
-            .find(|row| row["label"].as_str() == Some("Сводка графа"))
-            .expect("tree row");
-        assert!(
-            tree_row["value"]
-                .as_str()
-                .is_some_and(|value| value.contains("excluded_legacy(2396 deprecated)"))
-        );
-        let ledger_row = rows
-            .iter()
-            .find(|row| row["label"].as_str() == Some("Сводка ленты"))
-            .expect("ledger row");
-        assert!(
-            ledger_row["value"]
-                .as_str()
-                .is_some_and(|value| value.contains("excluded_legacy(2396 deprecated)"))
-        );
-        assert!(card["note"].as_str().is_some_and(|value| {
-            value.contains("legacy-долг уже отфильтрован")
-                || value.contains("legacy долг уже отфильтрован")
+        assert!(rows.iter().any(|row| {
+            row["label"].as_str() == Some("Что дальше")
+                && row["value"]
+                    .as_str()
+                    .is_some_and(|value| value.contains("долг"))
+        }));
+        assert!(rows.iter().any(|row| {
+            row["label"].as_str() == Some("Последний результат")
+                && row["value"]
+                    .as_str()
+                    .is_some_and(|value| value.contains("Предыдущий шаг завершён"))
         }));
     }
 
     #[test]
-    fn working_state_card_marks_task_graph_fallback_as_alert_without_trusting_stale_summaries() {
+    fn working_state_card_ignores_unadmitted_graph_fallback_for_high_confidence_restore() {
         let snapshot = json!({
             "captured_at_epoch_ms": 1775412360000u64,
             "latest_repo_working_state_restore": {
@@ -1297,10 +1106,10 @@ mod tests {
                     "project": { "code": "amai" },
                     "namespace": { "code": "continuity" },
                     "events_count": 4u64,
-                    "current_goal": "Keep startup and dashboard truth aligned",
+                    "current_goal": "Сохранить согласованность состояния запуска и текущей работы",
                     "next_step": "Surface fallback explicitly in the current-work card.",
                     "last_command": "continuity handoff",
-                    "last_results_summary": "task graph projection fell back to execctl ledger",
+                    "last_results_summary": "Completed the prior working-state step successfully",
                     "active_files": [],
                     "recent_queries": [],
                     "restore_confidence": "high",
@@ -1317,29 +1126,23 @@ mod tests {
         });
 
         let card = working_state_live_card(&snapshot);
-        assert_eq!(card["status"].as_str(), Some("alert"));
-        assert_eq!(card["status_label"].as_str(), Some("граф через fallback"));
+        assert_eq!(card["status"].as_str(), Some("pass"));
+        assert!(card["status_label"].is_null());
         let rows = card["rows"].as_array().expect("rows");
-        let projection_row = rows
-            .iter()
-            .find(|row| row["label"].as_str() == Some("Состояние проекции"))
-            .expect("projection row");
-        assert!(projection_row["value"].as_str().is_some_and(|value| {
-            value.contains("fallback_to_execctl_ledger")
-                && value.contains("Control Invariant Mismatch")
-        }));
-        assert!(
-            rows.iter()
-                .all(|row| row["label"].as_str() != Some("Сводка графа"))
-        );
-        assert!(
-            rows.iter()
-                .all(|row| row["label"].as_str() != Some("Сводка ленты"))
-        );
+        for graph_row in ["Состояние проекции", "Сводка графа", "Сводка ленты"]
+        {
+            assert!(rows
+                .iter()
+                .all(|row| row["label"].as_str() != Some(graph_row)));
+        }
+        let serialized = serde_json::to_string(&card).expect("serialize redacted card");
+        assert!(!serialized.contains("fallback_to_execctl_ledger"));
+        assert!(!serialized.contains("control_invariant_mismatch"));
+        assert!(serialized.contains("Сохранить согласованность состояния запуска и текущей работы"));
     }
 
     #[test]
-    fn working_state_card_keeps_preview_limited_projection_as_validated() {
+    fn working_state_card_keeps_low_restore_confidence_alert_without_graph_details() {
         let snapshot = json!({
             "captured_at_epoch_ms": 1775412360000u64,
             "latest_repo_working_state_restore": {
@@ -1348,13 +1151,13 @@ mod tests {
                     "project": { "code": "amai" },
                     "namespace": { "code": "continuity" },
                     "events_count": 4u64,
-                    "current_goal": "Keep startup and dashboard truth aligned",
+                    "current_goal": "Сохранить согласованность состояния запуска и текущей работы",
                     "next_step": "Explain preview-limited without surfacing fallback.",
                     "last_command": "observe snapshot",
-                    "last_results_summary": "validated graph-first projection still has compact preview pressure",
+                    "last_results_summary": "Completed the prior working-state step successfully",
                     "active_files": [],
                     "recent_queries": [],
-                    "restore_confidence": "high",
+                    "restore_confidence": "low",
                     "project_task_tree_summary": "active: Real Amai work first; open(14)",
                     "project_task_ledger_summary": "active: Real Amai work first; open(14); pending_return(0)",
                     "task_graph_projection_validation": {
@@ -1371,16 +1174,17 @@ mod tests {
         });
 
         let card = working_state_live_card(&snapshot);
-        assert_eq!(card["status"].as_str(), Some("pass"));
+        assert_eq!(card["status"].as_str(), Some("alert"));
         let rows = card["rows"].as_array().expect("rows");
-        let projection_row = rows
-            .iter()
-            .find(|row| row["label"].as_str() == Some("Состояние проекции"))
-            .expect("projection row");
-        assert!(projection_row["value"].as_str().is_some_and(|value| {
-            value.contains("validated graph-first projection")
-                && value.contains("compact preview limited")
-        }));
-        assert_ne!(card["status_label"].as_str(), Some("граф через fallback"));
+        for graph_row in ["Состояние проекции", "Сводка графа", "Сводка ленты"]
+        {
+            assert!(rows
+                .iter()
+                .all(|row| row["label"].as_str() != Some(graph_row)));
+        }
+        let serialized = serde_json::to_string(&card).expect("serialize redacted card");
+        assert!(!serialized.contains("validated graph-first projection"));
+        assert!(!serialized.contains("active: Real Amai work first"));
+        assert!(serialized.contains("Сохранить согласованность состояния запуска и текущей работы"));
     }
 }

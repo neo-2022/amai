@@ -25,7 +25,7 @@ grep -q '^Restart=always$' "$maintenance_unit"
 grep -q '^CPUQuota=1600%$' "$maintenance_unit"
 grep -q '^CPUWeight=50$' "$maintenance_unit"
 grep -q '^Nice=5$' "$maintenance_unit"
-grep -q '^TimeoutStopSec=900s$' "$maintenance_unit"
+grep -q '^TimeoutStopSec=7500s$' "$maintenance_unit"
 grep -q '^Requires=amai-stack.service$' "$maintenance_unit"
 grep -q '^WantedBy=default.target$' "$maintenance_unit"
 

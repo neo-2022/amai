@@ -3804,7 +3804,7 @@ pub async fn build_skill_execution_cards(
     let cards = list_skill_cards(client, Some(project_code), Some(namespace_code), None).await?;
 
     let query_vector: Option<Vec<f32>> = if let (Some(query), Some(cfg)) = (query, cfg) {
-        match crate::embed::embed_text(cfg, query) {
+        match crate::embed::embed_text(cfg, query).await {
             Ok((vector, _)) => Some(vector),
             Err(error) => {
                 // ponytail: semantic lane is a soft tie-breaker; log-and-fall-back keeps the hot path alive
@@ -3832,7 +3832,7 @@ pub async fn build_skill_execution_cards(
         .map(|card| card.skill_goal.clone())
         .collect();
     let all_goal_vectors: Vec<Vec<f32>> = if let Some(cfg) = cfg {
-        match crate::embed::embed_text_batch(cfg, &goal_texts) {
+        match crate::embed::embed_text_batch(cfg, &goal_texts).await {
             Ok((vectors, _)) => vectors,
             Err(error) => {
                 eprintln!("skill batch semantic embedding failed: {error}");

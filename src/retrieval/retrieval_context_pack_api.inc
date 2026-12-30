@@ -152,8 +152,7 @@ async fn record_context_pack_delivery_event(
     let skip_working_state_live_repeat = args.token_source_kind == "live_context_pack"
         && payload["retrieval_runtime"]["cache_hit"].as_bool() == Some(true);
     if !skip_working_state_live_repeat {
-        let write_status =
-            working_state::record_context_pack_event(db, payload, &args.token_source_kind).await?;
+        let write_status = working_state::record_context_pack_event(db, payload).await?;
         if let Some(root) = payload.as_object_mut() {
             root.insert(
                 "working_state_write_status".to_string(),

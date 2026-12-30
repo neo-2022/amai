@@ -82,8 +82,9 @@ Nice=5
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
 KillSignal=SIGINT
-# Allow the isolated indexer to finish its current bounded batch and close cross-store writes safely.
-TimeoutStopSec=900s
+# SIGINT/SIGTERM triggers graceful draining of in-flight periodic jobs and the isolated indexer.
+# Guarded release recomputes this bound from config/maintenance.toml before stopping the service.
+TimeoutStopSec=7500s
 
 [Install]
 WantedBy=default.target

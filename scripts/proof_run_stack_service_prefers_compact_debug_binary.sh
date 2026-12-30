@@ -7,7 +7,8 @@ trap 'rm -rf "${temp_root}"' EXIT
 
 sandbox_repo="${temp_root}/repo"
 fake_bin="${temp_root}/home/.local/bin"
-mkdir -p "${sandbox_repo}/scripts" "${sandbox_repo}/target/debug" "${sandbox_repo}/state/locks" "${fake_bin}"
+mkdir -p "${sandbox_repo}/scripts" "${sandbox_repo}/src" "${sandbox_repo}/target/debug" "${sandbox_repo}/state/locks" "${fake_bin}" "${temp_root}/home"
+ln -s /usr/bin/python3 "${fake_bin}/python3"
 
 copy_into_sandbox() {
   local rel="$1"
@@ -16,6 +17,10 @@ copy_into_sandbox() {
 }
 
 copy_into_sandbox "scripts/run_stack_service.sh"
+copy_into_sandbox "scripts/ensure_runtime_credentials.sh"
+copy_into_sandbox "src/config.rs"
+copy_into_sandbox "src/qdrant.rs"
+copy_into_sandbox ".env.example"
 copy_into_sandbox "scripts/docker_wrapper.sh"
 chmod +x "${sandbox_repo}/scripts/run_stack_service.sh"
 chmod +x "${sandbox_repo}/scripts/docker_wrapper.sh"
@@ -23,6 +28,7 @@ chmod +x "${sandbox_repo}/scripts/docker_wrapper.sh"
 cat >"${sandbox_repo}/scripts/load_env.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+export AMI_REQUIRE_QDRANT_API_KEY=1
 EOF
 chmod +x "${sandbox_repo}/scripts/load_env.sh"
 
@@ -44,6 +50,13 @@ set -euo pipefail
 printf 'prepare stack runtime\n' >>"${AMAI_TRACE_PATH}"
 EOF
 chmod +x "${sandbox_repo}/scripts/prepare_stack_runtime.sh"
+
+cat >"${sandbox_repo}/scripts/verify_qdrant_authenticated_runtime.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'verify qdrant authenticated runtime\n' >>"${AMAI_TRACE_PATH}"
+EOF
+chmod +x "${sandbox_repo}/scripts/verify_qdrant_authenticated_runtime.sh"
 
 cat >"${sandbox_repo}/target/debug/amai-bootstrap" <<'EOF'
 #!/usr/bin/env bash
@@ -70,6 +83,13 @@ printf 'docker %s\n' "$*" >>"${AMAI_TRACE_PATH}"
 EOF
 chmod +x "${fake_bin}/docker"
 
+cat >"${fake_bin}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exit 3
+EOF
+chmod +x "${fake_bin}/systemctl"
+
 trace_path="${temp_root}/trace.txt"
 
 (
@@ -81,7 +101,7 @@ trace_path="${temp_root}/trace.txt"
 )
 
 grep -Fq 'prepare stack runtime' "${trace_path}"
-grep -Fq 'docker compose up -d --remove-orphans' "${trace_path}"
+grep -Fq 'docker compose --env-file .env -f compose.yaml -f compose.qdrant-auth.yaml up -d --remove-orphans' "${trace_path}"
 grep -Fxq 'stack' "${trace_path}"
 
 if grep -Fq 'cargo unexpectedly ran' "${trace_path}"; then

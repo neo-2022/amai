@@ -148,8 +148,11 @@ assert_startup_contract() {
     .startup_contract.runtime_state_artifact.inspection_fallback_cli.shell_command == "./scripts/continuity_startup_state.sh" and
     (.startup_contract.required_summary_fields | index("required_task_set") != null) and
     (.startup_contract.required_summary_fields | index("required_task_set_summary") != null) and
-    (.startup_contract.required_summary_fields | index("project_task_tree") != null) and
-    (.startup_contract.required_summary_fields | index("project_task_ledger") != null) and
+    (.startup_contract.required_summary_fields | index("project_task_tree") == null) and
+    (.startup_contract.required_summary_fields | index("project_task_ledger") == null) and
+    (.startup_contract.required_summary_fields | index("task_graph_projection_validation") == null) and
+    (.startup_contract.required_summary_fields | index("required_task_refs_summary") == null) and
+    (.startup_contract.runtime_state_artifact.private_runtime_summary_fields == ["required_task_refs_summary.count", "required_task_refs_summary.integrity_status", "required_task_refs_summary.graph_validation_status"]) and
     (.startup_contract.restored_obligations | index("required_task_set") != null) and
     (.startup_contract.restored_obligations | index("required_task_set_summary") != null)
   ' "${path}" >/dev/null

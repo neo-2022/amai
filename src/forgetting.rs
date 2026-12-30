@@ -66,7 +66,7 @@ fn prune_low_utility_ephemeral_sql() -> String {
               AND mi.retention_class = 'ephemeral'
               AND mi.consolidation_status = 'active'
               AND mi.utility_score < $3
-              AND mi.freshness_score < 0.3
+              AND mi.freshness_score < $4
               AND mi.derivation_kind IN ('summary', 'extract')
               AND NOT {protected_predicate}
             RETURNING mi.memory_item_id, mi.retention_class, mi.decay_policy,
@@ -92,7 +92,7 @@ fn archive_to_cold_tier_sql() -> String {
               AND mi.consolidation_status = 'active'
               AND mi.retention_class = 'standard'
               AND mi.derivation_kind IN ('summary', 'extract', 'merge')
-              AND mi.freshness_score < 0.1
+              AND mi.freshness_score < $4
               AND (mi.last_accessed_at IS NULL OR mi.last_accessed_at < to_timestamp($3))
               AND NOT {protected_predicate}
             RETURNING mi.memory_item_id, 'standard'::text, mi.decay_policy,
@@ -1314,10 +1314,16 @@ pub async fn prune_low_utility_ephemeral(
     namespace_code: &str,
     utility_threshold: f64,
 ) -> Result<Vec<ForgettingAction>> {
+    let policy = crate::memory_forgetting_policy::forgetting_threshold_policy();
     let rows = client
         .query(
             &prune_low_utility_ephemeral_sql(),
-            &[&project_code, &namespace_code, &utility_threshold],
+            &[
+                &project_code,
+                &namespace_code,
+                &utility_threshold,
+                &policy.low_utility_freshness_threshold,
+            ],
         )
         .await
         .with_context(|| "failed to prune low-utility ephemeral items")?;
@@ -1353,10 +1359,16 @@ pub async fn archive_to_cold_tier(
     stale_threshold_epoch_ms: i64,
 ) -> Result<Vec<ForgettingAction>> {
     let stale_ts_seconds: f64 = stale_threshold_epoch_ms as f64 / 1000.0;
+    let policy = crate::memory_forgetting_policy::forgetting_threshold_policy();
     let rows = client
         .query(
             &archive_to_cold_tier_sql(),
-            &[&project_code, &namespace_code, &stale_ts_seconds],
+            &[
+                &project_code,
+                &namespace_code,
+                &stale_ts_seconds,
+                &policy.cold_tier_freshness_threshold,
+            ],
         )
         .await
         .with_context(|| "failed to archive cold-tier items")?;
@@ -1477,20 +1489,32 @@ pub async fn run_consolidation(
         prune_expired_items(client, project_code, namespace_code, now_epoch_ms).await?;
     persist_audit_log(client, &pruned_ttl, project_code, namespace_code).await?;
 
-    let pruned_utility =
-        prune_low_utility_ephemeral(client, project_code, namespace_code, 0.05).await?;
+    let policy = crate::memory_forgetting_policy::forgetting_threshold_policy();
+    let pruned_utility = prune_low_utility_ephemeral(
+        client,
+        project_code,
+        namespace_code,
+        policy.low_utility_threshold,
+    )
+    .await?;
     persist_audit_log(client, &pruned_utility, project_code, namespace_code).await?;
 
     let archived = archive_to_cold_tier(
         client,
         project_code,
         namespace_code,
-        now_epoch_ms - 30 * 86_400_000,
+        policy.cold_tier_stale_epoch_ms(now_epoch_ms),
     )
     .await?;
     persist_audit_log(client, &archived, project_code, namespace_code).await?;
 
-    let revalidated = revalidate_stale_items(client, project_code, namespace_code, 0.05).await?;
+    let revalidated = revalidate_stale_items(
+        client,
+        project_code,
+        namespace_code,
+        policy.revalidation_freshness_threshold,
+    )
+    .await?;
     persist_audit_log(client, &revalidated, project_code, namespace_code).await?;
 
     let deduped = dedup_identical_items(client, project_code, namespace_code).await?;

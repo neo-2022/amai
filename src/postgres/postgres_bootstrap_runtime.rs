@@ -8,6 +8,278 @@ pub async fn connect_app(cfg: &AppConfig) -> Result<Client> {
     connect(&cfg.app_postgres_dsn).await
 }
 
+pub async fn connect_indexer_writer_if_configured() -> Result<Option<Client>> {
+    let dsn = std::env::var("AMI_INDEXER_POSTGRES_DSN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let Some(dsn) = dsn else {
+        if std::env::var("AMI_REQUIRE_INDEXER_POSTGRES_DSN").as_deref() == Ok("1") {
+            anyhow::bail!(
+                "AMI_REQUIRE_INDEXER_POSTGRES_DSN=1 but AMI_INDEXER_POSTGRES_DSN is not configured"
+            );
+        }
+        return Ok(None);
+    };
+    let parsed = dsn.parse::<PostgresConfig>().with_context(|| {
+        format!(
+            "invalid dedicated code-index writer DSN {}",
+            safe_postgres_descriptor(&dsn)
+        )
+    })?;
+    let expected_user = std::env::var("AMI_INDEXER_DB_USER")
+        .context("AMI_INDEXER_DB_USER is required with AMI_INDEXER_POSTGRES_DSN")?;
+    let expected_password = std::env::var("AMI_INDEXER_DB_PASSWORD")
+        .context("AMI_INDEXER_DB_PASSWORD is required with AMI_INDEXER_POSTGRES_DSN")?;
+    let expected_database = std::env::var("AMI_PG_DB")
+        .context("AMI_PG_DB is required with AMI_INDEXER_POSTGRES_DSN")?;
+    anyhow::ensure!(
+        parsed.get_user() == Some(expected_user.as_str())
+            && parsed.get_password() == Some(expected_password.as_bytes())
+            && parsed.get_dbname() == Some(expected_database.as_str()),
+        "dedicated code-index writer DSN user/password/database does not match its declared identity"
+    );
+    let client = connect(&dsn)
+        .await
+        .context("failed to connect with the dedicated least-privilege code-index writer DSN")?;
+    client
+        .batch_execute(&format!(
+            "SET application_name = 'amai-indexer-writer:{}'",
+            std::process::id()
+        ))
+        .await
+        .context("failed to tag the dedicated code-index writer session for live provenance")?;
+    let role_state = client
+        .query_one(
+            r#"
+            SELECT current_user::text,
+                   current_database()::text,
+                   role.rolsuper,
+                   role.rolcreatedb,
+                   role.rolcreaterole,
+                   role.rolreplication,
+                   role.rolbypassrls,
+                   role.rolinherit,
+                   EXISTS (
+                       SELECT 1 FROM pg_auth_members membership
+                       WHERE membership.member = role.oid OR membership.roleid = role.oid
+                   ) AS has_role_memberships,
+                   has_schema_privilege(current_user, 'ami', 'CREATE') AS can_create_in_ami,
+                   has_table_privilege(current_user, 'ami.code_chunks', 'TRUNCATE') AS can_truncate_code_chunks,
+                   EXISTS (
+                       SELECT 1
+                       FROM pg_class c
+                       INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = 'ami'
+                         AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                         AND (
+                             has_table_privilege(current_user, c.oid, 'UPDATE')
+                             OR has_table_privilege(current_user, c.oid, 'TRUNCATE')
+                             OR has_table_privilege(current_user, c.oid, 'REFERENCES')
+                             OR has_table_privilege(current_user, c.oid, 'TRIGGER')
+                             OR has_table_privilege(current_user, c.oid, 'SELECT')
+                                <> (c.relname IN ('projects', 'namespaces', 'code_documents', 'code_symbols', 'code_chunks'))
+                             OR has_table_privilege(current_user, c.oid, 'INSERT')
+                                <> (c.relname IN ('namespaces', 'code_documents', 'code_symbols', 'code_chunks'))
+                             OR has_table_privilege(current_user, c.oid, 'DELETE')
+                                <> (c.relname IN ('code_documents', 'code_symbols', 'code_chunks'))
+                         )
+                   ) AS has_unexpected_table_privileges,
+                   EXISTS (
+                       SELECT 1
+                       FROM information_schema.column_privileges privilege
+                       WHERE privilege.table_schema = 'ami'
+                         AND privilege.grantee IN (current_user, 'PUBLIC')
+                         AND privilege.privilege_type = 'UPDATE'
+                         AND NOT (
+                             (privilege.table_name = 'projects' AND privilege.column_name = 'updated_at')
+                             OR (privilege.table_name = 'namespaces' AND privilege.column_name IN ('display_name', 'retrieval_mode', 'updated_at'))
+                             OR (privilege.table_name = 'code_documents' AND privilege.column_name IN (
+                                 'project_id', 'repo_root', 'absolute_path', 'language', 'source_kind',
+                                 'git_commit_sha', 'file_sha256', 'line_count', 'byte_count', 'content',
+                                 'metrics', 'structure', 'imports', 'exports', 'diagnostics', 'metadata', 'indexed_at'
+                             ))
+                         )
+                   ) AS has_unexpected_column_privileges,
+                   EXISTS (
+                       SELECT 1
+                       FROM pg_class c
+                       INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = 'ami'
+                         AND c.relkind = 'S'
+                         AND (
+                             has_sequence_privilege(current_user, c.oid, 'USAGE')
+                             OR has_sequence_privilege(current_user, c.oid, 'UPDATE')
+                         )
+                   ) AS has_unexpected_sequence_privileges,
+                   EXISTS (
+                       SELECT 1
+                       FROM pg_default_acl defaults
+                       CROSS JOIN LATERAL aclexplode(COALESCE(defaults.defaclacl, '{}'::aclitem[])) acl
+                       WHERE (defaults.defaclnamespace = 0 OR defaults.defaclnamespace = 'ami'::regnamespace)
+                         AND (
+                             acl.grantee = role.oid
+                             OR (
+                                 acl.grantee = 0
+                                 AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'USAGE')
+                             )
+                         )
+                   ) AS has_default_privileges,
+                   has_database_privilege(current_user, current_database(), 'CREATE') AS can_create_in_database,
+                   EXISTS (
+                       SELECT 1 FROM pg_shdepend ownership
+                       WHERE ownership.refclassid = 'pg_authid'::regclass
+                         AND ownership.refobjid = role.oid
+                         AND ownership.deptype = 'o'
+                         AND ownership.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   ) AS owns_database_objects,
+                   EXISTS (
+                       SELECT 1
+                       FROM pg_class c
+                       INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = 'ami'
+                         AND c.relkind IN ('r', 'p')
+                         AND c.relname IN ('projects', 'namespaces', 'code_documents', 'code_symbols', 'code_chunks')
+                         AND (c.relrowsecurity OR c.relforcerowsecurity)
+                   ) AS has_unexpected_row_security,
+                   role.rolcanlogin
+            FROM pg_roles role
+            WHERE role.rolname = current_user
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to verify dedicated code-index writer role capabilities")?;
+    anyhow::ensure!(
+        role_state.get::<_, String>(0) == expected_user
+            && role_state.get::<_, String>(1) == expected_database,
+        "connected code-index writer identity differs from its declared database identity"
+    );
+    for index in 2..=7 {
+        anyhow::ensure!(
+            !role_state.get::<_, bool>(index),
+            "dedicated code-index writer role has elevated PostgreSQL capability at flag {index}"
+        );
+    }
+    let unexpected_capability_flags = (8..=17)
+        .filter(|index| role_state.get::<_, bool>(*index))
+        .collect::<Vec<_>>();
+    if unexpected_capability_flags.contains(&12) {
+        let column_privileges = client
+            .query(
+                r#"
+                SELECT 'actual'::text, c.relname, a.attname
+                FROM pg_class c
+                INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+                INNER JOIN pg_attribute a ON a.attrelid = c.oid
+                WHERE n.nspname = 'ami'
+                  AND c.relkind IN ('r', 'p')
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                  AND has_column_privilege(current_user, c.oid, a.attnum, 'UPDATE')
+                UNION ALL
+                SELECT 'expected'::text, expected.table_name, expected.column_name
+                FROM (VALUES
+                    ('projects', 'updated_at'),
+                    ('namespaces', 'display_name'),
+                    ('namespaces', 'retrieval_mode'),
+                    ('namespaces', 'updated_at'),
+                    ('code_documents', 'project_id'),
+                    ('code_documents', 'repo_root'),
+                    ('code_documents', 'absolute_path'),
+                    ('code_documents', 'language'),
+                    ('code_documents', 'source_kind'),
+                    ('code_documents', 'git_commit_sha'),
+                    ('code_documents', 'file_sha256'),
+                    ('code_documents', 'line_count'),
+                    ('code_documents', 'byte_count'),
+                    ('code_documents', 'content'),
+                    ('code_documents', 'metrics'),
+                    ('code_documents', 'structure'),
+                    ('code_documents', 'imports'),
+                    ('code_documents', 'exports'),
+                    ('code_documents', 'diagnostics'),
+                    ('code_documents', 'metadata'),
+                    ('code_documents', 'indexed_at')
+                ) AS expected(table_name, column_name)
+                ORDER BY 1, 2, 3
+                "#,
+                &[],
+            )
+            .await
+            .context("failed to diagnose dedicated writer column grants")?;
+        let mut actual = std::collections::BTreeSet::new();
+        let mut expected = std::collections::BTreeSet::new();
+        for row in column_privileges {
+            let value = format!("{}.{}", row.get::<_, String>(1), row.get::<_, String>(2));
+            match row.get::<_, String>(0).as_str() {
+                "actual" => {
+                    actual.insert(value);
+                }
+                "expected" => {
+                    expected.insert(value);
+                }
+                _ => unreachable!("column privilege query emits only actual/expected"),
+            }
+        }
+        let actual_only = actual.difference(&expected).cloned().collect::<Vec<_>>();
+        let expected_only = expected.difference(&actual).cloned().collect::<Vec<_>>();
+        tracing::error!(
+            ?actual_only,
+            ?expected_only,
+            "dedicated writer column privilege mismatch"
+        );
+    }
+    anyhow::ensure!(
+        unexpected_capability_flags.is_empty() && role_state.get::<_, bool>(18),
+        "dedicated code-index writer role has unexpected memberships, schema/database CREATE, table/column/sequence/default privileges, TRUNCATE, object ownership, row-level security on code-index tables, or LOGIN state (flags={unexpected_capability_flags:?}, login={})",
+        role_state.get::<_, bool>(18)
+    );
+    Ok(Some(client))
+}
+
+async fn ensure_configured_indexer_writer_role(client: &Client, cfg: &AppConfig) -> Result<()> {
+    let dsn = std::env::var("AMI_INDEXER_POSTGRES_DSN").ok();
+    let user = std::env::var("AMI_INDEXER_DB_USER").ok();
+    let password = std::env::var("AMI_INDEXER_DB_PASSWORD").ok();
+    match (dsn, user, password) {
+        (None, None, None) => {
+            if std::env::var("AMI_REQUIRE_INDEXER_POSTGRES_DSN").as_deref() == Ok("1") {
+                anyhow::bail!(
+                    "AMI_REQUIRE_INDEXER_POSTGRES_DSN=1 but the dedicated code-index writer credentials are not configured"
+                );
+            }
+            Ok(())
+        }
+        (Some(dsn), Some(user), Some(password))
+            if !dsn.trim().is_empty() && !user.trim().is_empty() && !password.trim().is_empty() =>
+        {
+            let parsed = dsn.parse::<PostgresConfig>().with_context(|| {
+                format!(
+                    "invalid AMI_INDEXER_POSTGRES_DSN {}",
+                    safe_postgres_descriptor(&dsn)
+                )
+            })?;
+            anyhow::ensure!(
+                parsed.get_dbname() == Some(cfg.pg_db.as_str()),
+                "AMI_INDEXER_POSTGRES_DSN must target configured database {}",
+                cfg.pg_db
+            );
+            anyhow::ensure!(
+                parsed.get_user() == Some(user.as_str()),
+                "AMI_INDEXER_POSTGRES_DSN username must match AMI_INDEXER_DB_USER"
+            );
+            anyhow::ensure!(
+                parsed.get_password() == Some(password.as_bytes()),
+                "AMI_INDEXER_POSTGRES_DSN password must match AMI_INDEXER_DB_PASSWORD"
+            );
+            ensure_indexer_writer_role(client, &cfg.pg_db, &user, &password).await
+        }
+        _ => anyhow::bail!(
+            "configure AMI_INDEXER_POSTGRES_DSN, AMI_INDEXER_DB_USER and AMI_INDEXER_DB_PASSWORD together"
+        ),
+    }
+}
+
 /// Защита боевой БД: в тестовой сборке любое подключение к Postgres обязано идти в amai_test.
 /// Прямой `cargo test` с боевым .env иначе создаёт тысячи тестовых проектов в agent_memory_index.
 /// Запуск: scripts/test_isolated.sh <фильтр>. Осознанное исключение: AMAI_ALLOW_NON_ISOLATED_TESTS=1.
@@ -108,12 +380,14 @@ pub async fn bootstrap_schema(client: &Client, cfg: &AppConfig) -> Result<()> {
     // This lookup index is a performance prerequisite for exact Qdrant→PostgreSQL hydration.
     // Keep its upgrade path independent from the broad bootstrap-currentness sentinel: an
     // already-current database must be able to acquire it without replaying all bootstrap DDL.
+    ensure_code_index_point_id_unique_index(client).await?;
     ensure_code_index_hydration_index(client).await?;
     let cache_key = bootstrap_schema_cache_key(cfg);
     if bootstrap_schema_cache_contains(&cache_key)
         && bootstrap_schema_is_current(client).await?
         && app_role_is_current(client, cfg).await?
     {
+        ensure_evidence_trigger_owner_role(client).await?;
         ensure_memory_item_freshness_schema(client).await?;
         ensure_registered_memory_principals(client).await?;
         return Ok(());
@@ -124,7 +398,8 @@ pub async fn bootstrap_schema(client: &Client, cfg: &AppConfig) -> Result<()> {
         "failed to acquire postgres schema bootstrap advisory lock",
         "failed to release postgres schema bootstrap advisory lock",
         || async {
-            if !bootstrap_schema_is_current(client).await? {
+            let schema_was_current = bootstrap_schema_is_current(client).await?;
+            if !schema_was_current {
                 client
                     .batch_execute("BEGIN")
                     .await
@@ -151,16 +426,31 @@ pub async fn bootstrap_schema(client: &Client, cfg: &AppConfig) -> Result<()> {
                     }
                     return Err(error).context("failed to apply postgres schema");
                 }
+                if let Err(error) =
+                    ensure_evidence_trigger_owner_role_in_transaction(client).await
+                {
+                    let rollback = client.batch_execute("ROLLBACK").await;
+                    if let Err(rollback_error) = rollback {
+                        return Err(error).context(format!(
+                            "failed to provision evidence-trigger owner and rollback schema bootstrap failed: {rollback_error}"
+                        ));
+                    }
+                    return Err(error).context("failed to provision evidence-trigger owner inside schema bootstrap transaction");
+                }
                 client
                     .batch_execute("COMMIT")
                     .await
                     .context("failed to commit postgres schema bootstrap transaction")?;
+            } else {
+                // A current schema may still have privilege drift; repair it without replaying DDL.
+                ensure_evidence_trigger_owner_role(client).await?;
             }
             ensure_memory_item_freshness_schema(client).await?;
             ensure_registered_memory_principals(client).await?;
             if !app_role_is_current(client, cfg).await? {
                 ensure_app_role(client, cfg).await?;
             }
+            ensure_configured_indexer_writer_role(client, cfg).await?;
             if bootstrap_schema_is_current(client).await?
                 && app_role_is_current(client, cfg).await?
             {
@@ -259,6 +549,135 @@ async fn ensure_code_index_hydration_index(client: &Client) -> Result<()> {
             if !code_index_hydration_index_is_current(client).await? {
                 anyhow::bail!("scoped Qdrant hydration index was created but failed structural validation");
             }
+            Ok(())
+        },
+    )
+    .await
+}
+
+const CODE_INDEX_POINT_ID_UNIQUE_INDEX_ADVISORY_LOCK_KEY: i64 = 0x434f44454944554e;
+
+async fn code_index_point_id_unique_index_is_current(client: &Client) -> Result<bool> {
+    let row = client
+        .query_one(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_index index_meta
+                JOIN pg_class index_class ON index_class.oid = index_meta.indexrelid
+                JOIN pg_am access_method ON access_method.oid = index_class.relam
+                WHERE index_meta.indexrelid = to_regclass('ami.uq_ami_code_chunks_qdrant_point_id_global')
+                  AND index_meta.indrelid = to_regclass('ami.code_chunks')
+                  AND index_meta.indisvalid
+                  AND index_meta.indisready
+                  AND index_meta.indisunique
+                  AND index_meta.indnkeyatts = 1
+                  AND index_meta.indnatts = 1
+                  AND access_method.amname = 'btree'
+                  AND ARRAY(
+                      SELECT pg_get_indexdef(index_meta.indexrelid, key_position, true)
+                      FROM generate_series(1, index_meta.indnkeyatts) AS key_position
+                      ORDER BY key_position
+                  ) = ARRAY['qdrant_point_id']::text[]
+                  AND pg_get_expr(index_meta.indpred, index_meta.indrelid) = '(qdrant_point_id IS NOT NULL)'
+            )
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to inspect unique Qdrant point identity index")?;
+    Ok(row.get(0))
+}
+
+async fn ensure_code_index_point_id_unique_index(client: &Client) -> Result<()> {
+    let table_exists: bool = client
+        .query_one("SELECT to_regclass('ami.code_chunks') IS NOT NULL", &[])
+        .await
+        .context("failed to check code chunk table before point-identity index upgrade")?
+        .get(0);
+    if !table_exists {
+        return Ok(());
+    }
+
+    super::with_postgres_advisory_lock(
+        client,
+        CODE_INDEX_POINT_ID_UNIQUE_INDEX_ADVISORY_LOCK_KEY,
+        "failed to acquire unique Qdrant point identity index upgrade lock",
+        "failed to release unique Qdrant point identity index upgrade lock",
+        || async {
+            if !code_index_point_id_unique_index_is_current(client).await? {
+                let duplicate_rows = client
+                    .query(
+                        r#"
+                        SELECT qdrant_point_id, count(*)::bigint
+                        FROM ami.code_chunks
+                        WHERE qdrant_point_id IS NOT NULL
+                        GROUP BY qdrant_point_id
+                        HAVING count(*) > 1
+                        ORDER BY count(*) DESC, qdrant_point_id
+                        LIMIT 10
+                        "#,
+                        &[],
+                    )
+                    .await
+                    .context("failed to audit duplicate Qdrant point identities before unique-index creation")?;
+                if !duplicate_rows.is_empty() {
+                    let examples = duplicate_rows
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "point_id={} rows={}",
+                                row.get::<_, Uuid>(0),
+                                row.get::<_, i64>(1)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    anyhow::bail!(
+                        "refusing to create unique Qdrant point identity index: existing duplicate mappings detected: {examples}"
+                    );
+                }
+
+                // Keep the legacy alias-scoped index in place while the stronger
+                // collection-global index is being built concurrently. Existing
+                // old writers therefore retain their old protection if the new
+                // index build loses a race or fails validation.
+                let global_index_exists: bool = client
+                    .query_one(
+                        "SELECT to_regclass('ami.uq_ami_code_chunks_qdrant_point_id_global') IS NOT NULL",
+                        &[],
+                    )
+                    .await
+                    .context("failed to inspect existing global Qdrant point identity index")?
+                    .get(0);
+                if global_index_exists {
+                    client
+                        .batch_execute(
+                            "DROP INDEX CONCURRENTLY IF EXISTS ami.uq_ami_code_chunks_qdrant_point_id_global",
+                        )
+                        .await
+                        .context("failed to remove invalid global Qdrant point identity index")?;
+                }
+                client
+                    .batch_execute(
+                        "CREATE UNIQUE INDEX CONCURRENTLY uq_ami_code_chunks_qdrant_point_id_global ON ami.code_chunks (qdrant_point_id) WHERE qdrant_point_id IS NOT NULL",
+                    )
+                    .await
+                    .context("failed to create collection-global unique Qdrant point identity index concurrently")?;
+                if !code_index_point_id_unique_index_is_current(client).await? {
+                    anyhow::bail!("unique Qdrant point identity index was created but failed structural validation");
+                }
+            }
+
+            // Only retire the older weaker guard after the global unique index
+            // is confirmed valid and ready. There is no write window without a
+            // PostgreSQL uniqueness constraint during a successful upgrade.
+            client
+                .batch_execute(
+                    "DROP INDEX CONCURRENTLY IF EXISTS ami.uq_ami_code_chunks_qdrant_collection_point_id",
+                )
+                .await
+                .context("failed to remove legacy alias-scoped Qdrant point identity index after global validation")?;
             Ok(())
         },
     )
@@ -568,6 +987,38 @@ pub(super) async fn bootstrap_schema_is_current(client: &Client) -> Result<bool>
                 AND to_regprocedure('ami.capture_evidence_entity(text,uuid,uuid,uuid,uuid)') IS NOT NULL
                 AND to_regprocedure('ami.insert_automatic_task_evidence_edge(uuid,uuid,text,text)') IS NOT NULL
                 AND to_regprocedure('ami.audit_stale_evidence_entity(text,uuid,uuid,uuid,uuid)') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_proc function_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = function_row.pronamespace
+                    JOIN pg_roles owner_role ON owner_role.oid = function_row.proowner
+                    WHERE namespace_row.nspname = 'ami'
+                      AND function_row.proname = 'auto_capture_canonical_evidence'
+                      AND owner_role.rolname = 'amai_evidence_trigger_owner'
+                      AND function_row.prosecdef
+                      AND function_row.proconfig @> ARRAY['search_path=pg_catalog, ami']::text[]
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM aclexplode(COALESCE(function_row.proacl, acldefault('f', function_row.proowner))) acl
+                          WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+                      )
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_proc function_row
+                    JOIN pg_namespace namespace_row ON namespace_row.oid = function_row.pronamespace
+                    JOIN pg_roles owner_role ON owner_role.oid = function_row.proowner
+                    WHERE namespace_row.nspname = 'ami'
+                      AND function_row.proname = 'auto_audit_deleted_evidence_source'
+                      AND owner_role.rolname = 'amai_evidence_trigger_owner'
+                      AND function_row.prosecdef
+                      AND function_row.proconfig @> ARRAY['search_path=pg_catalog, ami']::text[]
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM aclexplode(COALESCE(function_row.proacl, acldefault('f', function_row.proowner))) acl
+                          WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+                      )
+                )
                 AND (
                     SELECT count(*)
                     FROM pg_trigger trigger_row
@@ -1153,8 +1604,18 @@ pub(super) async fn app_role_is_current(client: &Client, cfg: &AppConfig) -> Res
     let row = client
         .query_one(
             r#"
-            WITH app_role(role_oid, role_name) AS (
-                SELECT oid, rolname
+            WITH app_role(
+                role_oid,
+                role_name,
+                rolsuper,
+                rolcreatedb,
+                rolcreaterole,
+                rolreplication,
+                rolbypassrls,
+                rolinherit
+            ) AS (
+                SELECT oid, rolname, rolsuper, rolcreatedb, rolcreaterole,
+                       rolreplication, rolbypassrls, rolinherit
                 FROM pg_roles
                 WHERE rolname = $1
             ),
@@ -1176,7 +1637,25 @@ pub(super) async fn app_role_is_current(client: &Client, cfg: &AppConfig) -> Res
             )
             SELECT COALESCE((
                 SELECT
-                    has_database_privilege(role_name, current_database(), 'CONNECT')
+                    NOT (SELECT rolsuper OR rolcreatedb OR rolcreaterole
+                                      OR rolreplication OR rolbypassrls OR rolinherit
+                         FROM app_role)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_auth_members membership
+                        INNER JOIN app_role role
+                            ON role.role_oid = membership.member
+                            OR role.role_oid = membership.roleid
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_shdepend ownership
+                        INNER JOIN app_role role ON role.role_oid = ownership.refobjid
+                        WHERE ownership.refclassid = 'pg_authid'::regclass
+                          AND ownership.deptype = 'o'
+                          AND ownership.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    )
+                    AND has_database_privilege(role_name, current_database(), 'CONNECT')
                     AND has_schema_privilege(role_name, 'ami', 'USAGE')
                     AND NOT EXISTS (
                         SELECT 1
@@ -1339,8 +1818,364 @@ mod isolation_guard_tests {
 
 #[cfg(test)]
 mod code_index_hydration_index_upgrade_tests {
-    use super::{code_index_hydration_index_is_current, ensure_code_index_hydration_index};
+    use super::{
+        code_index_hydration_index_is_current, code_index_point_id_unique_index_is_current,
+        ensure_code_index_hydration_index, ensure_code_index_point_id_unique_index,
+    };
     use anyhow::{Context, Result};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "requires AMAI_TEST_POSTGRES_DSN pointing only to a disposable amai_test database"]
+    async fn unique_point_id_index_rejects_duplicate_mappings_and_upgrade_is_idempotent()
+    -> Result<()> {
+        let dsn = std::env::var("AMAI_TEST_POSTGRES_DSN")
+            .context("AMAI_TEST_POSTGRES_DSN must point to a disposable amai_test database")?;
+        let test_config = dsn.parse::<tokio_postgres::Config>()?;
+        anyhow::ensure!(
+            test_config.get_dbname() == Some("amai_test"),
+            "point-ID uniqueness integration test requires database amai_test"
+        );
+        anyhow::ensure!(
+            test_config.get_user() == Some("amai_test"),
+            "point-ID uniqueness test requires dedicated user amai_test"
+        );
+        anyhow::ensure!(
+            test_config.get_ports().len() == 1 && test_config.get_ports()[0] == 55433,
+            "point-ID uniqueness test is restricted to the dedicated disposable PostgreSQL port 55433"
+        );
+        let hosts = test_config.get_hosts();
+        anyhow::ensure!(
+            hosts.len() == 1,
+            "point-ID uniqueness test requires one explicit loopback PostgreSQL host"
+        );
+        match &hosts[0] {
+            tokio_postgres::config::Host::Tcp(host) => {
+                let address = host.parse::<std::net::IpAddr>()?;
+                anyhow::ensure!(
+                    address.is_loopback(),
+                    "refusing non-loopback PostgreSQL point-ID test host"
+                );
+            }
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(_) => {
+                anyhow::bail!("point-ID uniqueness test requires explicit TCP loopback host")
+            }
+        }
+        let (mut client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("isolated point-ID uniqueness test connection ended: {error}");
+            }
+        });
+        client
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS ami CASCADE; CREATE SCHEMA ami; CREATE TABLE ami.code_chunks (qdrant_point_id uuid, qdrant_collection_alias text); CREATE UNIQUE INDEX uq_ami_code_chunks_qdrant_collection_point_id ON ami.code_chunks (COALESCE(qdrant_collection_alias, ''::text), qdrant_point_id) WHERE qdrant_point_id IS NOT NULL",
+            )
+            .await?;
+
+        let duplicate = Uuid::from_u128(0xabc);
+        client
+            .execute(
+                "INSERT INTO ami.code_chunks (qdrant_point_id, qdrant_collection_alias) VALUES ($1, $2), ($1, $3)",
+                &[&duplicate, &"collection-a", &"collection-b"],
+            )
+            .await?;
+        let duplicate_error = ensure_code_index_point_id_unique_index(&client)
+            .await
+            .expect_err("upgrade must fail closed instead of hiding existing duplicate mappings");
+        anyhow::ensure!(
+            duplicate_error.to_string().contains(&duplicate.to_string()),
+            "duplicate audit error must identify the conflicting point ID"
+        );
+        let legacy_index_preserved: bool = client
+            .query_one(
+                "SELECT to_regclass('ami.uq_ami_code_chunks_qdrant_collection_point_id') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(
+            legacy_index_preserved,
+            "failed global duplicate audit must preserve the existing alias-scoped uniqueness guard"
+        );
+        client
+            .execute(
+                "DELETE FROM ami.code_chunks WHERE qdrant_point_id = $1",
+                &[&duplicate],
+            )
+            .await?;
+        ensure_code_index_point_id_unique_index(&client).await?;
+        anyhow::ensure!(code_index_point_id_unique_index_is_current(&client).await?);
+        let legacy_index_retired: bool = client
+            .query_one(
+                "SELECT to_regclass('ami.uq_ami_code_chunks_qdrant_collection_point_id') IS NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(
+            legacy_index_retired,
+            "legacy alias-scoped index may be removed only after the global index is valid"
+        );
+        ensure_code_index_point_id_unique_index(&client).await?;
+
+        client
+            .execute(
+                "INSERT INTO ami.code_chunks (qdrant_point_id, qdrant_collection_alias) VALUES ($1, $2)",
+                &[&duplicate, &"collection-a"],
+            )
+            .await?;
+        let duplicate_insert = client
+            .execute(
+                "INSERT INTO ami.code_chunks (qdrant_point_id, qdrant_collection_alias) VALUES ($1, $2)",
+                &[&duplicate, &"collection-a"],
+            )
+            .await;
+        anyhow::ensure!(
+            duplicate_insert.is_err(),
+            "unique index must reject a second owner for the same collection point ID"
+        );
+        let cross_alias_duplicate_insert = client
+            .execute(
+                "INSERT INTO ami.code_chunks (qdrant_point_id, qdrant_collection_alias) VALUES ($1, $2)",
+                &[&duplicate, &"collection-b"],
+            )
+            .await;
+        anyhow::ensure!(
+            cross_alias_duplicate_insert.is_err(),
+            "global unique index must reject the same point ID under a different alias"
+        );
+        let cross_alias_collision = crate::postgres::ensure_qdrant_point_ids_unclaimed(
+            &client,
+            "collection-b",
+            &[duplicate],
+        )
+        .await
+        .expect_err("point-ID preflight must fail closed across all aliases");
+        anyhow::ensure!(
+            cross_alias_collision
+                .to_string()
+                .contains(&duplicate.to_string()),
+            "cross-alias ownership error must identify the conflicting point ID"
+        );
+
+        // Transaction-scoped reservation locks are visible to other sessions and
+        // are released by rollback after a failed/aborted protected operation.
+        let lock_key = crate::postgres::qdrant_point_id_advisory_lock_key(duplicate);
+        let (second_client, second_connection) =
+            tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(error) = second_connection.await {
+                eprintln!("isolated advisory-lock test connection ended: {error}");
+            }
+        });
+        let reservation_transaction = client.transaction().await?;
+        reservation_transaction
+            .query("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
+            .await?;
+        let blocked = second_client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+            .await?;
+        anyhow::ensure!(
+            !blocked.get::<_, bool>(0),
+            "second session unexpectedly acquired a reserved point-ID lock"
+        );
+        reservation_transaction.rollback().await?;
+        let released = second_client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+            .await?;
+        anyhow::ensure!(
+            released.get::<_, bool>(0),
+            "transaction rollback must release the point-ID reservation lock"
+        );
+        let unlocked = second_client
+            .query_one("SELECT pg_advisory_unlock($1)", &[&lock_key])
+            .await?;
+        anyhow::ensure!(
+            unlocked.get::<_, bool>(0),
+            "second-session test lock must release"
+        );
+
+        // Abort a task while it owns a transaction-scoped lock but keep its
+        // PostgreSQL Client alive. Dropping Transaction must roll back and free it.
+        let (cancel_client, cancel_connection) =
+            tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(error) = cancel_connection.await {
+                eprintln!("isolated cancellation-lock test connection ended: {error}");
+            }
+        });
+        let cancel_client = std::sync::Arc::new(tokio::sync::Mutex::new(cancel_client));
+        let lock_acquired = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task_client = cancel_client.clone();
+        let task_lock_acquired = lock_acquired.clone();
+        let cancellation_task = tokio::spawn(async move {
+            let mut client = task_client.lock().await;
+            let transaction = client.transaction().await?;
+            transaction
+                .query("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
+                .await?;
+            task_lock_acquired.notify_one();
+            std::future::pending::<()>().await;
+            Ok::<(), anyhow::Error>(())
+        });
+        lock_acquired.notified().await;
+        cancellation_task.abort();
+        let _ = cancellation_task.await;
+
+        let mut acquired_after_cancel = false;
+        for _ in 0..500 {
+            let probe = second_client
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+                .await?;
+            if probe.get::<_, bool>(0) {
+                acquired_after_cancel = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        anyhow::ensure!(
+            acquired_after_cancel,
+            "cancelling a task must drop its transaction and release the point-ID lock while the DB client remains alive"
+        );
+        let unlocked_after_cancel = second_client
+            .query_one("SELECT pg_advisory_unlock($1)", &[&lock_key])
+            .await?;
+        anyhow::ensure!(
+            unlocked_after_cancel.get::<_, bool>(0),
+            "point-ID lock acquired after cancellation must release cleanly"
+        );
+        drop(cancel_client);
+
+        client.batch_execute("DROP SCHEMA ami CASCADE").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated loopback PostgreSQL amai_test on port 55433"]
+    async fn failed_global_index_build_preserves_legacy_alias_guard_until_retry_succeeds()
+    -> Result<()> {
+        let dsn = std::env::var("AMAI_TEST_POSTGRES_DSN")
+            .context("AMAI_TEST_POSTGRES_DSN must point to disposable amai_test")?;
+        let config = dsn.parse::<tokio_postgres::Config>()?;
+        anyhow::ensure!(
+            config.get_dbname() == Some("amai_test")
+                && config.get_user() == Some("amai_test")
+                && config.get_ports().len() == 1
+                && config.get_ports()[0] == 55433,
+            "global-index online-failure test is restricted to amai_test user/database on port 55433"
+        );
+        anyhow::ensure!(
+            config.get_hosts().len() == 1
+                && matches!(
+                    &config.get_hosts()[0],
+                    tokio_postgres::config::Host::Tcp(host)
+                        if host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                ),
+            "global-index online-failure test requires one literal loopback PostgreSQL host"
+        );
+
+        async fn connect_test_db(dsn: &str) -> Result<tokio_postgres::Client> {
+            let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls).await?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    eprintln!("global-index concurrent-migration test connection ended: {error}");
+                }
+            });
+            Ok(client)
+        }
+
+        let admin = connect_test_db(&dsn).await?;
+        let mut writer = connect_test_db(&dsn).await?;
+        let observer = connect_test_db(&dsn).await?;
+        let migration = connect_test_db(&dsn).await?;
+        admin.batch_execute(
+            "DROP SCHEMA IF EXISTS ami CASCADE; CREATE SCHEMA ami; CREATE TABLE ami.code_chunks (qdrant_point_id uuid, qdrant_collection_alias text); CREATE UNIQUE INDEX uq_ami_code_chunks_qdrant_collection_point_id ON ami.code_chunks (COALESCE(qdrant_collection_alias, ''::text), qdrant_point_id)",
+        ).await?;
+
+        let race_point_id = Uuid::from_u128(0xabc_55433);
+        let alias_a = String::from("collection-a");
+        let alias_b = String::from("collection-b");
+        admin.execute(
+            "INSERT INTO ami.code_chunks (qdrant_point_id, qdrant_collection_alias) VALUES ($1, $2)",
+            &[&race_point_id, &alias_a],
+        ).await?;
+
+        // Hold an uncommitted cross-alias duplicate that the migration's initial
+        // duplicate scan cannot see. CREATE INDEX CONCURRENTLY must wait for this
+        // writer; once committed, the global build must fail while legacy index
+        // remains active.
+        let writer_transaction = writer.transaction().await?;
+        writer_transaction.execute(
+            "INSERT INTO ami.code_chunks (qdrant_point_id, qdrant_collection_alias) VALUES ($1, $2)",
+            &[&race_point_id, &alias_b],
+        ).await?;
+        let migration_task =
+            tokio::spawn(async move { ensure_code_index_point_id_unique_index(&migration).await });
+
+        let mut create_index_visible = false;
+        for _ in 0..1000 {
+            let progress: i64 = observer.query_one(
+                "SELECT count(*) FROM pg_stat_progress_create_index WHERE relid = 'ami.code_chunks'::regclass AND command = 'CREATE INDEX CONCURRENTLY'",
+                &[],
+            ).await?.get(0);
+            if progress > 0 {
+                create_index_visible = true;
+                break;
+            }
+            if migration_task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        anyhow::ensure!(
+            create_index_visible,
+            "global concurrent index build did not become visible while the legacy writer transaction was open"
+        );
+        writer_transaction.commit().await?;
+        let migration_result =
+            tokio::time::timeout(std::time::Duration::from_secs(30), migration_task)
+                .await
+                .context("global-index concurrent build failure handling timed out")??;
+        anyhow::ensure!(
+            migration_result.is_err(),
+            "global unique index must fail when a cross-alias duplicate is committed during concurrent build"
+        );
+        let legacy_index_still_valid: bool = observer.query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('ami.uq_ami_code_chunks_qdrant_collection_point_id') AND indisvalid AND indisready AND indisunique)",
+            &[],
+        ).await?.get(0);
+        anyhow::ensure!(
+            legacy_index_still_valid,
+            "a failed global index build must not remove the legacy alias-scoped unique guard"
+        );
+
+        admin
+            .execute(
+                "DELETE FROM ami.code_chunks WHERE qdrant_point_id = $1",
+                &[&race_point_id],
+            )
+            .await?;
+        ensure_code_index_point_id_unique_index(&admin).await?;
+        anyhow::ensure!(
+            code_index_point_id_unique_index_is_current(&admin).await?,
+            "retry after duplicate repair must install and validate the global unique guard"
+        );
+        let legacy_index_retired: bool = admin
+            .query_one(
+                "SELECT to_regclass('ami.uq_ami_code_chunks_qdrant_collection_point_id') IS NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(
+            legacy_index_retired,
+            "legacy index may be retired after the retried global index is valid"
+        );
+        admin.batch_execute("DROP SCHEMA ami CASCADE").await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires AMAI_TEST_POSTGRES_DSN pointing only to a disposable amai_test database"]

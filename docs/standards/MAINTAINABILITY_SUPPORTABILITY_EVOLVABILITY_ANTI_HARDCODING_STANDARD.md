@@ -716,3 +716,74 @@ Derived/local/view state: кэш, read-model, группировка, визуа
 - hardcoding заменяет модель данных/контракты/конфиг;
 - технический долг скрыт;
 - новый инженер не может безопасно начать сопровождение без устной передачи знаний.
+
+## 28. Safe Evolution / Upgrade Compatibility
+
+Обновляемость является частью архитектуры каждого компонента, а не отдельной задачей перед релизом. Проект обязан учитывать изменения как собственных компонентов Amai, так и внешних зависимостей, платформ, протоколов и сервисов.
+
+### 28.1 Версии и совместимость
+
+Для каждого долговременного контракта должны быть определены версия, владелец, правила совместимости и политика deprecation. Это относится к публичным/внутренним API, event/message envelopes, persisted schemas, graph encodings, plugin/adapter interfaces, RPC, configuration и export/import formats.
+
+Обязательно:
+- различать source/API compatibility, wire/protocol compatibility, persisted-data compatibility, behavioral/semantic compatibility и operational compatibility;
+- проверять реальные upstream release notes, migration guides, security advisories и breaking changes; SemVer и changelog сами по себе не заменяют проверку;
+- фиксировать поддерживаемые версии и допустимые диапазоны внешних зависимостей в машинно-проверяемом manifest/lockfile и CI policy;
+- использовать reproducible builds и сохранять provenance/SBOM либо эквивалентный dependency inventory для релизного артефакта;
+- держать внешние библиотеки за узкими адаптерами/портами, чтобы обновление реализации не протекало в доменную модель и canonical truth;
+- задавать deprecation window, telemetry/usage check и removal gate для устаревающих контрактов.
+
+Запрещено:
+- напрямую распространять типы или семантику конкретной внешней библиотеки по доменным слоям без обоснованной границы;
+- автоматически принимать major/minor/patch update без проверки реального diff и release notes;
+- считать lockfile доказательством безопасности или совместимости.
+
+### 28.2 Миграции данных и контрактов
+
+Любая schema/data/protocol migration должна иметь явный source version, target version, preconditions, postconditions, ownership, progress marker, idempotency, observability и recovery semantics.
+
+По возможности применять expand → migrate/backfill → verify → contract:
+1. Расширить схему/контракт так, чтобы старые и новые читатели/писатели могли безопасно сосуществовать.
+2. Развернуть совместимый код и ограничить новые записи до готовности всех потребителей.
+3. Выполнить bounded, resumable и idempotent backfill с checkpoints, rate/resource limits и отчётом о прогрессе.
+4. Сверить counts, hashes, referential integrity, semantic invariants и canonical-vs-derived parity.
+5. Переключить чтение/запись только после подтверждённой готовности и иметь kill-switch.
+6. Удалять старые поля/форматы/пути только после доказанного отсутствия старых consumers и завершения rollback window.
+
+Destructive/in-place migration допускается только при доказанной необходимости и наличии проверенного backup/restore, failure injection, interruption/resume и recovery plan. Rollback приложения не означает автоматическую обратимость миграции данных: заранее определить, нужен ли reverse migration, forward-fix или restore, и как не потерять новые записи.
+
+### 28.3 Безопасный rollout и откат
+
+Для каждого существенного обновления определить:
+- exact old/new artifact, schema и config versions;
+- compatibility matrix для смешанных версий и порядок обновления producers/consumers;
+- preflight, backup/restore proof, health gates и admission/drain requirements;
+- canary/staged rollout, наблюдаемые stop conditions и kill-switch;
+- rollback/forward-fix границу, включая необратимые side effects и внешние API;
+- post-upgrade consistency, security, performance и recovery checks.
+
+Обновление должно прекращаться fail-closed при неизвестной версии формата, несовместимом producer/consumer, неполной миграции, потере provenance или нарушении изоляции. Нельзя объявлять rollout успешным только по факту запуска процесса или успешного health endpoint.
+
+### 28.4 Особые требования к Amai
+
+- PostgreSQL — canonical data authority: миграции должны сохранять truth, ACL/RLS, provenance, temporal semantics, constraints и audit history.
+- Qdrant, SQLite cache, graph adjacency/index caches и иные projections должны быть версионированы, перестраиваемы из canonical truth и безопасно инвалидироваться; они не могут блокировать восстановление истины.
+- Graph Core storage layout (SoA, segmented CSR, delta overlay, local compaction, adjacency skin/cache) не должен становиться внешним persisted contract без отдельного versioned encoding и migration/rebuild strategy.
+- Sparse-algebra, SIMD и GPU kernels должны реализовываться как Amai-owned components за внутренней typed operator boundary; third-party graph/sparse libraries are not linked or executed. Backend-local indices and representations are never canonical graph IDs.
+- NATS/event payloads должны иметь schema/version evolution policy, совместимость consumer groups и защиту от replay старых/неполных сообщений.
+- S3 artifacts, snapshots, checkpoints и restore bundles должны иметь manifest/schema versions, integrity checks и правила чтения предыдущих поддерживаемых версий.
+- Agent identity, mailbox, lease, task/checkpoint и continuity handoff contracts должны сохранять совместимость при смене клиента, сессии, версии сервера и агента; обновление не должно создавать дублирующие identity или терять незавершённые задачи.
+- Rust toolchain, crates и native libraries обновляются согласованно с MSRV, target platforms, FFI ABI, feature flags и reproducible build constraints.
+- Code indexer обязана сохранять semantic pipeline fingerprint для parser/grammar, chunking/normalization, tokenizer/model artifact, vector/payload contract и persisted generation; исходный SHA сам по себе не доказывает актуальность индекса. Изменение semantic fingerprint требует безопасного side-by-side generation/reindex и compatibility proof; нельзя смешивать query embedding и vectors разных model spaces.
+
+### 28.5 Обязательные проверки
+
+До обновления: compatibility matrix, upstream evidence review, dependency/security audit, migration rehearsal на копии/fixture, backup restore drill, mixed-version tests и baseline по latency/throughput/resource use.
+
+Во время: canary, migration progress, error/lag/queue metrics, data parity, resource headroom и явные abort thresholds.
+
+После: old/new consumer compatibility, schema/data invariants, graph/evidence/provenance parity, ACL/privacy regression, replay/recovery, performance non-regression и проверка rollback либо forward-fix procedure.
+
+Для критических обновлений независимый H1/H2/H3 аудит выполняется до изменения и после него на точных версиях/hash. Совпадение независимых выводов не заменяет первичные доказательства; расхождения должны быть исправлены или оставлены явно UNRESOLVED с владельцем.
+
+Критерий готовности: команда может безопасно обновить компонент, остановить обновление на промежуточной стадии, восстановить работу и объяснить точное состояние данных и контрактов без потери truth, security, provenance или возможности продолжить дальнейшие обновления.

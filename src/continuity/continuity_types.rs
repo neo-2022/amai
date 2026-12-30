@@ -1,6 +1,5 @@
 use crate::codex_threads;
 use crate::postgres::{NamespaceRecord, ProjectRecord};
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;

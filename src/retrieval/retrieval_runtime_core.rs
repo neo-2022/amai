@@ -7,11 +7,9 @@ use crate::postgres::{
 };
 use crate::qdrant;
 use crate::s3;
-use crate::token_budget;
 use crate::working_state;
 use crate::workspace_graph;
 use anyhow::{Context, Result, anyhow};
-use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use qdrant_client::Payload;
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use serde_json::{Value, json};
@@ -20,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -104,12 +102,6 @@ struct SemanticGuardSummary {
     detail: Option<String>,
 }
 
-struct CachedQueryEmbedder {
-    model: String,
-    embedder: TextEmbedding,
-    query_cache: HashMap<String, Vec<f32>>,
-}
-
 #[derive(Debug, Clone)]
 struct LocalContextPackEntry {
     context_pack_id: Uuid,
@@ -143,7 +135,6 @@ struct CacheHydrationContext<'a> {
     precise_lower_bound_ms: f64,
 }
 
-static QUERY_EMBEDDER: OnceLock<Mutex<Option<CachedQueryEmbedder>>> = OnceLock::new();
 static LOCAL_CONTEXT_PACK_CACHE: OnceLock<RwLock<HashMap<String, LocalContextPackEntry>>> =
     OnceLock::new();
 static LOCAL_FAST_CONTEXT_PACK_CACHE: OnceLock<

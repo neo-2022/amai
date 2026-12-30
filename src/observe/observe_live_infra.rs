@@ -138,14 +138,14 @@ pub(super) async fn collect_qdrant_live_from(
     collection_code: &str,
     http: &reqwest::Client,
 ) -> Result<Value> {
-    let metrics_text = http
-        .get(format!("{}/metrics", qdrant_http_url))
-        .send()
-        .await
-        .context("failed to query qdrant metrics endpoint")?
-        .text()
-        .await
-        .context("failed to read qdrant metrics response")?;
+    let metrics_text =
+        crate::config::qdrant_http_get(http, format!("{}/metrics", qdrant_http_url))?
+            .send()
+            .await
+            .context("failed to query qdrant metrics endpoint")?
+            .text()
+            .await
+            .context("failed to read qdrant metrics response")?;
     let metrics = parse_prometheus_sums(&metrics_text);
     let (resolved_collection_code, collection) =
         resolve_qdrant_collection_live(qdrant_http_url, collection_code, http).await?;
@@ -200,14 +200,13 @@ async fn fetch_qdrant_collection_json(
     collection_code: &str,
     http: &reqwest::Client,
 ) -> Result<Option<Value>> {
-    let response = http
-        .get(format!(
-            "{}/collections/{}",
-            qdrant_http_url, collection_code
-        ))
-        .send()
-        .await
-        .context("failed to query qdrant collection endpoint")?;
+    let response = crate::config::qdrant_http_get(
+        http,
+        format!("{}/collections/{}", qdrant_http_url, collection_code),
+    )?
+    .send()
+    .await
+    .context("failed to query qdrant collection endpoint")?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -229,11 +228,11 @@ async fn discover_single_qdrant_collection_code(
     qdrant_http_url: &str,
     http: &reqwest::Client,
 ) -> Result<Option<String>> {
-    let response = http
-        .get(format!("{}/collections", qdrant_http_url))
-        .send()
-        .await
-        .context("failed to query qdrant collections endpoint")?;
+    let response =
+        crate::config::qdrant_http_get(http, format!("{}/collections", qdrant_http_url))?
+            .send()
+            .await
+            .context("failed to query qdrant collections endpoint")?;
     if !response.status().is_success() {
         bail!(
             "qdrant collections endpoint returned HTTP {}",

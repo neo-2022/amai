@@ -718,7 +718,6 @@ pub struct ChunkRecord {
     pub end_line: i32,
     pub start_byte: i32,
     pub end_byte: i32,
-    pub content: String,
     pub metadata: Value,
 }
 

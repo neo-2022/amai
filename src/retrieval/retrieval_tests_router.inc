@@ -659,7 +659,7 @@ fn semantic_qdrant_candidate_requires_exact_scope_and_preserves_source_revision(
 }
 
 #[test]
-fn semantic_qdrant_candidate_identity_keeps_duplicate_point_ids_separate_by_scope() {
+fn semantic_qdrant_candidate_identity_rejects_cross_scope_point_id_collisions() {
     let point_id = Uuid::new_v4();
     let first = crate::postgres::ScopedQdrantPointCandidate {
         point_id,
@@ -677,11 +677,10 @@ fn semantic_qdrant_candidate_identity_keeps_duplicate_point_ids_separate_by_scop
         collection_alias: "code_alias".to_string(),
         file_sha256: Some("b".repeat(64)),
     };
-    let candidates = [first.clone(), second.clone()]
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
-    assert_eq!(candidates.len(), 2);
     assert_ne!(first, second);
+    let error = super::ensure_semantic_qdrant_candidate_ids_unambiguous(&[first, second])
+        .expect_err("one collection-global Qdrant point ID cannot belong to two source scopes");
+    assert!(error.to_string().contains("ambiguous Qdrant point identity"));
 }
 
 #[test]

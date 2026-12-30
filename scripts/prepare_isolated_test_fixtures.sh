@@ -4,13 +4,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 dsn="${AMI_POSTGRES_DSN:-}"
-case "$dsn" in
-  */amai_test|*/amai_test\?*) ;;
-  *)
-    echo "ОТКАЗ: подготовка тестовых фикстур допускается только в БД amai_test" >&2
-    exit 2
-    ;;
-esac
+proof_database_name="${AMAI_PROOF_DATABASE_NAME:-amai_test}"
+if [[ ! "${proof_database_name}" =~ ^[a-z][a-z0-9_]{0,54}_test$ ]]; then
+  echo "ОТКАЗ: подготовка тестовых фикстур допускается только в отдельной БД с суффиксом _test" >&2
+  exit 2
+fi
+dsn_database="${dsn%%\?*}"
+dsn_database="${dsn_database##*/}"
+if [[ "${dsn_database}" != "${proof_database_name}" ]]; then
+  echo "ОТКАЗ: DSN не совпадает с выбранной изолированной тестовой БД" >&2
+  exit 2
+fi
 
 run_amai() {
   cargo run --quiet -- "$@" >/tmp/amai-isolated-fixture-setup.log 2>&1 || {
@@ -61,6 +65,11 @@ ensure_project() {
     fi
   fi
 
+  run_amai namespace ensure \
+    --project "$code" \
+    --code default \
+    --display-name Default \
+    --retrieval-mode local_strict
   run_amai namespace ensure \
     --project "$code" \
     --code review \
@@ -122,4 +131,4 @@ run_amai access-policy ensure \
   --can-link \
   --can-import
 
-echo "[prepare_isolated_test_fixtures] БД=amai_test project_alpha/project_beta готовы" >&2
+echo "[prepare_isolated_test_fixtures] БД=${proof_database_name} project_alpha/project_beta готовы" >&2

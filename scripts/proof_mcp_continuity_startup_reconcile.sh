@@ -123,6 +123,13 @@ try:
         fail(f"unexpected project in structuredContent: {content}")
     if not content["chat_start_restore"]["prompt_text"].startswith("CHAT_START_RESTORE"):
         fail(f"startup prompt missing after reconcile: {content}")
+    for alias in ("chat_start_restore", "delivery_surface_restore"):
+        prompt = content.get(alias, {}).get("prompt_text", "")
+        if any(line.lstrip().startswith("Карточка:") for line in prompt.splitlines()):
+            fail(f"private skill-card prompt line crossed public {alias}: {content}")
+    working_state = content.get("working_state_restore") or {}
+    if "skill_execution_card" in working_state or "skill_execution_card_summary" in working_state:
+        fail(f"principal-unverified skill card crossed public working_state_restore: {content}")
 finally:
     proc.kill()
     proc.wait(timeout=5)

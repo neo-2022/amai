@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use qdrant_client::qdrant::Distance;
+use sha2::{Digest, Sha256};
 use std::env;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_EMBEDDING_INTRA_THREADS: usize = 2;
 const MAX_EMBEDDING_INTRA_THREADS: usize = 8;
+// Shared hard ceiling for a single document's canonical Qdrant point generation.
+// Cleanup uses this to keep its must_not has_id filter within a bounded request.
+pub(crate) const MAX_CODE_INDEX_CHUNKS_PER_DOCUMENT: usize = 16_384;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -44,8 +48,63 @@ pub struct AppConfig {
     pub local_fast_cache_ttl_ms: u128,
 }
 
+pub fn qdrant_api_key() -> Result<Option<String>> {
+    let configured = env::var("AMI_QDRANT_API_KEY").ok();
+    let required =
+        parse_qdrant_auth_required(env::var("AMI_REQUIRE_QDRANT_API_KEY").ok().as_deref())?;
+    parse_qdrant_api_key(configured, required)
+}
+
+fn parse_qdrant_auth_required(configured: Option<&str>) -> Result<bool> {
+    match configured {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(value) => bail!("AMI_REQUIRE_QDRANT_API_KEY must be exactly 0 or 1, got {value:?}"),
+    }
+}
+
+pub fn qdrant_api_key_fingerprint() -> Result<String> {
+    Ok(qdrant_api_key()?
+        .as_deref()
+        .map(|key| format!("{:x}", Sha256::digest(key.as_bytes())))
+        .unwrap_or_else(|| "no-api-key".to_string()))
+}
+
+pub fn qdrant_http_get(
+    http: &reqwest::Client,
+    url: impl Into<String>,
+) -> Result<reqwest::RequestBuilder> {
+    let request = http.get(url.into());
+    match qdrant_api_key()? {
+        Some(key) => Ok(request.header("api-key", key)),
+        None => Ok(request),
+    }
+}
+
+fn parse_qdrant_api_key(configured: Option<String>, required: bool) -> Result<Option<String>> {
+    match (configured, required) {
+        (Some(value), _) if value.trim().is_empty() => {
+            bail!("AMI_QDRANT_API_KEY is set but empty; provide a non-empty Qdrant API key")
+        }
+        (Some(value), _) if value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) => {
+            bail!("AMI_QDRANT_API_KEY must contain printable non-whitespace ASCII characters only")
+        }
+        (Some(value), true) if value.len() < 32 => {
+            bail!(
+                "strict Qdrant authentication requires AMI_QDRANT_API_KEY to contain at least 32 bytes"
+            )
+        }
+        (Some(value), _) => Ok(Some(value)),
+        (None, true) => {
+            bail!("AMI_REQUIRE_QDRANT_API_KEY=1 but AMI_QDRANT_API_KEY is not configured")
+        }
+        (None, false) => Ok(None),
+    }
+}
+
 impl AppConfig {
     pub fn from_env() -> Result<Self> {
+        let _ = qdrant_api_key()?;
         Ok(Self {
             stack_name: required("AMI_STACK_NAME")?,
             pg_db: required("AMI_PG_DB")?,
@@ -146,6 +205,36 @@ pub fn discover_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
 /// Resolve a conservative ONNX intra-op thread budget for all Amai text embedders.
 /// FastEmbed otherwise uses the host's full CPU affinity, which can greatly exceed
 /// the CPU quota of a systemd service/container and multiply native inference memory.
+/// Derive code-index ONNX threads from the live Resource Governor CPU budget.
+/// The environment value is an operator-defined upper bound, not a hardware default.
+pub fn embedding_intra_threads_for_budget(cpu_budget_cores: Option<f64>) -> Result<usize> {
+    let configured_cap = match env::var("AMI_EMBEDDING_INTRA_THREADS") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    resolve_embedding_intra_threads_for_budget(cpu_budget_cores, configured_cap.as_deref())
+}
+
+fn resolve_embedding_intra_threads_for_budget(
+    cpu_budget_cores: Option<f64>,
+    configured_cap: Option<&str>,
+) -> Result<usize> {
+    let cap = configured_cap
+        .map(str::parse::<usize>)
+        .transpose()
+        .context("AMI_EMBEDDING_INTRA_THREADS must be a positive integer operator cap")?;
+    if cap == Some(0) {
+        bail!("AMI_EMBEDDING_INTRA_THREADS must be greater than zero");
+    }
+    let detected = cpu_budget_cores
+        .filter(|budget| budget.is_finite() && *budget > 0.0)
+        .map(|budget| budget.floor().min(usize::MAX as f64) as usize)
+        .unwrap_or(1)
+        .max(1);
+    Ok(cap.map_or(detected, |cap| detected.min(cap)))
+}
+
 pub fn embedding_intra_threads() -> Result<usize> {
     let configured = match env::var("AMI_EMBEDDING_INTRA_THREADS") {
         Ok(value) => Some(value),
@@ -171,7 +260,78 @@ fn parse_embedding_intra_threads(configured: Option<&str>) -> Result<usize> {
 
 #[cfg(test)]
 mod embedding_thread_budget_tests {
-    use super::parse_embedding_intra_threads;
+    use super::{
+        parse_embedding_intra_threads, parse_qdrant_api_key, parse_qdrant_auth_required,
+        resolve_embedding_intra_threads_for_budget,
+    };
+
+    #[test]
+    fn qdrant_auth_strict_mode_accepts_only_explicit_boolean_values() {
+        assert!(!parse_qdrant_auth_required(None).unwrap());
+        assert!(!parse_qdrant_auth_required(Some("0")).unwrap());
+        assert!(parse_qdrant_auth_required(Some("1")).unwrap());
+        for invalid in ["", "true", "yes", "2", " 1"] {
+            assert!(parse_qdrant_auth_required(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn qdrant_api_key_is_optional_until_strict_mode_is_enabled() {
+        assert_eq!(parse_qdrant_api_key(None, false).unwrap(), None);
+        assert!(parse_qdrant_api_key(None, true).is_err());
+        assert!(parse_qdrant_api_key(Some("  ".to_string()), false).is_err());
+        assert!(parse_qdrant_api_key(Some("short".to_string()), true).is_err());
+        assert!(
+            parse_qdrant_api_key(Some("key-with\nnewline-0123456789abcdef".to_string()), true)
+                .is_err()
+        );
+        assert_eq!(
+            parse_qdrant_api_key(Some("test-key-not-a-secret-0123456789ab".to_string()), true)
+                .unwrap(),
+            Some("test-key-not-a-secret-0123456789ab".to_string())
+        );
+    }
+
+    #[test]
+    fn code_index_thread_budget_tracks_cpu_capacity_and_operator_upper_bound() {
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(None, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(0.5), None).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(1.9), None).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(3.9), None).unwrap(),
+            3
+        );
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(16.0), None).unwrap(),
+            16
+        );
+    }
+
+    #[test]
+    fn code_index_thread_budget_respects_operator_cap_without_fixed_maximum() {
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(8.0), Some("2")).unwrap(),
+            2
+        );
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(1.0), Some("2")).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_embedding_intra_threads_for_budget(Some(16.0), Some("12")).unwrap(),
+            12
+        );
+        assert!(resolve_embedding_intra_threads_for_budget(Some(8.0), Some("0")).is_err());
+    }
 
     #[test]
     fn embedding_thread_budget_defaults_to_two() {

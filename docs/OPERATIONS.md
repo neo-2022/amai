@@ -3,6 +3,8 @@ modified_at: 2026-03-29 01:46 MSK
 
 # Operations
 
+> Для эксплуатационных изменений, затрагивающих indexer/retrieval, latency, throughput, queueing, recovery или benchmark, обязательны `docs/INDEXER_PERFORMANCE_AND_BENCHMARK_STANDARD.md`, `config/indexer_world_class_targets.toml` и `config/amai_vector_retrieval_targets.toml`. Runtime thresholds из `config/observability.toml`, qualification targets, dashboard display values и stretch targets нельзя считать одним и тем же контуром. Известное cold/hot config-vs-code расхождение зарегистрировано в нормативе и требует отдельного устранения; не менять его молча.
+
 ## Важная оговорка про роль этого документа
 
 Этот документ описывает:
@@ -44,41 +46,38 @@ Operations contour обязан удерживать не одну локаль�
 - short name: `Amai`
 - текущий path задаётся как active `<repo-root>` этого standalone проекта
 
-## Incident bundle discipline for cross-store indexing failures
+## Cross-store indexing failures: automatic replay and operator escalation
 
-Contour `index_project.qdrant_postgres_failure_verdict` больше не может ограничиваться только
-`required_action=manual_cross_store_investigation_required` в логе или error text.
+Production recovery must distinguish an **ambiguous PostgreSQL commit** from a state that is actually unsafe for automatic replay. The test-only verdict model in `src/indexer.rs` and its forced-failure harness are not a production incident queue; `docs/IMPLEMENTATION_GATES.md` explicitly records that boundary.
 
-Для всех branch-ей, где cross-store recovery требует ручного расследования
-(`cross_store_consistency_unknown_commit_outcome` и
-`cross_store_inconsistent_after_compensation_failure`), runtime теперь обязан materialize-ить
-durable incident bundle на disk:
-- default path:
-  `state/incidents/qdrant-postgres-remediation/*.json`
-- test/debug override:
-  env `AMAI_QDRANT_POSTGRES_REMEDIATION_DIR`
-- live observability stage:
-  `index_project.qdrant_postgres_manual_recovery_bundle`
+### Current source behavior (deployment not proven)
 
-Этот bundle обязан нести как минимум:
-- `relative_path`
-- `document_id`
-- `failure_mode`
-- `failure_phase`
-- `failure_sqlstate`
-- `consistency_state`
-- `required_action`
-- operator checklist для reconcile decision
+The statements below describe the current working tree. They do not establish that the active release binary or live maintenance service has adopted these changes.
 
-Truthful reading:
-- verdict log отвечает за detection/classification;
-- remediation bundle отвечает за surfaced operator handoff;
-- первый control/read surface теперь должен идти через read-only HTTP inspect path
-  `/api/remediation-bundles` для inbox list и `/api/remediation-bundles/item?file_name=...` для
-  single-artifact detail; оба path читают только bundle artifacts и не имеют права выполнять
-  retry/reconcile/cleanup;
-- без bundle path manual-investigation branch считается operationally недоведённым даже если tests
-  зелёные.
+- A durable, fsynced Qdrant cleanup marker is published before staged Qdrant mutation and before destructive stale-document cleanup.
+- If PostgreSQL document publication returns an error after Qdrant was touched, production code does not guess whether the commit succeeded. It reads the currently committed PostgreSQL point IDs and prunes the pinned physical Qdrant collection to that canonical set. The marker is removed only after successful reconciliation.
+- If the PostgreSQL read or Qdrant prune cannot complete, the marker remains. A dedicated asynchronous Qdrant cleanup worker in the maintenance service calls replay independently of the code-index refresh pass; a supervisor restarts the loop after an unexpected return or panic. It re-reads PostgreSQL live point IDs and repeats the idempotent prune under the document advisory lock. The queue-level cursor lock serializes replay batches; the per-document PostgreSQL advisory lock serializes replay with indexing and stale-document cleanup. An ambiguous commit by itself is therefore not sufficient reason to demand a manual operator decision.
+- Malformed/unsupported markers, project/namespace/document identity mismatches, moved/re-keyed extant documents, and alias/physical-collection mismatches fail closed and remain queued. No automatic deletion or quarantine is allowed for these cases.
+- Queue paths are deliberately separate: the replay worker scans `state/maintenance/qdrant-orphan-cleanup` (or explicit `AMAI_QDRANT_ORPHAN_CLEANUP_DIR`), never the test-only/manual-review inbox `state/incidents/qdrant-postgres-remediation`. Read-only inspection on 2026-11-08 found 0 JSON cleanup markers in the former and 182 JSON artifacts in the latter; all 182 currently carry a nil document UUID and `fixtures/runtime/001_window.md` path. They appear to be synthetic fixture bundles, not actionable document incidents; preserve them pending provenance/retention review and do not feed them to automatic cleanup.
+- Current source retry cadence: after successful progress, next batch after `max(1 second, previous directory-scan duration)`; when markers remain but the selected batch made no progress, retry in 30 seconds; when the queue lock is busy, retry in 5 seconds; when no markers remain, poll after 60 seconds. Infrastructure/connect/worker timeout errors use exponential backoff from 5 to 300 seconds; each pass has a 60-second timeout. This is source-level scheduling policy, not yet runtime-validated or deployed.
+- Oldest marker age, backlog size, selected/completed/deferred counts and scan duration are emitted in replay logs. There is not yet an operator-facing oldest-age SLO/alert or remediation-bundle writer. Do not claim bounded operator handoff or a production recovery-time guarantee.
+
+### Target operator-escalation contract
+
+A production durable incident bundle is required only when the queue contains a **non-replayable or persistently blocked state that requires an operator decision**, not merely because `COMMIT` returned an ambiguous result or a transient DB/Qdrant operation failed. The escalation matrix must be explicit and tested:
+- **Automatic retry:** ambiguous commit, PG read outage, Qdrant outage, scroll/delete failure, or marker-removal failure while the marker remains structurally valid and its canonical scope can be re-established.
+- **Operator review:** malformed/unsupported marker, marker scope/identity mismatch, moved/re-keyed extant document, configured alias/physical collection mismatch, unsafe queue/cursor permissions, or a backlog-age threshold exceeded after that threshold is approved and measured.
+- **Fail-closed rule:** never prune Qdrant when canonical PostgreSQL identity/live IDs cannot be established; never delete a marker merely to clear an alert.
+
+When implemented, the bundle must be written atomically, fsynced, bounded, root-confined/no-follow, collision-safe and secret-free. It must include at least `relative_path`, `document_id`, `failure_mode`, `failure_phase`, `failure_sqlstate`, `consistency_state`, `required_action`, marker identity/version, first/last-seen timestamps, attempt counts and an operator checklist. Default inbox target:
+`state/incidents/qdrant-postgres-remediation/*.json`.
+
+The existing read-only HTTP inspect surface `/api/remediation-bundles` and
+`/api/remediation-bundles/item?file_name=...` reads bundle artifacts only; it cannot retry, reconcile,
+delete markers or perform cleanup. A separate read-only cleanup-queue inspection/telemetry surface is
+still required before operator escalation can be considered operationally complete.
+
+**Implementation status:** the production bundle writer and queue inspection/oldest-age alert are not implemented. The current bundle writer/verdict helpers remain under `#[cfg(test)]`; their branch labels and test artifacts must not be interpreted as production incidents or production recovery behavior.
 
 ## Operational tokenonomics hygiene
 
@@ -412,6 +411,12 @@ Rendered `postgresql.conf` обязан явно держать `listen_addresse
 - proof `./scripts/proof_app_db_role_read_only.sh`
   - обязан подтверждать, что `SELECT` через app-role проходит, а `INSERT` в `ami` schema режется.
 
+## Managed release binary lifecycle
+
+Плановые обновления `amai` выполняются через immutable release directories и атомарный указатель `~/.local/share/amai/current`; работающие процессы должны быть перезапущены и подтверждены по executable path, PID и SHA-256. Это штатное обслуживание, не сбой. Обязательные source/proof provenance, безопасная граница maintenance/indexer, dedicated PostgreSQL writer, согласованное включение Qdrant API-key authentication, проверка health и rollback описаны в [RELEASE_BINARY_LIFECYCLE.md](RELEASE_BINARY_LIFECYCLE.md). Не подменять активный бинарник вручную и не обходить release/verifier gates.
+
+PostgreSQL writer password и Qdrant API key принадлежат Amai bootstrap/release lifecycle. `scripts/ensure_runtime_credentials.sh` автоматически создаёт отсутствующие/шаблонные секреты, сохраняет существующие непустые credentials, атомарно обновляет защищённый `.env` (0600) и синхронизирует writer DSN. Не просить оператора вручную создавать `ami_indexer`, генерировать/копировать ключи или редактировать `.env`. При старом бинарнике обычный stack bootstrap откладывает strict Qdrant auth; только guarded `scripts/amai_release.sh` выполняет согласованную остановку клиентов, активацию server/client auth, проверку и откат. `run_maintenance_service.sh` проверяет auth до запуска, а post-release verifier подтверждает фактическую PostgreSQL writer-сессию конкретного PID. Перед cutover legacy maintenance должен пройти `scripts/verify_maintenance_release_idle_window.sh`: свежие worker/observer heartbeat, `dirty_roots=0`, нет full reconciliation или periodic/code-index запуска в ближайшие 30 секунд. Затем SIGINT останавливает старый code-index worker (он join-ится); если detached periodic job была прервана, её `running` state блокирует cutover. Новый бинарник закрывает admission и дренирует все in-flight jobs, join-ит workers и observer. Legacy observer может оставить `status=running`; это принимается только при совпадении его PID с уже завершившимся maintenance PID. Observe использует Axum graceful shutdown и дренирует активные HTTP-запросы. Перед auth cutover проверяются `inactive`, отсутствие `failed`, мёртвый maintenance PID, наличие `automatic_code_index_refresh` и всех current-worker job-state с тем же PID и `status=ok`, отсутствие `running`/`degraded`/`error`, observer state/PID, `dirty_roots=0` и timestamp observer не старше завершённого code-index pass, а также `MainPID=0` observe. `TimeoutStopSec` автоматически выставляется по всем top-level `*_max_runtime_seconds` из config + 300s. Rollback обязан восстановить прежний PostgreSQL writer password/role contract после любого запуска candidate bootstrap, проверить прежний DSN/ACL в identity-only режиме до рестарта, удалять защищённый `.env` backup только после полного подтверждения rollback и восстанавливать только те службы, которые были active до cutover. При любом непроверенном rollback backup сохраняется, обе службы остаются остановленными. Не убивать службы вручную и не включать Qdrant auth отдельным `docker compose` вызовом.
+
 ## Continuity migration from previous toolchain
 
 Если проект уже использовал старую continuity-схему вне `Amai`, её можно не выбрасывать, а аккуратно втянуть внутрь `Amai`.
@@ -682,13 +687,15 @@ Write-side ownership law для continuity жёстче, чем просто sco
   - `recent_actions[].execution_state` разводит `attempted / succeeded / superseded / stale`;
   - `pending_return_queue`, `pending_return_summary` и `execctl_resume_state` не дают новому
     `continuity_handoff` тихо затереть прошлую рабочую линию;
-  - `execctl_resume_contract` и `execctl_resume_contract_summary` теперь machine-readable поднимают
-    `required_return_task`, чтобы новая рабочая поверхность или MCP-клиент видел obligation к возврату явно;
-  - `project_task_tree` и `project_task_tree_summary` теперь поднимают active line и
-    pending-return obligations как project-bound open-task tree;
-  - `project_task_ledger` теперь truthful-ly prefers durable SQL lane
-    `ami.execctl_task_ledger_entries`, а restore-side ledger остаётся fallback/shadow path;
-  - `state_lineage` хранит `lineage_model_version = lineage-v2`, authoritative event, supporting event ids, truth ranking и явный graph-слой `nodes / edges`;
+  - `execctl_resume_contract` и `execctl_resume_contract_summary` machine-readable поднимают
+    `required_return_task`, чтобы новая рабочая поверхность видела obligation к возврату явно;
+  - `project_task_tree` и `project_task_ledger` остаются shadow/operator restore read models:
+    graph projection проверяется на отдельном local CLI path и не выдаётся в model-visible MCP
+    startup summary или persisted runtime artifact до прохождения principal/ACL и snapshot gates;
+  - `project_task_ledger` prefers durable SQL lane `ami.execctl_task_ledger_entries`, а
+    restore-side ledger остаётся fallback/shadow path;
+  - `state_lineage` внутри operator restore может хранить authoritative event, supporting event ids,
+    truth ranking и graph-слой `nodes / edges`; public MCP compactor оставляет только authoritative event id;
   - `workspace_graph` хранит versioned structural runtime/workspace graph:
     `context_pack -> file / structure_item / symbol / chunk / import_ref / export_ref / call_ref`,
     а в `workspace-graph-v10` ещё и resolved relations `imports_file / re_exports_file / imports_symbol / re_exports_symbol / resolves_file / resolves_symbol / calls_file / calls_symbol / resolves_call_file / resolves_call_symbol`, включая owner-aware Rust symbol lookup для provable path-cases вроде `Type::new`, `Self::helper()`, `self.helper()`, trait-qualified forms вида `<Type as Trait>::make`, trait-qualified forms через доказанный imported alias, module-alias forms вроде `trait_mod::Factory`, owner-side module alias paths вроде `type_mod::Beta::new` и combined forms вроде `<type_mod::Beta as trait_mod::Factory>::make` и `<type_mod::Beta as FactoryAlias>::make`; если impl-owner или impl-trait в symbol metadata видны только как alias, импортированный terminal selector или module alias, graph пишет дополнительные поля `owner_path_canonical` и `trait_name_canonical` только при единственном доказуемом import-target;
@@ -1074,12 +1081,12 @@ cargo run -- mcp serve
 - это нужно затем, чтобы client runtime не пытался сам выводить ownership active line из human
   summary: если lease owner пришёл как `previous_session_owner`, client обязан follow
   `startup_next_action` first и не имеет права silently seize the workline.
-- тот же startup summary теперь обязан нести и два project-bound `ExecCtl` слоя:
-  - `project_task_tree`
-  - `project_task_tree_summary`
-  - `project_task_ledger`
-  - `project_task_ledger_summary`
-  чтобы клиент видел не только open-task tree, но и append-only handoff ledger.
+- model-visible startup summary несёт только machine-readable ExecCtl return contract:
+  `startup_execution_gate`, `startup_next_action`, `required_return_task`, `required_task_set`,
+  `required_task_set_summary` и `execctl_active_lease`.
+- Graph `project_task_tree` / `project_task_ledger` / validation остаются shadow/operator-only
+  и проверяются на raw local CLI startup result; они не входят в MCP public response или
+  persisted runtime artifact до прохождения principal/ACL и snapshot-consistency gates.
 - onboarding теперь materialize-ит и отдельный workspace-level JSON artifact
   `.amai/onboarding/project-chat-startup-contract.json`;
   это нужно затем, чтобы supported clients имели machine-readable startup source-of-truth и не
@@ -1145,15 +1152,15 @@ cargo run -- mcp serve
   workspace-startup-runtime-state-v4`;
   supported client обязан проверять и этот literal перед доверием к runtime artifact.
 - в этом runtime artifact должны лежать:
-  - `continuity_startup_summary`;
+  - machine-only `continuity_startup_summary`;
   - `chat_start_restore.prompt_text`;
   - `gate_semantics_consistent`;
   - `startup_execution_gate`;
   - `startup_next_action`;
   - `required_return_task`;
   - `execctl_active_lease`;
-  - `project_task_tree`;
-  - `project_task_ledger`.
+  - private `required_task_refs_summary.count`, `integrity_status`, `graph_validation_status`;
+  - legacy tree/ledger keys остаются `null` ради schema compatibility, без graph payload.
 - `startup_execution_gate` считается immediate operator/client gate:
   он machine-readable фиксирует:
   - `must_follow_startup_next_action`;

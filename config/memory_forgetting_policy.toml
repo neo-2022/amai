@@ -1,0 +1,17 @@
+# Policy source for logical forgetting passes (consolidation_status transitions).
+# Anti-hardcoding law (§7.4): thresholds are mutable values and live here; code keeps defaults.
+# Automated passes NEVER touch immutable protections (raw_capture/operator_write/
+# verified_write_back, durable/legal_hold, decay_policy=retain_forever).
+contract_version = "memory-forgetting-policy-v1"
+
+# prune_low_utility: ephemeral summary/extract items are pruned when utility and
+# freshness are both below these bounds (usage reinforcement raises utility back out).
+low_utility_threshold = 0.05
+low_utility_freshness_threshold = 0.30
+
+# archive_cold_tier: stale standard derivatives move to the cold archive tier.
+cold_tier_freshness_threshold = 0.10
+cold_tier_stale_days = 30.0
+
+# revalidate_stale: nearly-fresh-less items are marked pending_review for human truth review.
+revalidation_freshness_threshold = 0.05

@@ -2132,9 +2132,8 @@
 
   <script>
     const REFRESH_MS = __REFRESH_MS__;
-    const CLIENT_BUDGET_LIVE_REFRESH_MS = Math.max(REFRESH_MS * 15, 20000);
+    const REMEDIATION_REFRESH_MS = Math.max(REFRESH_MS * 15, 20000);
     const DASHBOARD_FETCH_TIMEOUT_MS = Math.min(Math.max(REFRESH_MS * 2, 4000), 15000);
-    const CLIENT_BUDGET_FETCH_TIMEOUT_MS = Math.min(Math.max(Math.floor(REFRESH_MS * 3 / 2), 3000), 12000);
     const TOOLTIP_HIDE_GRACE_MS = 220;
     const DASHBOARD_BOOTSTRAP_PAYLOAD = __BOOTSTRAP_PAYLOAD__;
     const DASHBOARD_PAYLOAD_CACHE_KEY = "amai-human-dashboard-last-payload-v1";
@@ -2733,8 +2732,6 @@
       rows.forEach((row) => upsertMetricRows(row));
     }
 
-    let clientBudgetLiveRefreshPromise = null;
-    let dashboardLiveSummaryRefreshPromise = null;
     let remediationPanelRefreshPromise = null;
     let remediationDetailRefreshPromise = null;
     let remediationDetailRefreshFileName = null;
@@ -2765,57 +2762,6 @@
         throw error;
       } finally {
         window.clearTimeout(timeoutId);
-      }
-    }
-
-    async function fetchClientBudgetLivePayload(force = false) {
-      if (!force && !isDocumentVisibleForRefresh()) {
-        return null;
-      }
-      if (clientBudgetLiveRefreshPromise) {
-        return clientBudgetLiveRefreshPromise;
-      }
-      clientBudgetLiveRefreshPromise = (async () => {
-        const response = await fetchWithTimeout(
-          apiPathWithThreadHint("/api/client-budget-live"),
-          CLIENT_BUDGET_FETCH_TIMEOUT_MS,
-          {
-            cache: "no-store",
-          },
-        );
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        return response.json();
-      })();
-      try {
-        return await clientBudgetLiveRefreshPromise;
-      } finally {
-        clientBudgetLiveRefreshPromise = null;
-      }
-    }
-
-    async function fetchDashboardLiveSummaryPayload(force = false) {
-      if (dashboardLiveSummaryRefreshPromise) {
-        return dashboardLiveSummaryRefreshPromise;
-      }
-      dashboardLiveSummaryRefreshPromise = (async () => {
-        const response = await fetchWithTimeout(
-          apiPathWithThreadHint("/api/dashboard-live-summary"),
-          DASHBOARD_FETCH_TIMEOUT_MS,
-          {
-            cache: "no-store",
-          },
-        );
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        return response.json();
-      })();
-      try {
-        return await dashboardLiveSummaryRefreshPromise;
-      } finally {
-        dashboardLiveSummaryRefreshPromise = null;
       }
     }
 
@@ -2878,48 +2824,6 @@
       } finally {
         remediationDetailRefreshPromise = null;
         remediationDetailRefreshFileName = null;
-      }
-    }
-
-    async function syncClientBudgetLiveRows(force = false, payload = null) {
-      if (!force && !isDocumentVisibleForRefresh()) {
-        return null;
-      }
-      try {
-        const livePayload = payload || await fetchClientBudgetLivePayload(force);
-        if (livePayload) {
-          applyClientBudgetLiveRows(livePayload);
-        }
-        return livePayload;
-      } catch (error) {
-        if (force) {
-          console.warn(`Не удалось обновить live client-budget rows: ${error.message}`);
-        }
-        return null;
-      }
-    }
-
-    async function syncDashboardLiveSummary(force = false, payload = null) {
-      if (!force && !isDocumentVisibleForRefresh()) {
-        return null;
-      }
-      if (!force && isRefreshPaused()) {
-        return null;
-      }
-      if (refreshInFlight) {
-        return null;
-      }
-      try {
-        const livePayload = payload || await fetchDashboardLiveSummaryPayload(force);
-        if (livePayload) {
-          applyDashboardLiveSummary(livePayload);
-        }
-        return livePayload;
-      } catch (error) {
-        if (force) {
-          console.warn(`Не удалось обновить live summary дашборда: ${error.message}`);
-        }
-        return null;
       }
     }
 
@@ -5351,7 +5255,6 @@
       }
       refreshInFlight = true;
       lastDashboardRefreshStartedAt = Date.now();
-      const clientBudgetLivePayloadPromise = fetchClientBudgetLivePayload(force).catch(() => null);
       const remediationPayloadPromise = fetchRemediationBundlesPayload(force).catch(() => null);
       try {
         const response = await fetchWithTimeout(
@@ -5366,10 +5269,6 @@
         }
         const payload = await response.json();
         renderDashboardPayload(payload);
-        const livePayload = await clientBudgetLivePayloadPromise;
-        if (livePayload) {
-          applyClientBudgetLiveRows(livePayload);
-        }
         const remediationPayload = await remediationPayloadPromise;
         if (remediationPayload) {
           await syncRemediationPanel(force, remediationPayload);
@@ -5547,8 +5446,7 @@
 
     renderDashboardPayload(chooseInitialDashboardPayload(DASHBOARD_BOOTSTRAP_PAYLOAD));
     scheduleForcedDashboardRefresh("initial_boot");
-    setInterval(() => syncClientBudgetLiveRows(false), CLIENT_BUDGET_LIVE_REFRESH_MS);
-    setInterval(() => syncRemediationPanel(false), CLIENT_BUDGET_LIVE_REFRESH_MS);
+    setInterval(() => syncRemediationPanel(false), REMEDIATION_REFRESH_MS);
   </script>
 </body>
 </html>

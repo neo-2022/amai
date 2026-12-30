@@ -116,13 +116,11 @@ use self::observe_live_surfaces::{
     active_agent_budget_card_payload_from_snapshot,
     active_agent_card_refresh_needed_against_rollout, cached_client_live_meter_state,
     cached_exact_client_limit_refresh_needed, client_live_meter_refresh_needed,
-    overlay_live_active_agent_surfaces,
 };
 use self::observe_live_surfaces::{
     cached_dashboard_payload, cached_snapshot_with_meta,
     dashboard_live_summary_payload_for_request, live_active_agent_budget_card_payload,
-    live_active_agent_snapshot_for_request, refresh_client_live_meter_on_request,
-    spawn_client_live_meter_refresh,
+    refresh_client_live_meter_on_request, spawn_client_live_meter_refresh,
 };
 use self::observe_local_http::*;
 use self::observe_models::*;
@@ -154,9 +152,9 @@ use self::observe_retention::{
 };
 use self::observe_runtime_support::{timed_future, with_postgres_advisory_lock};
 pub(crate) use self::observe_server_runtime::{
-    persist_periodic_auto_memory_extract, persist_periodic_client_limit_trend_analysis,
-    persist_periodic_import_packet_quarantine_resolution, persist_periodic_memory_consolidation,
-    run_periodic_artifact_cleanup, run_periodic_snapshot_retention_cleanup, serve_metrics,
+    persist_periodic_auto_memory_extract, persist_periodic_import_packet_quarantine_resolution,
+    persist_periodic_memory_consolidation, run_periodic_artifact_cleanup,
+    run_periodic_snapshot_retention_cleanup, serve_metrics,
 };
 #[cfg(test)]
 use self::observe_sla_metrics::benchmark_contamination_value;
@@ -173,19 +171,15 @@ use self::observe_snapshot_runtime::{
 pub(crate) use self::observe_snapshot_runtime::{
     collect_snapshot, collect_snapshot_preview, human_dashboard_base_url,
 };
-use self::observe_thread_bound::{
-    auto_thread_binding_hint_from_cache, cached_latest_repo_working_state_restore_snapshot,
-    cached_token_budget_report_snapshot, compact_client_budget_snapshot_for_request,
-    materialize_shared_thread_bound_client_budget_surfaces_from_snapshot,
-    merged_thread_bound_snapshot_with_meta, normalized_thread_id_hint,
-    populate_thread_bound_client_budget_surfaces_from_snapshot, resolved_request_thread_hint,
-    strict_auto_thread_binding_hint_from_snapshot, thread_bound_dashboard_payload,
-    thread_bound_snapshot_with_meta,
-};
 #[cfg(test)]
+use self::observe_thread_bound::compact_client_budget_snapshot_cache_too_old;
 use self::observe_thread_bound::{
-    compact_client_budget_snapshot_cache_too_old,
-    merge_thread_bound_client_budget_snapshot_into_base_snapshot,
+    cached_latest_repo_working_state_restore_snapshot, cached_token_budget_report_snapshot,
+    compact_client_budget_snapshot_for_request,
+    materialize_shared_thread_bound_client_budget_surfaces_from_snapshot,
+    normalized_thread_id_hint, populate_thread_bound_client_budget_surfaces_from_snapshot,
+    resolved_request_thread_hint, strict_auto_thread_binding_hint_from_snapshot,
+    thread_bound_dashboard_payload, thread_bound_snapshot_with_meta,
 };
 
 #[cfg(test)]

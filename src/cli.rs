@@ -889,6 +889,8 @@ pub enum ContextCommand {
 #[derive(Debug, Subcommand)]
 pub enum IndexCommand {
     Project(IndexProjectArgs),
+    /// Read the persisted automatic code-index inventory and unavailable-root history.
+    Inventory,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2685,12 +2687,12 @@ pub struct ForgettingJobRunArgs {
     pub job_kind: ForgettingJobKind,
     #[arg(long = "now-epoch-ms")]
     pub now_epoch_ms: Option<i64>,
-    #[arg(long = "utility-threshold", default_value = "0.05")]
-    pub utility_threshold: f64,
-    #[arg(long = "freshness-threshold", default_value = "0.05")]
-    pub freshness_threshold: f64,
-    #[arg(long = "stale-days", default_value = "30")]
-    pub stale_days: i64,
+    #[arg(long = "utility-threshold")]
+    pub utility_threshold: Option<f64>,
+    #[arg(long = "freshness-threshold")]
+    pub freshness_threshold: Option<f64>,
+    #[arg(long = "stale-days")]
+    pub stale_days: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -2701,8 +2703,8 @@ pub struct PruneArgs {
     pub namespace: String,
     #[arg(long = "now-epoch-ms")]
     pub now_epoch_ms: Option<i64>,
-    #[arg(long = "utility-threshold", default_value = "0.05")]
-    pub utility_threshold: f64,
+    #[arg(long = "utility-threshold")]
+    pub utility_threshold: Option<f64>,
 }
 
 #[derive(Debug, Args)]
@@ -2711,8 +2713,8 @@ pub struct ArchiveColdArgs {
     pub project: String,
     #[arg(long)]
     pub namespace: String,
-    #[arg(long = "stale-days", default_value = "30")]
-    pub stale_days: i64,
+    #[arg(long = "stale-days")]
+    pub stale_days: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -2721,8 +2723,8 @@ pub struct RevalidateArgs {
     pub project: String,
     #[arg(long)]
     pub namespace: String,
-    #[arg(long = "freshness-threshold", default_value = "0.05")]
-    pub freshness_threshold: f64,
+    #[arg(long = "freshness-threshold")]
+    pub freshness_threshold: Option<f64>,
 }
 
 #[derive(Debug, Args)]

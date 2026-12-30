@@ -5,8 +5,8 @@ use super::{
     compact_cli_client_budget_gate_from_root_cause_payload,
     compact_client_budget_snapshot_for_request, compact_client_budget_surfaces_from_snapshot,
     current_epoch_ms_u64, dashboard_live_summary_payload_for_request,
-    live_active_agent_snapshot_for_request, maybe_auto_launch_same_thread_host_control_from_gate,
-    maybe_refresh_stale_observe_cache_for_healthz, merged_thread_bound_snapshot_with_meta,
+    maybe_auto_launch_same_thread_host_control_from_gate,
+    maybe_refresh_stale_observe_cache_for_healthz,
     normalize_front_door_client_budget_gate_payload_shape, now_epoch_ms, observe_cache_meta,
     refresh_client_live_meter_on_request, refresh_observe_cache, resolved_request_thread_hint,
     thread_bound_snapshot_with_meta,
@@ -110,7 +110,6 @@ fn agent_display_name_update_notice_payload(
 
 pub(super) async fn dashboard_page_handler(State(state): State<ObserveState>) -> impl IntoResponse {
     mark_observe_http_activity(&state).await;
-    super::spawn_client_live_meter_refresh(&state).await;
     let html = dashboard::render_html(state.dashboard_refresh_ms, None);
     (no_store_headers("text/html; charset=utf-8"), Html(html)).into_response()
 }
@@ -395,7 +394,6 @@ pub(super) async fn agent_display_name_update_api_handler(
     Query(query): Query<ThreadBindingQuery>,
     Json(request): Json<AgentDisplayNameUpdateRequest>,
 ) -> impl IntoResponse {
-    refresh_client_live_meter_on_request(&state).await;
     let response: Result<Value> = async {
         let agent_scope = request.agent_scope.trim();
         if agent_scope.is_empty() {
@@ -412,8 +410,7 @@ pub(super) async fn agent_display_name_update_api_handler(
             state.dashboard_refresh_ms,
         )
         .await?;
-        let live_summary =
-            dashboard_live_summary_payload_for_request(&state, query.thread_id.as_deref()).await?;
+        let live_summary = dashboard_live_summary_payload_for_request(&state).await?;
         let operator_notice = agent_display_name_update_notice_payload(
             agent_scope,
             &display_name,
@@ -533,17 +530,10 @@ pub(super) async fn client_budget_target_update_api_handler(
 
 pub(super) async fn snapshot_api_handler(
     State(state): State<ObserveState>,
-    Query(query): Query<ThreadBindingQuery>,
+    Query(_query): Query<ThreadBindingQuery>,
 ) -> impl IntoResponse {
     mark_observe_http_activity(&state).await;
-    super::spawn_client_live_meter_refresh(&state).await;
-    let response = if let Some(thread_id_hint) =
-        resolved_request_thread_hint(&state, query.thread_id.as_deref()).await
-    {
-        merged_thread_bound_snapshot_with_meta(&state, &thread_id_hint).await
-    } else {
-        live_active_agent_snapshot_for_request(&state).await
-    };
+    let response = cached_snapshot_with_meta(&state).await;
     match response {
         Ok(snapshot) => (
             StatusCode::OK,

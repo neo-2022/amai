@@ -1,4 +1,6 @@
 use super::dashboard_current_session_budget_guard::current_agent_reply_prefix_fields;
+#[cfg(test)]
+use super::dashboard_hero_cards::build_hero_cards;
 use super::*;
 
 #[derive(Debug, Clone, Copy)]

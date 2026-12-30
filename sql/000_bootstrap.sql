@@ -3963,6 +3963,8 @@ $$;
 CREATE OR REPLACE FUNCTION ami.auto_capture_canonical_evidence()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, ami
 AS $$
 DECLARE
     workspace_value UUID;
@@ -4069,6 +4071,8 @@ $$;
 CREATE OR REPLACE FUNCTION ami.auto_audit_deleted_evidence_source()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, ami
 AS $$
 DECLARE
     entity_kind_value TEXT;
@@ -6124,6 +6128,9 @@ CREATE INDEX IF NOT EXISTS idx_ami_symbols_search ON ami.code_symbols USING GIN 
 CREATE INDEX IF NOT EXISTS idx_ami_chunks_document ON ami.code_chunks(document_id);
 CREATE INDEX IF NOT EXISTS idx_ami_chunks_qdrant_hydration_scope
     ON ami.code_chunks (qdrant_point_id, project_id, namespace_id, document_id, qdrant_collection_alias)
+    WHERE qdrant_point_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ami_code_chunks_qdrant_point_id_global
+    ON ami.code_chunks (qdrant_point_id)
     WHERE qdrant_point_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_ami_chunks_search ON ami.code_chunks USING GIN (search_vector);
 CREATE INDEX IF NOT EXISTS idx_ami_memory_search ON ami.memory_cards USING GIN (search_vector);

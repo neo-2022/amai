@@ -20,7 +20,11 @@ can_run_docker_via_sudo() {
 }
 
 quoted_command() {
-  printf '%q ' docker "$@"
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    printf '%q ' env "COMPOSE_FILE=${COMPOSE_FILE}" docker "$@"
+  else
+    printf '%q ' docker "$@"
+  fi
 }
 
 if can_run_plain_docker; then
@@ -32,6 +36,9 @@ if can_run_docker_via_group_switch; then
 fi
 
 if can_run_docker_via_sudo; then
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    exec sudo -n env "COMPOSE_FILE=${COMPOSE_FILE}" docker "$@"
+  fi
   exec sudo -n docker "$@"
 fi
 

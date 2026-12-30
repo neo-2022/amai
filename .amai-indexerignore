@@ -1,0 +1,6 @@
+# Project-specific additions to config/code_index_default.ignore.
+# Volatile execution journals change while maintenance itself is indexing the tree.
+# Keep stable standards, architecture notes and other documentation searchable.
+**/*EXECUTION_TRACKER*.md
+/notes/INDEXER_WORKING_MEMORY.md
+/config/code_index_default.ignore
